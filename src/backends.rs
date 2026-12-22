@@ -1,7 +1,9 @@
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::drivers::{Escrow, Raid0, Raid1, Raid4, Raid5, RaidZ};
 use crate::error::{Error, Result};
+use crate::formats;
 use crate::keys::KeySpec;
+use crate::volumes;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -29,6 +31,14 @@ impl MemoryBackend {
             data: RwLock::new(bytes),
             read_only,
         }
+    }
+
+    fn resize_unchecked(&self, new_size: u64) -> Result<()> {
+        let new_len = usize::try_from(new_size)
+            .map_err(|_| Error::invalid("size too large for a memory backend"))?;
+        let mut data = self.data.write().expect("memory backend poisoned");
+        data.resize(new_len, 0);
+        Ok(())
     }
 }
 
@@ -71,13 +81,20 @@ impl BlockDevice for MemoryBackend {
         data[start..end].fill(0);
         Ok(())
     }
+
+    fn resize(&self, new_size: u64) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.resize_unchecked(new_size)
+    }
 }
 
 /// Raw file-backed block device (sparse files work on APFS/ext4/NTFS).
 pub struct FileBackend {
     file: File,
     path: PathBuf,
-    size: u64,
+    size: RwLock<u64>,
     read_only: bool,
 }
 
@@ -93,7 +110,7 @@ impl FileBackend {
         Ok(Self {
             file,
             path,
-            size,
+            size: RwLock::new(size),
             read_only,
         })
     }
@@ -119,7 +136,7 @@ impl FileBackend {
         Ok(Self {
             file,
             path,
-            size,
+            size: RwLock::new(size),
             read_only,
         })
     }
@@ -199,7 +216,7 @@ fn write_all_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> 
 
 impl BlockDevice for FileBackend {
     fn size(&self) -> u64 {
-        self.size
+        *self.size.read().expect("file backend size poisoned")
     }
 
     fn block_size(&self) -> u32 {
@@ -211,7 +228,7 @@ impl BlockDevice for FileBackend {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        check_bounds(self.size, offset, buf.len() as u64)?;
+        check_bounds(self.size(), offset, buf.len() as u64)?;
         read_exact_at(&self.file, offset, buf)?;
         Ok(())
     }
@@ -220,7 +237,7 @@ impl BlockDevice for FileBackend {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        check_bounds(self.size, offset, buf.len() as u64)?;
+        check_bounds(self.size(), offset, buf.len() as u64)?;
         write_all_at(&self.file, offset, buf)?;
         Ok(())
     }
@@ -234,13 +251,26 @@ impl BlockDevice for FileBackend {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        check_bounds(self.size, offset, len)?;
+        check_bounds(self.size(), offset, len)?;
         // Advisory only for now; leave data intact.
+        Ok(())
+    }
+
+    fn resize(&self, new_size: u64) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if new_size == 0 {
+            return Err(Error::invalid("image size must be greater than zero"));
+        }
+        self.file.set_len(new_size)?;
+        *self.size.write().expect("file backend size poisoned") = new_size;
         Ok(())
     }
 }
 
-/// The sample RAID/escrow drivers available through backend specs.
+/// Drivers available through backend specs: RAID/escrow transforms, sector
+/// encryption, partition-table volume parsers/slicers and container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
     Raid0,
@@ -250,6 +280,14 @@ pub enum DriverKind {
     RaidZ,
     Escrow,
     Enc,
+    Gpt,
+    Mbr,
+    Apm,
+    Slice,
+    Vhd,
+    Vhdx,
+    Qcow2,
+    Vmdk,
 }
 
 impl DriverKind {
@@ -262,6 +300,14 @@ impl DriverKind {
             DriverKind::RaidZ => "raidz",
             DriverKind::Escrow => "escrow",
             DriverKind::Enc => "enc",
+            DriverKind::Gpt => "gpt",
+            DriverKind::Mbr => "mbr",
+            DriverKind::Apm => "apm",
+            DriverKind::Slice => "slice",
+            DriverKind::Vhd => "vhd",
+            DriverKind::Vhdx => "vhdx",
+            DriverKind::Qcow2 => "qcow2",
+            DriverKind::Vmdk => "vmdk",
         }
     }
 
@@ -274,12 +320,38 @@ impl DriverKind {
             "raidz" => Some(DriverKind::RaidZ),
             "escrow" => Some(DriverKind::Escrow),
             "enc" => Some(DriverKind::Enc),
+            "gpt" => Some(DriverKind::Gpt),
+            "mbr" | "msdos" => Some(DriverKind::Mbr),
+            "apm" => Some(DriverKind::Apm),
+            "slice" => Some(DriverKind::Slice),
+            "vhd" => Some(DriverKind::Vhd),
+            "vhdx" => Some(DriverKind::Vhdx),
+            "qcow2" => Some(DriverKind::Qcow2),
+            "vmdk" => Some(DriverKind::Vmdk),
             _ => None,
         }
     }
+
+    pub fn is_partition_scheme(self) -> bool {
+        matches!(
+            self,
+            DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm | DriverKind::Slice
+        )
+    }
+
+    pub fn is_image_format(self) -> bool {
+        matches!(
+            self,
+            DriverKind::Vhd | DriverKind::Vhdx | DriverKind::Qcow2 | DriverKind::Vmdk
+        )
+    }
+
+    pub fn is_single_member(self) -> bool {
+        self == DriverKind::Enc || self.is_partition_scheme() || self.is_image_format()
+    }
 }
 
-/// A composed driver backend: `<kind>[@<size>]:<member>,<member>,...`
+/// A composed driver backend: `<kind>[@<param>]:<member>,<member>,...`
 ///
 /// A member may itself be a parenthesized driver spec, so topologies can be
 /// nested arbitrarily (up to [`MAX_TOPOLOGY_DEPTH`]).
@@ -288,6 +360,9 @@ pub struct DriverSpec {
     pub kind: DriverKind,
     /// Chunk size for raid0/raid4/raid5, or sector size for raidz.
     pub param: Option<usize>,
+    /// Selector argument for partition/slice drivers (`partition number`, or
+    /// `offset+length` for `slice`). Image formats use none.
+    pub selector: Option<String>,
     /// Cipher name for `enc` (e.g. `aes-256-xts`).
     pub cipher: Option<String>,
     /// Key specification for `enc`.
@@ -365,11 +440,12 @@ impl BackendSpec {
                             .cipher
                             .as_deref()
                             .ok_or_else(|| Error::invalid("enc: missing cipher"))?;
-                        let key = d
-                            .key
-                            .as_ref()
-                            .ok_or_else(|| Error::invalid("enc: missing key specification"))?
-                            .resolve()?;
+                        let key = zeroize::Zeroizing::new(
+                            d.key
+                                .as_ref()
+                                .ok_or_else(|| Error::invalid("enc: missing key specification"))?
+                                .resolve()?,
+                        );
                         let member = members
                             .into_iter()
                             .next()
@@ -378,6 +454,55 @@ impl BackendSpec {
                     }
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Enc => unreachable!("checked above"),
+                    DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm => {
+                        let index: usize = d
+                            .selector
+                            .as_deref()
+                            .ok_or_else(|| {
+                                Error::invalid(format!(
+                                    "{}: missing partition number (use {}@<n>:...)",
+                                    d.kind.name(),
+                                    d.kind.name()
+                                ))
+                            })?
+                            .parse()
+                            .map_err(|_| {
+                                Error::invalid(format!(
+                                    "{}: invalid partition number",
+                                    d.kind.name()
+                                ))
+                            })?;
+                        let member = single_member(d.kind, members)?;
+                        let scheme = match d.kind {
+                            DriverKind::Gpt => volumes::PartitionScheme::Gpt,
+                            DriverKind::Mbr => volumes::PartitionScheme::Mbr,
+                            DriverKind::Apm => volumes::PartitionScheme::Apm,
+                            _ => unreachable!(),
+                        };
+                        Arc::new(volumes::open_partition(member, scheme, index)?)
+                    }
+                    DriverKind::Slice => {
+                        let selector = d.selector.as_deref().ok_or_else(|| {
+                            Error::invalid(
+                                "slice: missing offset+length (use slice@<offset>+<len>:...)",
+                            )
+                        })?;
+                        let (offset, len) = parse_slice_range(selector)?;
+                        let member = single_member(d.kind, members)?;
+                        Arc::new(volumes::SliceDevice::new(member, offset, len)?)
+                    }
+                    DriverKind::Vhd => {
+                        Arc::new(formats::VhdBackend::open(single_member(d.kind, members)?)?)
+                    }
+                    DriverKind::Vhdx => {
+                        Arc::new(formats::VhdxBackend::open(single_member(d.kind, members)?)?)
+                    }
+                    DriverKind::Qcow2 => Arc::new(formats::Qcow2Backend::open(single_member(
+                        d.kind, members,
+                    )?)?),
+                    DriverKind::Vmdk => {
+                        Arc::new(formats::VmdkBackend::open(single_member(d.kind, members)?)?)
+                    }
                 };
                 Ok(dev)
             }
@@ -415,6 +540,20 @@ impl fmt::Display for DriverSpec {
             write!(f, "enc@{cipher}:{}:", quote_always(&key))?;
             if let Some(member) = self.members.first() {
                 write!(f, "({member})")?;
+            }
+            return Ok(());
+        }
+        if self.kind.is_partition_scheme() || self.kind.is_image_format() {
+            write!(f, "{}", self.kind.name())?;
+            if let Some(selector) = &self.selector {
+                write!(f, "@{selector}")?;
+            }
+            write!(f, ":")?;
+            if let Some(member) = self.members.first() {
+                match member {
+                    BackendSpec::Driver(_) => write!(f, "({member})")?,
+                    _ => write!(f, "{member}")?,
+                }
             }
             return Ok(());
         }
@@ -491,6 +630,36 @@ fn format_path(path: &Path) -> String {
     out
 }
 
+fn single_member(
+    kind: DriverKind,
+    mut members: Vec<Arc<dyn BlockDevice>>,
+) -> Result<Arc<dyn BlockDevice>> {
+    if members.len() != 1 {
+        return Err(Error::invalid(format!(
+            "{}: expects exactly one member device",
+            kind.name()
+        )));
+    }
+    Ok(members.remove(0))
+}
+
+fn parse_slice_range(selector: &str) -> Result<(u64, u64)> {
+    let (offset_str, len_str) = selector.split_once('+').ok_or_else(|| {
+        Error::invalid(format!(
+            "slice: expected <offset>+<length>, got '{selector}'"
+        ))
+    })?;
+    let offset = parse_size(offset_str)?;
+    let len = parse_size(len_str)?;
+    if len == 0 {
+        return Err(Error::invalid("slice: length must be greater than zero"));
+    }
+    offset
+        .checked_add(len)
+        .ok_or_else(|| Error::invalid("slice: offset + length overflows u64"))?;
+    Ok((offset, len))
+}
+
 fn split_driver_head(head: &str) -> (&str, Option<&str>) {
     match head.split_once('@') {
         Some((name, param)) => (name.trim(), Some(param.trim())),
@@ -499,13 +668,7 @@ fn split_driver_head(head: &str) -> (&str, Option<&str>) {
 }
 
 fn normalize_cipher(cipher: &str) -> Result<String> {
-    match cipher.trim().to_ascii_lowercase().as_str() {
-        "aes-256-xts" | "aes256-xts" => Ok("aes-256-xts".to_string()),
-        "aes-128-xts" | "aes128-xts" => Ok("aes-128-xts".to_string()),
-        other => Err(Error::invalid(format!(
-            "enc: unknown cipher '{other}' (supported: aes-256-xts, aes-128-xts)"
-        ))),
-    }
+    crate::ciphers::normalize(cipher).map(|info| info.name.to_string())
 }
 
 /// Recursive-descent parser for backend specs.
@@ -636,9 +799,64 @@ impl<'a> SpecParser<'a> {
             return Ok(BackendSpec::Driver(DriverSpec {
                 kind,
                 param: None,
+                selector: None,
                 cipher: Some(cipher),
                 key: Some(key),
                 members: vec![member],
+            }));
+        }
+        if kind.is_partition_scheme() || kind.is_image_format() {
+            let selector = match kind {
+                DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm => {
+                    let raw = param_str.ok_or_else(|| {
+                        Error::invalid(format!(
+                            "{}: expected {}@<partition>:<disk>",
+                            kind.name(),
+                            kind.name()
+                        ))
+                    })?;
+                    let index: usize = raw.trim().parse().map_err(|_| {
+                        Error::invalid(format!("{}: invalid partition number '{raw}'", kind.name()))
+                    })?;
+                    if index == 0 {
+                        return Err(Error::invalid(format!(
+                            "{}: partition numbers are 1-based",
+                            kind.name()
+                        )));
+                    }
+                    Some(index.to_string())
+                }
+                DriverKind::Slice => {
+                    let raw = param_str.ok_or_else(|| {
+                        Error::invalid("slice: expected slice@<offset>+<length>:<disk>")
+                    })?;
+                    let (offset, len) = parse_slice_range(raw)?;
+                    Some(format!("{}+{}", format_size(offset), format_size(len)))
+                }
+                _ => {
+                    if param_str.is_some() {
+                        return Err(Error::invalid(format!(
+                            "{}: does not accept an @parameter",
+                            kind.name()
+                        )));
+                    }
+                    None
+                }
+            };
+            let members = self.parse_members(kind, depth)?;
+            if members.len() != 1 {
+                return Err(Error::invalid(format!(
+                    "{}: expects exactly one member device",
+                    kind.name()
+                )));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                selector,
+                cipher: None,
+                key: None,
+                members,
             }));
         }
         if param_str.is_some() && matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
@@ -666,6 +884,7 @@ impl<'a> SpecParser<'a> {
         Ok(BackendSpec::Driver(DriverSpec {
             kind,
             param,
+            selector: None,
             cipher: None,
             key: None,
             members,

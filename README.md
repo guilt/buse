@@ -9,28 +9,33 @@ block devices". It exposes a portable `BlockDevice` backend as a real OS block
 volume on Linux, macOS, and Windows, with an in-process NBD server for
 everything else.
 
-```
-                 ┌──────────────────────────────┐
-                 │  core (Rust, no deps)        │
-                 │  BlockDevice trait           │
-                 │  file / memory backends      │
-                 │  NBD server (TCP / Unix)     │
-                 └──────────────┬───────────────┘
-          ┌─────────────────────┼─────────────────────┐
-          ▼                     ▼                     ▼
-   Linux: ublk            macOS: DiskImages      Windows: Virtual Disk API
-   ublk add -t nbd ...    diskutil image attach  virtdisk.dll VHD/VHDX
-   /dev/ublkbN            /dev/diskN             \\.\PhysicalDriveN
+```mermaid
+flowchart TB
+    APP["filesystem / application"]
+    subgraph BUSE["buse core (Rust; optional RustCrypto deps with crypto feature)"]
+        direction TB
+        VP["volume parsers<br/>gpt · mbr · apm · slice<br/>(future: LUKS · VeraCrypt · BitLocker · FileVault)"]
+        TR["transforms<br/>enc · raid0/1/4/5/raidz · escrow"]
+        FMT["image formats<br/>vhd · vhdx · qcow2 · vmdk"]
+        SRC["byte sources<br/>file: · mem:"]
+        NBD["NBD server<br/>TCP · Unix socket"]
+        VP --> TR --> FMT --> SRC
+    end
+    APP --> VP
+    BUSE --> LINUX["Linux: ublk<br/>ublk add -t nbd<br/>/dev/ublkbN"]
+    BUSE --> MAC["macOS: DiskImages<br/>diskutil image attach<br/>/dev/diskN"]
+    BUSE --> WIN["Windows: Virtual Disk API<br/>virtdisk.dll VHD/VHDX<br/>PhysicalDriveN"]
 ```
 
 ## What works
 
 | Platform | Mechanism | Status |
 |---|---|---|
-| Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | implemented, tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-latest` CI: `/dev/ublkbN` I/O, ext4 mount, read-only, detach (4/4) |
-| macOS | **DiskImages**: `diskutil image attach --noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on macOS 27 and GitHub `macos-15` CI (`tests/platform_macos.rs`, 4/4) |
-| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | implemented for Vista+: CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX); platform tests pass on GitHub `windows-latest` CI (real VHD attach/detach, 5/5) |
+| Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | implemented, tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach (4/4) |
+| macOS | **DiskImages**: `diskutil image attach --noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on `macos-15`, `macos-26` and `xcode-27` CI images (`tests/platform_macos.rs`, 4/4) |
+| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | implemented for Vista+: CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX); platform tests pass on GitHub `windows-2022`, `windows-2025` and `windows-11-arm` CI (real VHD attach/detach, 5/5) |
 | Any | **NBD** server (TCP + Unix socket) for remote/VM/other clients | implemented, tested |
+| Images & slices | **Container formats**: VHD, VHDX, qcow2, VMDK; **partition parsers**: GPT, MBR, APM, arbitrary `slice` | implemented, tested (including external `qemu-img check` where qemu is available) |
 
 The macOS route produces a *local* `/dev/diskN` block device (not a network
 volume), so it avoids the TCC `SystemPolicyNetworkVolumes` gate that blocks
@@ -70,8 +75,11 @@ cargo build --release
 ```
 
 The core has no external Rust crate dependencies — only the Rust toolchain (std).
-The optional **`crypto`** feature adds the `enc` driver using RustCrypto
-[`aes`](https://crates.io/crates/aes), [`xts-mode`](https://crates.io/crates/xts-mode),
+The optional **`crypto`** feature adds the `enc` driver and cipher registry
+using RustCrypto crates ([`cipher`](https://crates.io/crates/cipher),
+[`aes`](https://crates.io/crates/aes), [`chacha20`](https://crates.io/crates/chacha20),
+`sm4`, `camellia`, `aria`, `kuznyechik`, `serpent`, `twofish`, `cast6`, `rc6`,
+`gift-cipher`, `belt-block`), [`xts-mode`](https://crates.io/crates/xts-mode),
 and [`zeroize`](https://crates.io/crates/zeroize):
 
 ```sh
@@ -202,7 +210,13 @@ parentheses, so arbitrary deep topologies compose without special cases.
 | `raid5` | `raid5[@CHUNK]:m,m,m,...` | stripe `s` has parity on member `s % N`; data chunk `j` on `(p + 1 + j) % N`; RMW for partial stripes | `(N-1) * usable` |
 | `raidz` | `raidz[@SECTOR]:m,m,...` | ZFS-like variable-width stripes: widths cycle `1..N-1`; stripe `s` uses slots `start..start+w` for data and `start+w` for XOR parity, where `start = q*C + k*(k+3)/2`, `q = s/(N-1)`, `k = s%(N-1)`, `S = N(N-1)/2`, `C = S + N - 1`; ring slot `t` maps to member `t % N` at offset `(t / N) * SECTOR` | dense logical stripes up to the largest `T` with total chunks `<= N * floor(member_size / SECTOR)` |
 | `escrow` | `escrow:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member | `min(member size)` |
-| `enc` | `enc@CIPHER:"KEY-SPEC":(m)` | raw AES-XTS transform over 512-byte sectors (`aes-256-xts`: 64-byte key, `aes-128-xts`: 32-byte key); deterministic and unauthenticated, no on-disk header | `m` size (must be a multiple of 512) |
+| `enc` | `enc@CIPHER:"KEY-SPEC":(m)` | raw sector encryption via the cipher registry (`buse ciphers`): XTS for 128-bit block ciphers (`aes-128-xts`, `aes-256-xts`, `sm4-xts`, `camellia-*-xts`, `aria-*-xts`, `kuznyechik-xts`, `serpent-*-xts`, `twofish-*-xts`, `cast6-*-xts`, `rc6-*-xts`, `belt-xts`, `gift-128-xts`) and sector-nonce stream mode for `chacha20` / `xchacha20`; deterministic and unauthenticated, no on-disk header | `m` size (must be a multiple of 512) |
+| `gpt` | `gpt@N:(disk)` | slice partition `N` (1-based) from a GPT disk; verifies header/entry CRCs | partition size |
+| `mbr` | `mbr@N:(disk)` | slice MBR partition `N` (primaries 1-4, extended/logical 5+) | partition size |
+| `apm` | `apm@N:(disk)` | slice Apple Partition Map entry `N` (1-based) | partition size |
+| `slice` | `slice@OFFSET+LEN:(m)` | arbitrary byte-range slice with bounds checks | `LEN` |
+| `vhd` / `vhdx` | `vhd:image`, `vhdx:image` | fixed/dynamic VHD and basic dynamic VHDX image backend | virtual disk size |
+| `qcow2` / `vmdk` | `qcow2:image`, `vmdk:image` | qcow2 (v2/v3 uncompressed) and VMware sparse VMDK backend | virtual disk size |
 
 Notes:
 
@@ -253,7 +267,9 @@ buse info 'raid0@4K:(raid5@4K:(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K),(r
 
 Grammar and rules:
 
-* A driver spec is `kind[@param]:member,member,...`.
+* A driver spec is `kind[@param]:member,member,...`. Partition/slice/image
+  drivers take a selector (`gpt@1`, `mbr@5`, `slice@4K+8K`) or no selector
+  (`qcow2:image`) and exactly one member.
 * A member is either a leaf (`file:`, `mem:`, or a bare path) or a parenthesized
   spec: `(kind[@param]:...)`. Unparenthesized nested drivers are rejected with
   a hint to add parentheses.
@@ -267,10 +283,39 @@ Grammar and rules:
 
 ### Encryption and key specs
 
-`enc@<cipher>:"<key-spec>":(<member>)` wraps any member with raw AES-XTS sector
+`enc@<cipher>:"<key-spec>":(<member>)` wraps any member with raw sector
 encryption. It needs the `crypto` feature (`--features crypto`); without it the
-grammar still parses, and opening the device returns a clear "compiled without
-the crypto feature" error.
+grammar still parses, `buse ciphers` lists the registry, and opening the device
+returns a clear "compiled without the crypto feature" error.
+
+Algorithm implementations come from the RustCrypto crates through the generic
+`cipher` traits; `src/ciphers.rs` is a registry of names, key lengths, modes
+and metadata, with one generic XTS wrapper for every 128-bit block cipher.
+`buse ciphers` prints the registry (canonical name, key bytes, mode, audit
+status, hardware support, availability, aliases).
+
+| Cipher family | Mode | Key bytes | Upstream status |
+|---|---|---|---|
+| `aes-128-xts`, `aes-256-xts` | XTS | 32, 64 | audited, constant-time, runtime AES-NI / VAES / ARMv8 AES |
+| `chacha20`, `xchacha20` | sector-nonce stream | 32 | audited, constant-time, runtime SIMD (AVX2/AVX-512/SSE2/NEON) |
+| `sm4-xts` | XTS | 32 | standard cipher, unaudited RustCrypto implementation |
+| `camellia-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
+| `aria-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
+| `kuznyechik-xts` | XTS | 64 | standard cipher, unaudited (SIMD with target features) |
+| `belt-xts`, `gift-128-xts` | XTS | 64, 32 | standard ciphers, unaudited |
+| `serpent-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+| `twofish-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+| `cast6-{128,192,256}-xts` | XTS | 32, 48, 64 | older 128-bit block cipher, unaudited |
+| `rc6-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+
+Only `aes` and `chacha20` have independent security audits and constant-time
+implementations upstream; the other cipher crates are standard RustCrypto
+implementations with test vectors but without an audit or constant-time
+guarantee. Prefer AES-XTS or (X)ChaCha20 for new volumes; the other families
+exist for interoperability and algorithm agility. XTS requires a 128-bit block
+cipher, so legacy 64-bit block ciphers (DES, Blowfish, CAST5, IDEA, ...) are
+intentionally not exposed. Aliases such as `aes256-xts`, `camellia256-xts`,
+`sm4-128-xts` and `kuznyechik-256-xts` are accepted and canonicalized.
 
 Key specifications are URI-like `scheme:payload` strings, or plain hex/base64:
 
@@ -284,9 +329,18 @@ Key specifications are URI-like `scheme:payload` strings, or plain hex/base64:
 | bare hex/base64 | auto-detected when no `scheme:` prefix is present |
 
 ```sh
+# List the cipher registry and key sizes
+buse ciphers
+
 # Preferred: key passed through the environment (not visible in `ps`/shell history)
 export BUSE_KEY="hex:$(openssl rand -hex 64)"     # 64 bytes for aes-256-xts
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
+
+# Other standard ciphers use the same grammar (check `buse ciphers` for key bytes)
+export SM4_KEY="hex:$(openssl rand -hex 32)"      # 32 bytes for sm4-xts
+buse info 'enc@sm4-xts:env:SM4_KEY:(mem:64K)'
+buse info 'enc@camellia-256-xts:env:CAMELLIA_KEY:(mem:64K)'
+buse info 'enc@chacha20:env:CHACHA_KEY:(mem:64K)'
 
 # Inline base64 / plain hex also work (visible in process list — for testing only)
 buse info 'enc@aes-128-xts:base64:<32-byte-key>:(mem:64K)'
@@ -301,18 +355,93 @@ BUSE_KEY=hex:... buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --liste
 
 Details and caveats:
 
-* `aes-256-xts` requires a 64-byte key; `aes-128-xts` requires 32 bytes. Keys are
-  resolved when the device is opened and checked for length there.
+* Required key lengths depend on the cipher (see `buse ciphers`); keys are
+  resolved when the device is opened and checked for length there. For XTS
+  ciphers the key is split in half into the data cipher key and tweak cipher
+  key.
+* XTS uses the 512-byte sector index as the IEEE 1619 tweak. Stream ciphers use
+  the sector index (little-endian, in the first 8 nonce bytes) as a unique
+  per-sector nonce, so sectors are independent and randomly addressable.
 * The backing device size must be a non-zero multiple of 512 bytes. Partial
   sector writes do read-modify-write under an internal lock; arbitrary unaligned
   offsets and lengths work through `BlockDevice`.
-* This is the **raw** composable transform: no on-disk header, no passphrase
-  KDF, no authentication (XTS is deterministic and malleable, the standard
-  trade-off for sector encryption), and no PQC yet. An authenticated native
-  volume format with Argon2id, PQC key slots (ML-KEM), and threshold key shares
-  builds on top of this layer.
+* This is the **raw** composable transform: no on-disk header (a cipher choice
+  must be stored/remembered by the user or a higher-level volume format), no
+  passphrase KDF, no authentication (XTS and stream sector encryption are
+  deterministic and malleable), and no PQC yet. An authenticated native volume
+  format with Argon2id, PQC key slots (ML-KEM), and threshold key shares builds
+  on top of this layer.
 * Canonical `Display` shows the key spec; when using inline hex/base64 that
   string contains the key, so prefer `env:`/`file:` for real deployments.
+
+### Disk images, partition tables and layering
+
+The stack is layered so each level is just another `BlockDevice` (arrows show
+the data-access direction, bottom-up):
+
+```mermaid
+flowchart BT
+    SRC["byte sources<br/>file: · mem:"]
+    FMT["image formats<br/>vhd · vhdx · qcow2 · vmdk"]
+    TR["transforms<br/>enc · raid0/1/4/5/raidz · escrow"]
+    VP["volume parsers<br/>gpt · mbr · apm · slice<br/>future: LUKS · VeraCrypt · BitLocker · FileVault"]
+    APP["filesystem / application"]
+    SRC --> FMT --> TR --> VP --> APP
+```
+
+This means you can slice inside an image, encrypt a partition, or run RAID
+over partitions from different image formats:
+
+```sh
+# List partitions in a raw image, qcow2 or VHDX
+buse parts 'file:disk.img'
+buse parts 'qcow2:vm.qcow2'
+buse parts 'vhdx:hyperv.vhdx'
+
+# Inspect and expose a single partition or arbitrary slice
+buse info 'gpt@1:(qcow2:vm.qcow2)'
+buse info 'slice@1M+16M:(vmdk:appl.vmdk)'
+buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
+
+# Decrypt a whole-disk encrypted image first, then parse its GPT
+buse info 'gpt@1:(enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))'
+
+# Or wrap a single partition in encryption
+buse info 'enc@aes-256-xts:env:KEY:(gpt@1:(qcow2:vm.qcow2))'
+```
+
+Supported container formats:
+
+* **VHD** (`vhd:`): fixed and dynamic disks, read/write. Dynamic disks allocate
+  whole 2 MiB blocks on first write. Differencing disks are rejected.
+* **VHDX** (`vhdx:`): basic dynamic disks, read/write for payload states
+  0/2/3/6. Partial sector-bitmap blocks (state 7), differencing disks and log
+  replay are rejected with a clear error.
+* **qcow2** (`qcow2:`): v2/v3 uncompressed clusters, read/write with refcount
+  accounting and copy-on-write for shared clusters. Backing files, internal
+  snapshots, compressed clusters, external data files and internal encryption
+  are rejected (use an `enc@...` wrapper for encryption).
+* **VMDK** (`vmdk:`): monolithic/hosted sparse v1 extents (the default
+  `qemu-img create -f vmdk` layout), read/write. Stream-optimized, split and
+  differencing extents are rejected.
+
+Partition tables:
+
+* **GPT**: primary header at LBA 1 (auto-detects 512 or 4096-byte logical
+  sectors), verifies header and entry-array CRC32, maps common Linux/Windows/
+  Apple/BSD/Solaris types and UTF-16 partition names.
+* **MBR**: protective-MBR detection (defers to GPT), four primaries plus
+  extended EBR chains as logical partitions 5+, bootable flag and common type
+  names.
+* **APM**: Apple driver descriptor plus partition map entries (HFS/APFS/UFS/
+  boot types).
+
+**OCI images are not block devices.** OCI/Docker images are layered tar
+archives with manifest/config JSON and whiteouts; they do not define a virtual
+disk. They belong above the block layer as a filesystem/overlay parser (compose
+layers → rootfs/tar view, optionally backed by a filesystem image), not as an
+`enc`/partition/image-format `BlockDevice`. Container *disk images* (qcow2,
+VMDK, VHD/VHDX) are supported here.
 
 On Linux (`ublk`) any driver spec can be attached directly. On macOS and
 Windows, `attach` requires a single file image, so serve driver or `mem:`
@@ -324,8 +453,10 @@ backends over NBD instead (`buse nbd <spec>`).
 |---|---|---|
 | `tests/drivers.rs` (21) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs, nested topology parsing/Display and composed RAID-0-over-RAID-1 / RAID-5-over-mirrors — all RAM-backed | `cargo test --test drivers` |
 | `tests/integration.rs` (8) | NBD protocol round trips, backends, VHD footer, size parsing, nested topology CLI `info` | `cargo test --test integration` |
-| `tests/keys.rs` (3) | key specs (`hex:`, `base64:`, auto-detect, `env:`, `file:`, `utf8:`), `enc` grammar parse/Display/errors, nested encrypted-pair spec | `cargo test --test keys` |
-| `tests/crypto.rs` (3, `crypto` feature) | AES-256-XTS / AES-128-XTS round trips, ciphertext-on-disk check, unaligned RMW, read-only, env key, standalone CLI `info`, encrypted mirrored pairs under RAID-0 | `cargo test --features crypto --test crypto` |
+| `tests/keys.rs` (4) | key specs (`hex:`, `base64:`, auto-detect, `env:`, `file:`, `utf8:`), `enc` grammar parse/Display/errors, nested encrypted-pair spec, cipher registry aliases/canonicalization | `cargo test --test keys` |
+| `tests/crypto.rs` (5, `crypto` feature) | every registered cipher round trip with ciphertext-on-backing check, wrong-key rejection, unaligned RMW, read-only, env key, standalone CLI `info`/`ciphers`, encrypted mirrored pairs under RAID-0 | `cargo test --features crypto --test crypto` |
+| `tests/volumes.rs` (6) | GPT (512/4096 sectors, CRC checks), MBR primaries + extended/logical EBRs, APM, `SliceDevice` bounds/read-only, volume driver grammar/Display/errors, real-file partition slicing and `buse parts` | `cargo test --test volumes` |
+| `tests/formats.rs` (2) | fixed VHD backend/grammar/auto-detect; qemu-generated qcow2, VMDK, dynamic/fixed VHD and VHDX read/write, external `qemu-img check`, GPT-inside-qcow2 layering and `buse parts` through a format wrapper (qemu cases skip if `qemu-img` is absent) | `cargo test --test formats` |
 | `tests/platform_macos.rs` (4) | real `diskutil image attach`: `/dev/rdiskN` write/read lands in the image, detach, read-only attach rejects writes, bad targets | `cargo test` on macOS (runs automatically, no root) |
 | `tests/platform_linux.rs` (4, `#[ignore]`) | real ublk: `/dev/ublkbN` I/O and capacity, RAID-5 + escrow + RAID-Z, read-only, `detach` by node/id, ext4 `mkfs`/`mount`/remount | `scripts/vm-test-linux.sh`, or on a Linux host as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (5, `#[ignore]`) | real `virtdisk.dll` on Windows 7+: VHD attach/write/read/detach, backing-file check, read-only attach, `make-vhd`, bad backends; on Vista: clean "unsupported" error and skipped attach tests | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
@@ -437,14 +568,18 @@ specifications:
   [guilt/r9xrsrt](https://github.com/guilt/r9xrsrt/tree/x86_64-support) and
   proposed upstream as [rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
 * **QEMU** (Fabrice Bellard and contributors) — used by
-  `scripts/vm-test-linux.sh` to boot the Linux test VM; **Ubuntu cloud images**
+  `scripts/vm-test-linux.sh` to boot the Linux test VM and by the optional
+  qcow2/VMDK/VHD/VHDX compatibility checks in `tests/formats.rs`; **Ubuntu cloud images**
   (Canonical) provide the guest root filesystem.
 * **mingw-w64** — used for cross-linking the Windows GNU targets during local
   development.
 * **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
   `cargo`, `rustfmt`, and `clippy`.
-* **RustCrypto** (`aes`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the
-  optional `crypto` feature's AES-XTS block transform and key wiping.
+* **RustCrypto** (`cipher`, `aes`, `chacha20`, `camellia`, `aria`, `sm4`,
+  `kuznyechik`, `serpent`, `twofish`, `cast6`, `rc6`, `gift-cipher`,
+  `belt-block`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the optional
+  `crypto` feature's cipher implementations, generic XTS sector transform and
+  key wiping.
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
@@ -458,11 +593,24 @@ specifications:
   FSKit filesystem (macOS) or a signed kernel driver / iSCSI target (Windows).
 * **Linux is live**: ublk + NBD streams I/O to the Rust backend.
 * Not yet implemented: direct `libublksrv` integration (no external `ublk`
-  binary), dynamic VHD/VHDX creation, NBD client backend (`buse attach
-  nbd://...`), TLS/structured replies, multipath, caching, Windows service.
-* Encryption is currently the raw AES-XTS `enc` layer: no authenticated
-  header/KDF, no PQC key slots, no threshold key shares, and no VeraCrypt
-  provider yet; the legacy rust9x Windows packages omit the `crypto` feature.
+  binary), CLI creation of dynamic VHD/VHDX/qcow2/VMDK images (existing
+  containers are read/written through their format drivers; CLI creation is
+  raw or fixed VHD only), NBD client backend (`buse attach nbd://...`),
+  TLS/structured replies, multipath, caching, Windows service.
+* Encryption is currently the raw `enc` layer over 128-bit block ciphers (XTS
+  and sector-nonce (X)ChaCha20): no authenticated header/KDF, no PQC key slots,
+  no threshold key shares, and no VeraCrypt/provider volume formats yet. Only
+  AES and (X)ChaCha20 are independently audited/constant-time upstream; the
+  extra RustCrypto cipher families are unaudited compatibility/agility options.
+  The legacy rust9x Windows packages omit the `crypto` feature.
+* Disk image formats are raw container backends: VHD/VHDX/qcow2/VMDK snapshot
+  chains, backing/parent files, compressed clusters, internal format
+  encryption, VHDX log replay and partial-block sector bitmaps are intentionally
+  rejected rather than guessed. `buse` does not yet parse LUKS/VeraCrypt/
+  BitLocker/FileVault volume headers or filesystems; those become volume-parser
+  drivers above the current `BlockDevice` layer. OCI/Docker images are layered
+  tar archives, not block devices, and belong in a filesystem/overlay layer
+  above this one.
 * Linux backend is exercised in QEMU (Ubuntu 26.04 arm64, kernel 7.0) via
   `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-latest` runner (real
   `ublk_drv`), not yet on bare-metal Linux.
@@ -477,12 +625,23 @@ specifications:
 
 ```
 src/
-  block.rs          BlockDevice trait + bounds checking
+  block.rs          BlockDevice trait + bounds checking + resize support
   backends.rs       FileBackend, MemoryBackend, BackendSpec, nested spec parser
   keys.rs           KeySpec: hex/base64/env/file/utf8 key sources
+  ciphers.rs        cipher registry (names, key sizes, modes, metadata) + XTS/stream builders
+  volumes/          partition-table volume parsers and slicers
+    slice.rs        bounded BlockDevice byte-range slice
+    gpt.rs          GPT parser (CRC32, 512/4096 sectors, UTF-16 names)
+    mbr.rs          MBR + extended EBR chain parser
+    apm.rs          Apple Partition Map parser
+  formats/          container disk image backends
+    vhd.rs          fixed/dynamic VHD
+    vhdx.rs         basic dynamic VHDX
+    qcow2.rs        qcow2 v2/v3 uncompressed with refcounts/COW
+    vmdk.rs         VMware sparse VMDK
   drivers/
     common.rs       shared validation, XOR, degraded-I/O helpers
-    enc.rs          optional AES-XTS sector encryption (crypto feature)
+    enc.rs          optional sector encryption over the cipher registry (crypto feature)
     raid0.rs        striping
     raid1.rs        N-way mirror
     raid4.rs        dedicated-parity RAID
@@ -499,7 +658,9 @@ src/
 tests/integration.rs      NBD roundtrip, backends, VHD, size parsing
 tests/drivers.rs          memory-backed driver layout, parity, integrity tests
 tests/keys.rs             key specification and enc grammar tests
-tests/crypto.rs           AES-XTS encryption and encrypted-pair tests (crypto feature)
+tests/crypto.rs           all registered ciphers, key checks and encrypted-pair tests (crypto feature)
+tests/volumes.rs          GPT/MBR/APM parsing, slicing and slice grammar tests
+tests/formats.rs          VHD/VHDX/qcow2/VMDK backends and image/partition layering
 tests/platform_macos.rs   real DiskImages attach/write/read/detach tests
 tests/platform_linux.rs   real ublk attach/I/O/filesystem tests (root, ignored)
 tests/platform_windows.rs real VHD attach/write/read/detach tests (admin, ignored)

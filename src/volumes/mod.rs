@@ -1,0 +1,179 @@
+//! Partition table readers and volume slicing.
+//!
+//! Partition tables are volume parsers: they read metadata from a block device
+//! and expose child [`BlockDevice`]s (slices) for individual partitions. This
+//! module currently understands GPT, MBR (with extended/logical partitions)
+//! and Apple Partition Map.
+
+mod apm;
+mod gpt;
+mod mbr;
+mod slice;
+
+pub use slice::SliceDevice;
+
+use crate::block::BlockDevice;
+use crate::error::{Error, Result};
+use std::sync::Arc;
+
+/// Supported on-disk partition table formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionScheme {
+    Gpt,
+    Mbr,
+    Apm,
+}
+
+impl PartitionScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PartitionScheme::Gpt => "gpt",
+            PartitionScheme::Mbr => "mbr",
+            PartitionScheme::Apm => "apm",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "gpt" => Some(PartitionScheme::Gpt),
+            "mbr" | "msdos" | "dos" => Some(PartitionScheme::Mbr),
+            "apm" | "apple" => Some(PartitionScheme::Apm),
+            _ => None,
+        }
+    }
+}
+
+/// One partition entry exposed as a slice of the parent device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partition {
+    /// Scheme-specific partition number (MBR primaries 1-4, logicals 5+;
+    /// GPT/APM 1-based entry numbers).
+    pub index: usize,
+    /// Byte offset from the start of the disk.
+    pub start: u64,
+    /// Length in bytes.
+    pub len: u64,
+    /// Raw type identifier (MBR hex, GPT/APM GUID/type string).
+    pub type_id: String,
+    /// Human-readable type name when known.
+    pub type_name: Option<String>,
+    /// Partition label/name when present.
+    pub name: Option<String>,
+    pub bootable: bool,
+}
+
+/// Parsed partition table metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionTable {
+    pub scheme: PartitionScheme,
+    pub sector_size: u32,
+    pub disk_id: Option<String>,
+    pub partitions: Vec<Partition>,
+}
+
+impl PartitionTable {
+    pub fn find(&self, index: usize) -> Option<&Partition> {
+        self.partitions.iter().find(|p| p.index == index)
+    }
+}
+
+pub fn parse_gpt(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    gpt::parse(dev)
+}
+
+pub fn parse_mbr(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    mbr::parse(dev)
+}
+
+pub fn parse_apm(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    apm::parse(dev)
+}
+
+/// Auto-detect the partition table: GPT, then MBR, then Apple Partition Map.
+pub fn probe(dev: &dyn BlockDevice) -> Result<PartitionTable> {
+    if let Some(table) = parse_gpt(dev)? {
+        return Ok(table);
+    }
+    if let Some(table) = parse_mbr(dev)? {
+        return Ok(table);
+    }
+    if let Some(table) = parse_apm(dev)? {
+        return Ok(table);
+    }
+    Err(Error::invalid(
+        "no supported partition table found (tried GPT, MBR and APM)",
+    ))
+}
+
+/// Parse the requested scheme and return a bounded slice for partition `index`.
+pub fn open_partition(
+    dev: Arc<dyn BlockDevice>,
+    scheme: PartitionScheme,
+    index: usize,
+) -> Result<SliceDevice> {
+    let table = match scheme {
+        PartitionScheme::Gpt => parse_gpt(&*dev)?,
+        PartitionScheme::Mbr => parse_mbr(&*dev)?,
+        PartitionScheme::Apm => parse_apm(&*dev)?,
+    }
+    .ok_or_else(|| {
+        Error::invalid(format!(
+            "{}: no {} partition table found",
+            scheme.as_str(),
+            scheme.as_str()
+        ))
+    })?;
+    let part = table.find(index).ok_or_else(|| {
+        let available: Vec<String> = table
+            .partitions
+            .iter()
+            .map(|p| p.index.to_string())
+            .collect();
+        Error::invalid(format!(
+            "{}: partition {index} not found (available: {})",
+            scheme.as_str(),
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
+        ))
+    })?;
+    SliceDevice::new(dev, part.start, part.len)
+}
+
+/// Probe a device and return a bounded slice for partition `index`.
+pub fn open_auto_partition(dev: Arc<dyn BlockDevice>, index: usize) -> Result<SliceDevice> {
+    let table = probe(&*dev)?;
+    let part = table.find(index).ok_or_else(|| {
+        Error::invalid(format!(
+            "partition {index} not found in {} table",
+            table.scheme.as_str()
+        ))
+    })?;
+    SliceDevice::new(dev, part.start, part.len)
+}
+
+pub(crate) fn le_u16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+pub(crate) fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+pub(crate) fn le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+pub(crate) fn be_u16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+pub(crate) fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+pub(crate) fn be_u64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}

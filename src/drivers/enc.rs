@@ -1,36 +1,30 @@
 //! Raw sector encryption layer.
 //!
-//! `enc@<cipher>:<key-spec>:<member>` wraps any [`BlockDevice`] with AES-XTS
-//! over 512-byte sectors. It is a composable transform with no on-disk header
-//! (the key comes from the key specification), so it can sit anywhere in a
-//! nested topology: under RAID, above RAID, around mirrors, or as one half of
-//! an encrypted disk pair.
+//! `enc@<cipher>:<key-spec>:<member>` wraps any [`BlockDevice`] with a
+//! registered sector cipher from [`crate::ciphers`]. The default and audited
+//! options are AES-XTS and (X)ChaCha20; additional standard 128-bit block
+//! ciphers use the same generic XTS wrapper. Algorithms are looked up in the
+//! registry rather than hard-coded here.
 //!
-//! Supported ciphers: `aes-256-xts` (64-byte key) and `aes-128-xts` (32-byte
-//! key). XTS is deterministic and unauthenticated (standard for sector-level
-//! disk encryption); authenticated volumes / passphrase KDFs / PQC key slots
-//! are a separate higher-level format.
+//! XTS ciphers encrypt each 512-byte sector independently using the sector
+//! index as the tweak (IEEE 1619 / NIST SP 800-38E); stream ciphers use the
+//! sector index as the nonce. There is no on-disk header. This is
+//! deterministic and unauthenticated — the standard trade-off for raw sector
+//! encryption; authenticated native volumes / KDFs / PQC key slots are a
+//! separate higher-level format.
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
+use crate::ciphers::{self, SectorCipher};
 use crate::error::{Error, Result};
-use aes::cipher::consts::{U32, U64};
-use aes::cipher::{Array, KeyInit};
-use aes::{Aes128, Aes256};
 use std::sync::{Arc, Mutex};
-use xts_mode::{get_tweak_default, Xts128};
-use zeroize::Zeroize;
 
 const XTS_SECTOR: usize = 512;
-
-enum XtsCipher {
-    Aes128(Box<Xts128<Aes128>>),
-    Aes256(Box<Xts128<Aes256>>),
-}
 
 /// A [`BlockDevice`] that encrypts/decrypts every 512-byte sector in place.
 pub struct Enc {
     inner: Arc<dyn BlockDevice>,
-    cipher: XtsCipher,
+    cipher: Box<dyn SectorCipher>,
+    name: &'static str,
     size: u64,
     read_only: bool,
     /// Serializes sector read-modify-write cycles and reads against writes.
@@ -38,7 +32,7 @@ pub struct Enc {
 }
 
 impl Enc {
-    /// Wrap `inner` with `cipher_name` using raw `key` bytes.
+    /// Wrap `inner` with the named cipher using raw `key` bytes.
     pub fn new(inner: Arc<dyn BlockDevice>, cipher_name: &str, key: &[u8]) -> Result<Self> {
         let size = inner.size();
         if size == 0 || !size.is_multiple_of(XTS_SECTOR as u64) {
@@ -46,41 +40,13 @@ impl Enc {
                 "enc: backing device size {size} must be a non-zero multiple of {XTS_SECTOR} bytes"
             )));
         }
-        let name = cipher_name.to_ascii_lowercase();
-        let expected = match name.as_str() {
-            "aes-256-xts" | "aes256-xts" => 64,
-            "aes-128-xts" | "aes128-xts" => 32,
-            other => {
-                return Err(Error::invalid(format!(
-                    "enc: unknown cipher '{other}' (supported: aes-256-xts, aes-128-xts)"
-                )));
-            }
-        };
-        if key.len() != expected {
-            return Err(Error::invalid(format!(
-                "enc: {name} requires a {expected}-byte key (got {} bytes)",
-                key.len()
-            )));
-        }
-        let mut key_buf = key.to_vec();
-        let cipher = if expected == 64 {
-            let key_array = Array::try_from(key_buf.as_slice())
-                .map_err(|_| Error::invalid("enc: invalid aes-256-xts key length"))?;
-            let key_array: Array<u8, U64> = key_array;
-            let (k1, k2) = key_array.split::<U32>();
-            XtsCipher::Aes256(Box::new(Xts128::new(Aes256::new(&k1), Aes256::new(&k2))))
-        } else {
-            let key_array = Array::try_from(key_buf.as_slice())
-                .map_err(|_| Error::invalid("enc: invalid aes-128-xts key length"))?;
-            let key_array: Array<u8, U32> = key_array;
-            let (k1, k2) = key_array.split::<aes::cipher::consts::U16>();
-            XtsCipher::Aes128(Box::new(Xts128::new(Aes128::new(&k1), Aes128::new(&k2))))
-        };
-        key_buf.zeroize();
+        let info = ciphers::normalize(cipher_name)?;
+        let cipher = ciphers::build(info, key)?;
         let read_only = inner.read_only();
         Ok(Self {
             inner,
             cipher,
+            name: info.name,
             size,
             read_only,
             lock: Mutex::new(()),
@@ -88,29 +54,14 @@ impl Enc {
     }
 
     pub fn cipher_name(&self) -> &'static str {
-        match self.cipher {
-            XtsCipher::Aes128(_) => "aes-128-xts",
-            XtsCipher::Aes256(_) => "aes-256-xts",
-        }
+        self.name
     }
 
     fn crypt_sector(&self, sector_index: u64, buf: &mut [u8], encrypt: bool) {
-        let tweak = get_tweak_default(sector_index as u128);
-        match &self.cipher {
-            XtsCipher::Aes128(c) => {
-                if encrypt {
-                    c.encrypt_sector(buf, tweak);
-                } else {
-                    c.decrypt_sector(buf, tweak);
-                }
-            }
-            XtsCipher::Aes256(c) => {
-                if encrypt {
-                    c.encrypt_sector(buf, tweak);
-                } else {
-                    c.decrypt_sector(buf, tweak);
-                }
-            }
+        if encrypt {
+            self.cipher.encrypt_sector(buf, sector_index);
+        } else {
+            self.cipher.decrypt_sector(buf, sector_index);
         }
     }
 }

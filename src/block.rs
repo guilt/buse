@@ -36,6 +36,14 @@ pub trait BlockDevice: Send + Sync {
     fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
         Ok(())
     }
+
+    /// Change the backing store size. Only implemented by growable stores
+    /// (raw files, memory); container formats use this to allocate blocks.
+    fn resize(&self, _new_size: u64) -> Result<()> {
+        Err(Error::unsupported(
+            "resize is not supported by this block device",
+        ))
+    }
 }
 
 /// Validate that `offset..offset+len` lies within `size`.

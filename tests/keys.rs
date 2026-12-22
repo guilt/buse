@@ -190,3 +190,47 @@ fn enc_spec_parses_and_displays_in_grammar() {
         );
     }
 }
+
+#[test]
+fn cipher_registry_names_parse_and_roundtrip() {
+    use buse::ciphers::normalize;
+
+    assert_eq!(normalize("AES-256-XTS").unwrap().name, "aes-256-xts");
+    assert_eq!(normalize("aes256-xts").unwrap().name, "aes-256-xts");
+    assert_eq!(
+        normalize("camellia256-xts").unwrap().name,
+        "camellia-256-xts"
+    );
+    assert!(normalize("rot13").is_err());
+
+    for name in [
+        "aes-128-xts",
+        "aes-256-xts",
+        "chacha20",
+        "xchacha20",
+        "camellia-128-xts",
+        "camellia-192-xts",
+        "camellia-256-xts",
+        "aria-128-xts",
+        "aria-192-xts",
+        "aria-256-xts",
+        "sm4-xts",
+        "kuznyechik-xts",
+        "belt-xts",
+        "gift-128-xts",
+        "serpent-128-xts",
+        "serpent-256-xts",
+        "twofish-256-xts",
+        "cast6-256-xts",
+        "rc6-128-xts",
+    ] {
+        let spec = BackendSpec::parse(&format!("enc@{name}:hex:00112233:(mem:64K)")).unwrap();
+        let printed = spec.to_string();
+        assert!(printed.starts_with(&format!("enc@{name}:")), "{printed}");
+        assert_eq!(BackendSpec::parse(&printed).unwrap(), spec);
+    }
+
+    // Aliases canonicalize in Display.
+    let alias = BackendSpec::parse("enc@sm4-128-xts:hex:00112233:(mem:64K)").unwrap();
+    assert!(alias.to_string().starts_with("enc@sm4-xts:"));
+}

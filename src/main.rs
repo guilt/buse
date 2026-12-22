@@ -1,4 +1,5 @@
 use buse::backends::{parse_size, BackendSpec, FileBackend};
+use buse::ciphers::CIPHERS;
 use buse::{platform, vhd, BlockDevice, NbdListener, NbdServer};
 use std::process::ExitCode;
 
@@ -37,6 +38,13 @@ COMMANDS:
     list
         List attached volumes using the OS tooling.
 
+    ciphers
+        List supported encryption ciphers, key lengths, modes and status.
+
+    parts <backend>
+        Probe a backend for GPT, MBR or Apple Partition Map and list its
+        partitions (index, type, name, start offset and size).
+
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
@@ -49,7 +57,14 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
     raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
     escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
-    enc@CIPHER:\"<key-spec>\":(<m>)     AES-XTS raw sector encryption (crypto feature)
+    enc@CIPHER:\"<key-spec>\":(<m>)       sector encryption (crypto feature;
+                                        see `buse ciphers`; e.g. aes-256-xts)
+    gpt@N:(<disk>)                       slice GPT partition N (1-based)
+    mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
+    apm@N:(<disk>)                       slice Apple Partition Map entry N
+    slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
+    vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
+    qcow2:<image> / vmdk:<image>         qcow2 / VMware sparse image wrappers
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 
@@ -255,6 +270,65 @@ fn cmd_list() -> buse::Result<()> {
     Ok(())
 }
 
+fn cmd_ciphers() -> buse::Result<()> {
+    let available = cfg!(feature = "crypto");
+    println!(
+        "{:<20} {:>4} {:<14} {:<9} {:<12} {:<10} ALIASES",
+        "CIPHER", "KEY", "MODE", "AUDIT", "HARDWARE", "AVAILABLE"
+    );
+    for c in CIPHERS {
+        let yes_no = if available { "yes" } else { "no" };
+        println!(
+            "{:<20} {:>4} {:<14} {:<9} {:<12} {:<10} {}",
+            c.name,
+            c.key_len,
+            c.mode.as_str(),
+            c.audit.as_str(),
+            c.hardware.as_str(),
+            yes_no,
+            c.aliases.join(",")
+        );
+    }
+    if !available {
+        println!("\nThis build has no cipher implementations; rebuild with --features crypto.");
+    }
+    Ok(())
+}
+
+fn cmd_parts(args: &[String]) -> buse::Result<()> {
+    let spec_str = args
+        .first()
+        .ok_or_else(|| buse::Error::invalid("parts requires <backend>"))?;
+    let spec = BackendSpec::parse(spec_str)?;
+    let dev = spec.open(true)?;
+    let table = buse::volumes::probe(&*dev)?;
+    println!("scheme: {}", table.scheme.as_str());
+    println!("sector_size: {}", table.sector_size);
+    if let Some(id) = &table.disk_id {
+        println!("disk_id: {id}");
+    }
+    if table.partitions.is_empty() {
+        println!("(no partitions)");
+    }
+    for p in &table.partitions {
+        let type_label = p.type_name.as_deref().unwrap_or("-");
+        let name_label = p.name.as_deref().unwrap_or("-");
+        let boot = if p.bootable { " [boot]" } else { "" };
+        println!(
+            "{}: type={} ({}) name={} start={} size={} ({}){}",
+            p.index,
+            p.type_id,
+            type_label,
+            name_label,
+            p.start,
+            p.len,
+            human_size(p.len),
+            boot
+        );
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> buse::Result<()> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
@@ -272,6 +346,8 @@ fn run(args: &[String]) -> buse::Result<()> {
         "attach" => cmd_attach(&args[1..]),
         "detach" => cmd_detach(&args[1..]),
         "list" | "ls" => cmd_list(),
+        "ciphers" => cmd_ciphers(),
+        "parts" => cmd_parts(&args[1..]),
         other => Err(buse::Error::invalid(format!(
             "unknown command '{other}' (try --help)"
         ))),

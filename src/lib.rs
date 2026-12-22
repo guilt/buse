@@ -9,12 +9,15 @@
 
 pub mod backends;
 pub mod block;
+pub mod ciphers;
 pub mod drivers;
 pub mod error;
+pub mod formats;
 pub mod keys;
 pub mod nbd;
 pub mod platform;
 pub mod vhd;
+pub mod volumes;
 
 pub use backends::BackendSpec;
 pub use block::BlockDevice;

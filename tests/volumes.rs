@@ -1,0 +1,435 @@
+//! Partition table parsers (GPT/MBR/APM), slice devices and the new grammar
+//! drivers. Everything is exercised with RAM-backed synthetic images.
+
+use buse::backends::{BackendSpec, DriverKind, MemoryBackend};
+use buse::volumes::{self, PartitionScheme, SliceDevice};
+use buse::BlockDevice;
+use std::sync::Arc;
+
+fn mem(size: u64) -> Arc<MemoryBackend> {
+    Arc::new(MemoryBackend::new(size, false).unwrap())
+}
+
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+    }
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn guid_bytes(d1: u32, d2: u16, d3: u16, rest: [u8; 8]) -> [u8; 16] {
+    let mut g = [0u8; 16];
+    g[0..4].copy_from_slice(&d1.to_le_bytes());
+    g[4..6].copy_from_slice(&d2.to_le_bytes());
+    g[6..8].copy_from_slice(&d3.to_le_bytes());
+    g[8..16].copy_from_slice(&rest);
+    g
+}
+
+struct GptPart<'a> {
+    name: &'a str,
+    start_lba: u64,
+    end_lba: u64,
+}
+
+fn write_gpt(dev: &dyn BlockDevice, sector_size: u64, parts: &[GptPart<'_>]) {
+    let total_lbas = dev.size() / sector_size;
+    assert!(total_lbas >= 68);
+    let entry_count = 128usize;
+    let entry_size = 128usize;
+    let entries_len = entry_count * entry_size;
+    let entry_lbas = entries_len as u64 / sector_size;
+    let first_usable = 2 + entry_lbas;
+    let last_usable = total_lbas - 2 - entry_lbas;
+
+    // Protective MBR at LBA 0.
+    let mut mbr = vec![0u8; sector_size as usize];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[446 + 12..446 + 16]
+        .copy_from_slice(&(total_lbas.saturating_sub(1).min(u32::MAX as u64) as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    dev.write_at(0, &mbr).unwrap();
+
+    // Entry array (128 entries).
+    let mut entries = vec![0u8; entries_len];
+    for (i, p) in parts.iter().enumerate() {
+        assert!(p.start_lba >= first_usable && p.end_lba <= last_usable);
+        let e = &mut entries[i * entry_size..(i + 1) * entry_size];
+        // Linux filesystem data type GUID.
+        let linux = guid_bytes(
+            0x0fc63daf,
+            0x8483,
+            0x4772,
+            [0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4],
+        );
+        e[0..16].copy_from_slice(&linux);
+        let unique = guid_bytes(0x1111_0000 + i as u32, 0, 0, [0; 8]);
+        e[16..32].copy_from_slice(&unique);
+        e[32..40].copy_from_slice(&p.start_lba.to_le_bytes());
+        e[40..48].copy_from_slice(&p.end_lba.to_le_bytes());
+        e[48..56].copy_from_slice(&0u64.to_le_bytes());
+        for (j, unit) in p.name.encode_utf16().take(36).enumerate() {
+            e[56 + j * 2..58 + j * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let entries_crc = crc32(&entries);
+    let entries_lba = 2u64;
+    dev.write_at(entries_lba * sector_size, &entries).unwrap();
+
+    // Primary header at LBA 1.
+    let mut header = vec![0u8; sector_size as usize];
+    header[0..8].copy_from_slice(b"EFI PART");
+    header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    header[12..16].copy_from_slice(&92u32.to_le_bytes());
+    header[24..32].copy_from_slice(&1u64.to_le_bytes());
+    header[32..40].copy_from_slice(&(total_lbas - 1).to_le_bytes());
+    header[40..48].copy_from_slice(&first_usable.to_le_bytes());
+    header[48..56].copy_from_slice(&last_usable.to_le_bytes());
+    header[56..72].copy_from_slice(&guid_bytes(0xdead_beef, 0x1234, 0x5678, [9; 8]));
+    header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    header[80..84].copy_from_slice(&(entry_count as u32).to_le_bytes());
+    header[84..88].copy_from_slice(&(entry_size as u32).to_le_bytes());
+    header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let mut for_crc = header[..92].to_vec();
+    for_crc[16..20].fill(0);
+    let header_crc = crc32(&for_crc);
+    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    dev.write_at(sector_size, &header).unwrap();
+}
+
+#[test]
+fn gpt_parse_slicing_and_errors() {
+    for sector_size in [512u64, 4096] {
+        let dev = mem(4 * 1024 * 1024);
+        write_gpt(
+            &*dev,
+            sector_size,
+            &[
+                GptPart {
+                    name: "EFI System",
+                    start_lba: 128,
+                    end_lba: 383,
+                },
+                GptPart {
+                    name: "Linux root",
+                    start_lba: 512,
+                    end_lba: 767,
+                },
+            ],
+        );
+        let table = volumes::parse_gpt(&*dev).unwrap().unwrap();
+        assert_eq!(table.scheme, PartitionScheme::Gpt);
+        assert_eq!(table.sector_size as u64, sector_size);
+        assert_eq!(table.partitions.len(), 2);
+        let p1 = &table.partitions[0];
+        assert_eq!(p1.index, 1);
+        assert_eq!(p1.start, 128 * sector_size);
+        assert_eq!(p1.len, 256 * sector_size);
+        assert_eq!(p1.type_name.as_deref(), Some("Linux filesystem"));
+        assert_eq!(p1.name.as_deref(), Some("EFI System"));
+        let p2 = &table.partitions[1];
+        assert_eq!(p2.index, 2);
+        assert_eq!(p2.start, 512 * sector_size);
+        assert_eq!(p2.len, 256 * sector_size);
+        assert_eq!(p2.name.as_deref(), Some("Linux root"));
+
+        // Probe picks GPT over the protective MBR.
+        let probed = volumes::probe(&*dev).unwrap();
+        assert_eq!(probed, table);
+
+        // Slice writes land at the partition offset on the parent device.
+        let slice = volumes::open_partition(dev.clone(), PartitionScheme::Gpt, 2).unwrap();
+        assert_eq!(slice.size(), 256 * sector_size);
+        let payload = pattern(0x1234 + sector_size, 1000);
+        slice.write_at(7, &payload).unwrap();
+        let mut raw = vec![0u8; payload.len()];
+        dev.read_at(512 * sector_size + 7, &mut raw).unwrap();
+        assert_eq!(raw, payload);
+        assert!(volumes::open_partition(dev.clone(), PartitionScheme::Gpt, 3).is_err());
+
+        // Corrupting the header CRC is rejected.
+        let mut hdr = vec![0u8; sector_size as usize];
+        dev.read_at(sector_size, &mut hdr).unwrap();
+        hdr[16] ^= 0xFF;
+        dev.write_at(sector_size, &hdr).unwrap();
+        assert!(volumes::parse_gpt(&*dev).is_err());
+    }
+}
+
+fn write_mbr_entry(entry: &mut [u8], status: u8, typ: u8, start: u32, sectors: u32) {
+    entry[0] = status;
+    entry[4] = typ;
+    entry[8..12].copy_from_slice(&start.to_le_bytes());
+    entry[12..16].copy_from_slice(&sectors.to_le_bytes());
+}
+
+#[test]
+fn mbr_primary_extended_logical_and_slicing() {
+    let dev = mem(4 * 1024 * 1024); // 8192 sectors of 512 bytes
+    let unit = 512u64;
+    let mut mbr = [0u8; 512];
+    mbr[440..444].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    write_mbr_entry(&mut mbr[446..462], 0x80, 0x83, 64, 1024);
+    write_mbr_entry(&mut mbr[462..478], 0, 0x0F, 2048, 4096);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    dev.write_at(0, &mbr).unwrap();
+
+    // First logical partition inside the extended partition.
+    let mut ebr1 = [0u8; 512];
+    write_mbr_entry(&mut ebr1[446..462], 0, 0x07, 64, 512);
+    write_mbr_entry(&mut ebr1[462..478], 0, 0x05, 1024, 1);
+    ebr1[510] = 0x55;
+    ebr1[511] = 0xAA;
+    dev.write_at(2048 * unit, &ebr1).unwrap();
+
+    // Second EBR (linked at ext_base + 1024).
+    let mut ebr2 = [0u8; 512];
+    write_mbr_entry(&mut ebr2[446..462], 0, 0x0B, 32, 256);
+    ebr2[510] = 0x55;
+    ebr2[511] = 0xAA;
+    dev.write_at((2048 + 1024) * unit, &ebr2).unwrap();
+
+    let table = volumes::parse_mbr(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Mbr);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("0xcafebabe"));
+    let indices: Vec<usize> = table.partitions.iter().map(|p| p.index).collect();
+    assert_eq!(indices, vec![1, 2, 5, 6]);
+    let p1 = table.find(1).unwrap();
+    assert_eq!(p1.start, 64 * unit);
+    assert_eq!(p1.len, 1024 * unit);
+    assert!(p1.bootable);
+    assert_eq!(p1.type_name.as_deref(), Some("Linux"));
+    let p5 = table.find(5).unwrap();
+    assert_eq!(p5.start, (2048 + 64) * unit);
+    assert_eq!(p5.len, 512 * unit);
+    let p6 = table.find(6).unwrap();
+    assert_eq!(p6.start, (3072 + 32) * unit);
+    assert_eq!(p6.len, 256 * unit);
+    assert_eq!(p6.type_name.as_deref(), Some("FAT32"));
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Mbr, 6).unwrap();
+    assert_eq!(slice.size(), 256 * unit);
+    slice.write_at(0, b"hello").unwrap();
+    let mut raw = [0u8; 5];
+    dev.read_at(p6.start, &mut raw).unwrap();
+    assert_eq!(&raw, b"hello");
+}
+
+#[test]
+fn apm_parse_and_slicing() {
+    let dev = mem(1024 * 1024); // 2048 blocks of 512 bytes
+    let block = 512u64;
+    let mut ddm = [0u8; 512];
+    ddm[0..2].copy_from_slice(b"ER");
+    ddm[2..4].copy_from_slice(&(block as u16).to_be_bytes());
+    ddm[4..8].copy_from_slice(&2048u32.to_be_bytes());
+    dev.write_at(0, &ddm).unwrap();
+
+    let entries: [(&str, &str, u32, u32); 3] = [
+        ("Apple", "Apple_partition_map", 1, 2),
+        ("Macintosh HD", "Apple_HFS", 4, 100),
+        ("Data", "Apple_APFS", 104, 200),
+    ];
+    for (i, (name, typ, start, count)) in entries.iter().enumerate() {
+        let mut e = [0u8; 512];
+        e[0..2].copy_from_slice(b"PM");
+        e[4..8].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+        e[8..12].copy_from_slice(&start.to_be_bytes());
+        e[12..16].copy_from_slice(&count.to_be_bytes());
+        e[16..16 + name.len()].copy_from_slice(name.as_bytes());
+        e[48..48 + typ.len()].copy_from_slice(typ.as_bytes());
+        dev.write_at((i as u64 + 1) * block, &e).unwrap();
+    }
+
+    let table = volumes::parse_apm(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Apm);
+    assert_eq!(table.partitions.len(), 3);
+    assert_eq!(
+        table.partitions[0].type_name.as_deref(),
+        Some("Apple partition map")
+    );
+    let p2 = &table.partitions[1];
+    assert_eq!(p2.index, 2);
+    assert_eq!(p2.name.as_deref(), Some("Macintosh HD"));
+    assert_eq!(p2.type_id, "Apple_HFS");
+    assert_eq!(p2.start, 4 * block);
+    assert_eq!(p2.len, 100 * block);
+    let p3 = table.find(3).unwrap();
+    assert_eq!(p3.type_name.as_deref(), Some("APFS"));
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Apm, 3).unwrap();
+    assert_eq!(slice.size(), 200 * block);
+    slice.write_at(512, b"apfs").unwrap();
+    let mut raw = [0u8; 4];
+    dev.read_at(104 * block + 512, &mut raw).unwrap();
+    assert_eq!(&raw, b"apfs");
+}
+
+#[test]
+fn slice_device_bounds_and_io() {
+    let parent = mem(64 * 1024);
+    let slice = SliceDevice::new(parent.clone(), 4 * 1024, 8 * 1024).unwrap();
+    assert_eq!(slice.offset(), 4096);
+    assert_eq!(slice.len(), 8192);
+    assert_eq!(slice.size(), 8192);
+    let data = pattern(42, 1000);
+    slice.write_at(100, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    slice.read_at(100, &mut got).unwrap();
+    assert_eq!(got, data);
+    let mut parent_buf = vec![0u8; data.len()];
+    parent.read_at(4096 + 100, &mut parent_buf).unwrap();
+    assert_eq!(parent_buf, data);
+    assert!(slice.read_at(8191, &mut [0u8; 2]).is_err());
+    assert!(SliceDevice::new(parent.clone(), 60 * 1024, 8 * 1024).is_err());
+    assert!(SliceDevice::new(parent.clone(), 0, 0).is_err());
+
+    // Read-only propagates from the parent.
+    let ro_parent = Arc::new(MemoryBackend::new(8192, true).unwrap());
+    let ro_slice = SliceDevice::new(ro_parent, 0, 4096).unwrap();
+    assert!(ro_slice.read_only());
+    assert!(ro_slice.write_at(0, b"x").is_err());
+}
+
+#[test]
+fn volume_driver_grammar_roundtrip_and_open() {
+    let s = "gpt@2:(file:/tmp/disk.img)";
+    let parsed = BackendSpec::parse(s).unwrap();
+    match &parsed {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.kind, DriverKind::Gpt);
+            assert_eq!(d.selector.as_deref(), Some("2"));
+            assert_eq!(d.members.len(), 1);
+        }
+        other => panic!("expected driver, got {other:?}"),
+    }
+    assert_eq!(parsed.to_string(), "gpt@2:/tmp/disk.img");
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+
+    for s in [
+        "mbr@5:(raid1:mem:64K,mem:64K)",
+        "apm@3:(qcow2:disk.qcow2)",
+        "slice@4K+8K:(mem:64K)",
+        "vhd:disk.vhd",
+        "vhdx:(file:disk.vhdx)",
+        "qcow2:disk.qcow2",
+        "vmdk:(file:disk.vmdk)",
+    ] {
+        let parsed = BackendSpec::parse(s).unwrap_or_else(|e| panic!("parse {s}: {e}"));
+        let printed = parsed.to_string();
+        assert_eq!(
+            BackendSpec::parse(&printed).unwrap_or_else(|e| panic!("reparse {printed}: {e}")),
+            parsed,
+            "roundtrip {s} -> {printed}"
+        );
+    }
+
+    // slice driver works through grammar on a memory device.
+    let dev = BackendSpec::parse("slice@4K+8K:mem:64K")
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(dev.size(), 8192);
+
+    // Errors: bad selectors, missing selector, multiple members.
+    for bad in [
+        "gpt:mem:64K",
+        "gpt@0:mem:64K",
+        "gpt@x:mem:64K",
+        "gpt@1:mem:64K,mem:64K",
+        "slice@4K:mem:64K",
+        "slice@4K+0:mem:64K",
+        "qcow2@1:disk.qcow2",
+        "qcow2:disk1,disk2",
+    ] {
+        assert!(BackendSpec::parse(bad).is_err(), "expected error for {bad}");
+    }
+}
+
+#[test]
+fn volume_drivers_open_real_filesystem_slices() {
+    let dir = std::env::temp_dir().join(format!("buse-volumes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image = dir.join("disk.img");
+    let size = 4 * 1024 * 1024u64;
+    std::fs::write(&image, vec![0u8; size as usize]).unwrap();
+    let spec = BackendSpec::parse(&format!("file:{}", image.display())).unwrap();
+    let raw = spec.open(false).unwrap();
+    write_gpt(
+        &*raw,
+        512,
+        &[
+            GptPart {
+                name: "part-one",
+                start_lba: 128,
+                end_lba: 383,
+            },
+            GptPart {
+                name: "part-two",
+                start_lba: 512,
+                end_lba: 1023,
+            },
+        ],
+    );
+    let p1 = BackendSpec::parse(&format!("gpt@1:file:{}", image.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(p1.size(), 256 * 512);
+    p1.write_at(512, b"partition-one-data").unwrap();
+    let p2 = BackendSpec::parse(&format!("gpt@2:file:{}", image.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(p2.size(), 512 * 512);
+    let mut got = [0u8; 18];
+    p2.read_at(0, &mut got).unwrap();
+    assert_eq!(&got, &[0u8; 18]);
+    // Slice inside slice.
+    let inner = BackendSpec::parse(&format!("slice@512+18:(gpt@1:file:{})", image.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let mut b = [0u8; 18];
+    inner.read_at(0, &mut b).unwrap();
+    assert_eq!(&b, b"partition-one-data");
+
+    // `buse parts` lists the GPT.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args(["parts", &format!("file:{}", image.display())])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("scheme: gpt"), "{stdout}");
+    assert!(stdout.contains("part-one"), "{stdout}");
+    assert!(stdout.contains("part-two"), "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

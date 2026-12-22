@@ -4,6 +4,7 @@
 #![cfg(feature = "crypto")]
 
 use buse::backends::{BackendSpec, MemoryBackend};
+use buse::ciphers::CIPHERS;
 use buse::drivers::{Enc, Raid0, Raid1};
 use buse::{BlockDevice, Error};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -270,4 +271,89 @@ fn encrypted_mirrored_pairs_under_raid0() {
     dev.read_at(0, &mut plain).unwrap();
     assert_ne!(read_raw(&a0, 0, 4096), plain[0..4096]);
     assert_ne!(read_raw(&b0, 0, 4096), plain[4096..8192]);
+}
+
+#[test]
+fn all_registered_ciphers_roundtrip_and_validate_keys() {
+    assert!(!CIPHERS.is_empty());
+    for info in CIPHERS {
+        assert!(
+            info.available(),
+            "{} should be available with --features crypto",
+            info.name
+        );
+        let seed = (info.key_len as u8).wrapping_mul(7).wrapping_add(1);
+        let key = key_bytes(seed, info.key_len);
+
+        // Direct constructor + ciphertext-on-backing check.
+        let raw = mem(64 * 1024);
+        let dev = Enc::new(as_dev(&raw), info.name, &key)
+            .unwrap_or_else(|e| panic!("{}: {e}", info.name));
+        assert_eq!(dev.cipher_name(), info.name);
+        let data = pattern(0x1000 + info.key_len as u64, 8192);
+        dev.write_at(0, &data).unwrap();
+        let stored = read_raw(&raw, 0, data.len());
+        assert_ne!(stored, data, "{} wrote plaintext", info.name);
+        let dev2 = Enc::new(as_dev(&raw), info.name, &key).unwrap();
+        let mut got = vec![0u8; data.len()];
+        dev2.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data, "{} roundtrip failed", info.name);
+
+        // Partial-sector read-modify-write and cross-sector I/O.
+        let patch = pattern(0x55, 333);
+        dev.write_at(100, &patch).unwrap();
+        let mut got_patch = vec![0u8; patch.len()];
+        dev.read_at(100, &mut got_patch).unwrap();
+        assert_eq!(got_patch, patch, "{} partial RMW failed", info.name);
+        cross_boundary(&dev, 512);
+        assert_bounds(&dev);
+
+        // Wrong key length is rejected.
+        assert!(
+            Enc::new(as_dev(&mem(64 * 1024)), info.name, &key[..info.key_len - 1]).is_err(),
+            "{} accepted a short key",
+            info.name
+        );
+
+        // Grammar/spec path works with inline hex keys, and aliases canonicalize.
+        let spec = format!(
+            "enc@{}:hex:{}:(mem:64K)",
+            info.name,
+            key_hex(seed, info.key_len)
+        );
+        let spec_dev = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
+        assert_eq!(spec_dev.size(), 64 * 1024);
+        cross_boundary(&*spec_dev, 512);
+        if let Some(alias) = info.aliases.first() {
+            let alias_dev = Enc::new(as_dev(&mem(64 * 1024)), alias, &key)
+                .unwrap_or_else(|e| panic!("{} alias {alias}: {e}", info.name));
+            assert_eq!(alias_dev.cipher_name(), info.name);
+        }
+    }
+}
+
+#[test]
+fn ciphers_cli_lists_registry() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args(["ciphers"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for info in CIPHERS {
+        assert!(
+            stdout.contains(info.name),
+            "missing {} in:\n{stdout}",
+            info.name
+        );
+    }
+    assert!(stdout.contains("aes-256-xts"));
+    assert!(stdout.contains("sm4-xts"));
+    assert!(stdout.contains("chacha20"));
+    assert!(stdout.contains("audited"));
+    assert!(stdout.contains("yes"));
 }
