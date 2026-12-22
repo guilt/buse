@@ -320,5 +320,67 @@ fn qemu_generated_formats_roundtrip_and_layering() {
     assert!(stdout.contains("scheme: gpt"), "{stdout}");
     assert!(stdout.contains("name=data"), "{stdout}");
 
+    // QCOW2 backing chain: inherit data from a relative backing file, COW on
+    // partial write, and leave the backing file unchanged.
+    let base = dir.join("base.qcow2");
+    assert!(qemu_create(&base, "qcow2", "1M", &[]));
+    let base_dev = BackendSpec::parse(&format!("qcow2:{}", base.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let base_data = pattern(0xBEEF, 8192);
+    base_dev.write_at(0, &base_data).unwrap();
+    base_dev.flush().unwrap();
+    drop(base_dev);
+
+    let overlay = dir.join("overlay.qcow2");
+    let out = Command::new("qemu-img")
+        .current_dir(&dir)
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "-b",
+            "base.qcow2",
+            "-F",
+            "qcow2",
+            "overlay.qcow2",
+            "1M",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img overlay failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let overlay_dev = BackendSpec::parse(&format!("qcow2:{}", overlay.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let mut inherited = vec![0u8; base_data.len()];
+    overlay_dev.read_at(0, &mut inherited).unwrap();
+    assert_eq!(inherited, base_data, "overlay did not inherit backing data");
+
+    let patch = pattern(0xCAFE, 333);
+    overlay_dev.write_at(1000, &patch).unwrap();
+    let mut cluster = vec![0u8; base_data.len()];
+    overlay_dev.read_at(0, &mut cluster).unwrap();
+    assert_eq!(&cluster[..1000], &base_data[..1000]);
+    assert_eq!(&cluster[1000..1333], &patch[..]);
+    assert_eq!(&cluster[1333..], &base_data[1333..]);
+    assert_eq!(overlay_dev.size(), base_data.len() as u64 * 128);
+    drop(overlay_dev);
+    qemu_check(&overlay);
+
+    let base_again = BackendSpec::parse(&format!("qcow2:{}", base.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut base_got = vec![0u8; base_data.len()];
+    base_again.read_at(0, &mut base_got).unwrap();
+    assert_eq!(base_got, base_data, "backing file was modified");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,33 @@
+[package]
+name = "buse-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+buse = { path = ".." }
+
+[[bin]]
+name = "backend_spec"
+path = "fuzz_targets/backend_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partition_tables"
+path = "fuzz_targets/partition_tables.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false

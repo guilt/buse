@@ -1,0 +1,6 @@
+# RustFuzz/cargo-fuzz artifacts
+target/
+corpus/
+artifacts/
+coverage/
+Cargo.lock

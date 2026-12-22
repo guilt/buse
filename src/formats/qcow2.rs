@@ -1,14 +1,15 @@
 //! QCOW2 disk image backend (v2/v3, uncompressed sparse clusters).
 //!
-//! Supported: standard uncompressed qcow2 images with no backing file and no
-//! encryption (the `qemu-img create -f qcow2` default). Copy-on-write and
-//! refcount maintenance are implemented so writes work on snapshots/shared
-//! clusters. Compressed clusters, backing files, external data files and
-//! internal encryption are rejected with a clear error.
+//! Supported: standard uncompressed qcow2 images, including read-only backing
+//! file chains (relative paths resolved from the image directory) and COW
+//! writes. Refcount maintenance is implemented. Compressed clusters, internal
+//! snapshots, external data files and internal encryption are rejected with a
+//! clear error.
 
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
 use crate::volumes::{be_u32, be_u64};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAGIC: &[u8; 4] = b"QFI\xfb";
@@ -37,6 +38,7 @@ struct State {
 /// QCOW2 image exposed as a [`BlockDevice`].
 pub struct Qcow2Backend {
     inner: Arc<dyn BlockDevice>,
+    backing: Option<Box<dyn BlockDevice>>,
     read_only: bool,
     state: Mutex<State>,
 }
@@ -55,6 +57,10 @@ impl State {
 
 impl Qcow2Backend {
     pub fn open(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        Self::open_depth(inner, 0)
+    }
+
+    pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
         if inner.size() < 72 {
             return Err(Error::invalid("qcow2: image is too small for a header"));
         }
@@ -72,9 +78,50 @@ impl Qcow2Backend {
         }
         let backing_offset = be_u64(&header[8..16]);
         let backing_size = be_u32(&header[16..20]);
-        if backing_offset != 0 || backing_size != 0 {
-            return Err(Error::unsupported("qcow2: backing files are not supported"));
+        if (backing_offset == 0) != (backing_size == 0) {
+            return Err(Error::invalid("qcow2: incomplete backing file fields"));
         }
+        let backing = if backing_size != 0 {
+            if backing_size > 4096 {
+                return Err(Error::invalid(format!(
+                    "qcow2: backing file path is too long ({backing_size} bytes)"
+                )));
+            }
+            let end = backing_offset
+                .checked_add(u64::from(backing_size))
+                .ok_or_else(|| Error::invalid("qcow2: backing file path offset overflows"))?;
+            if end > inner.size() {
+                return Err(Error::invalid(
+                    "qcow2: backing file path extends beyond image",
+                ));
+            }
+            let mut raw = vec![0u8; backing_size as usize];
+            inner.read_at(backing_offset, &mut raw)?;
+            while raw.last() == Some(&0) {
+                raw.pop();
+            }
+            let name = String::from_utf8(raw)
+                .map_err(|_| Error::invalid("qcow2: backing file path is not UTF-8"))?;
+            if name.is_empty() {
+                return Err(Error::invalid("qcow2: empty backing file path"));
+            }
+            let image_path = inner.path().ok_or_else(|| {
+                Error::unsupported(
+                    "qcow2: backing files require the image to be opened from a file path",
+                )
+            })?;
+            let backing_path: PathBuf = if Path::new(&name).is_absolute() {
+                PathBuf::from(&name)
+            } else {
+                image_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&name)
+            };
+            Some(super::open_backing(&backing_path, depth + 1)?)
+        } else {
+            None
+        };
         let cluster_bits = be_u32(&header[20..24]);
         if !(9..=21).contains(&cluster_bits) {
             return Err(Error::invalid(format!(
@@ -184,9 +231,11 @@ impl Qcow2Backend {
                 "qcow2: virtual size exceeds L1 table coverage",
             ));
         }
+        let read_only = inner.read_only();
         Ok(Self {
             inner,
-            read_only: false, // set below after inherit
+            backing,
+            read_only,
             state: Mutex::new(State {
                 virtual_size,
                 cluster_size,
@@ -198,10 +247,6 @@ impl Qcow2Backend {
                 refcount_bits,
                 refcount_block_entries,
             }),
-        })
-        .map(|mut backend| {
-            backend.read_only = backend.inner.read_only();
-            backend
         })
     }
 
@@ -398,7 +443,20 @@ impl Qcow2Backend {
                     }
                     self.inner.read_at(abs, &mut out[..n])?;
                 }
-                None => out[..n].fill(0),
+                None => {
+                    if let Some(backing) = &self.backing {
+                        let avail = backing.size().saturating_sub(pos);
+                        let take = (n as u64).min(avail) as usize;
+                        if take > 0 {
+                            backing.read_at(pos, &mut out[..take])?;
+                        }
+                        if take < n {
+                            out[take..n].fill(0);
+                        }
+                    } else {
+                        out[..n].fill(0);
+                    }
+                }
             }
             pos += n as u64;
             out = &mut out[n..];
@@ -436,6 +494,18 @@ impl Qcow2Backend {
                 None => {
                     let new_cluster = self.alloc_cluster(state)?;
                     let new_offset = new_cluster * state.cluster_size;
+                    if let Some(backing) = &self.backing {
+                        // Preserve the inherited backing data for unwritten
+                        // parts of the freshly allocated cluster.
+                        let mut copy = vec![0u8; state.cluster_size as usize];
+                        let virtual_cluster_start = cluster * state.cluster_size;
+                        let avail = backing.size().saturating_sub(virtual_cluster_start);
+                        let take = (state.cluster_size).min(avail) as usize;
+                        if take > 0 {
+                            backing.read_at(virtual_cluster_start, &mut copy[..take])?;
+                        }
+                        self.inner.write_at(new_offset, &copy)?;
+                    }
                     self.ensure_l2_for_set(state, cluster)?;
                     self.set_l2_entry(state, cluster, new_offset)?;
                     new_offset

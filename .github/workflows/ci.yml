@@ -40,6 +40,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
+      - name: Docs up to date
+        run: make docs-check
+
       - name: Test (default features)
         run: cargo test --release --locked
 

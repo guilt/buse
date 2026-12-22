@@ -82,11 +82,23 @@ impl VmdkBackend {
         }
         // Descriptor present means monolithic sparse; parse createType if possible.
         if descriptor_offset != 0 && descriptor_size != 0 {
-            let mut desc = vec![0u8; (descriptor_size * SECTOR_SIZE) as usize];
+            if descriptor_size > 2048 {
+                return Err(Error::invalid(format!(
+                    "VMDK: descriptor size {descriptor_size} sectors is too large"
+                )));
+            }
+            let desc_len = descriptor_size
+                .checked_mul(SECTOR_SIZE)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::invalid("VMDK: descriptor size overflows"))?;
             let off = descriptor_offset
                 .checked_mul(SECTOR_SIZE)
                 .ok_or_else(|| Error::invalid("VMDK: descriptor offset overflows"))?;
-            if off + desc.len() as u64 <= inner.size() {
+            let desc_end = off
+                .checked_add(desc_len as u64)
+                .ok_or_else(|| Error::invalid("VMDK: descriptor range overflows"))?;
+            if desc_end <= inner.size() {
+                let mut desc = vec![0u8; desc_len];
                 inner.read_at(off, &mut desc)?;
                 let text = String::from_utf8_lossy(&desc);
                 if text.contains("parentCID=") && !text.contains("parentCID=ffffffff") {
@@ -99,7 +111,9 @@ impl VmdkBackend {
         let grain_bytes = grain_sectors
             .checked_mul(SECTOR_SIZE)
             .ok_or_else(|| Error::invalid("VMDK: grain size overflows"))?;
-        let num_grains = capacity_sectors.div_ceil(grain_sectors) as usize;
+        let num_grains_u64 = capacity_sectors.div_ceil(grain_sectors);
+        let num_grains = usize::try_from(num_grains_u64)
+            .map_err(|_| Error::invalid("VMDK: virtual disk is too large for this platform"))?;
         let num_gt_entries = num_grains.div_ceil(num_gtes_per_gt);
         let gd_bytes = (num_gt_entries as u64)
             .checked_mul(4)
@@ -107,10 +121,15 @@ impl VmdkBackend {
         let gd_off = gd_offset
             .checked_mul(SECTOR_SIZE)
             .ok_or_else(|| Error::invalid("VMDK: grain directory offset overflows"))?;
-        if gd_off + gd_bytes > inner.size() {
+        let gd_end = gd_off
+            .checked_add(gd_bytes)
+            .ok_or_else(|| Error::invalid("VMDK: grain directory range overflows"))?;
+        if gd_end > inner.size() {
             return Err(Error::invalid("VMDK: grain directory extends beyond image"));
         }
-        let mut raw = vec![0u8; gd_bytes as usize];
+        let gd_len = usize::try_from(gd_bytes)
+            .map_err(|_| Error::invalid("VMDK: grain directory is too large"))?;
+        let mut raw = vec![0u8; gd_len];
         inner.read_at(gd_off, &mut raw)?;
         let dir: Vec<u32> = raw.as_chunks::<4>().0.iter().map(|c| le_u32(c)).collect();
         let size = capacity_sectors

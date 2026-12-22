@@ -162,10 +162,16 @@ impl VhdxBackend {
 
         // Parse metadata items.
         let md_len = u64::from(metadata_region.length);
-        if metadata_region.offset + md_len > inner.size() || md_len < 64 * 1024 {
+        let md_end = metadata_region
+            .offset
+            .checked_add(md_len)
+            .ok_or_else(|| Error::invalid("VHDX: metadata region offset overflows"))?;
+        if md_end > inner.size() || !(64 * 1024..=64 * 1024 * 1024).contains(&md_len) {
             return Err(Error::invalid("VHDX: invalid metadata region"));
         }
-        let mut md = vec![0u8; md_len as usize];
+        let md_len = usize::try_from(md_len)
+            .map_err(|_| Error::invalid("VHDX: metadata region is too large"))?;
+        let mut md = vec![0u8; md_len];
         inner.read_at(metadata_region.offset, &mut md)?;
         if &md[0..8] != b"metadata" {
             return Err(Error::invalid("VHDX: missing metadata signature"));
@@ -232,19 +238,27 @@ impl VhdxBackend {
                 "VHDX: invalid virtual size {virtual_size}"
             )));
         }
-        if bat_region.offset + u64::from(bat_region.length) > inner.size() {
+        let bat_end = bat_region
+            .offset
+            .checked_add(u64::from(bat_region.length))
+            .ok_or_else(|| Error::invalid("VHDX: BAT region offset overflows"))?;
+        if bat_end > inner.size() {
             return Err(Error::invalid("VHDX: BAT region out of range"));
         }
         let payload_blocks = virtual_size.div_ceil(block_size);
         let bitmap_blocks = payload_blocks.div_ceil(chunk_ratio).max(1);
-        let needed_entries = payload_blocks + bitmap_blocks;
+        let needed_entries = payload_blocks
+            .checked_add(bitmap_blocks)
+            .ok_or_else(|| Error::invalid("VHDX: BAT entry count overflows"))?;
         let bat_entries_bytes = needed_entries
             .checked_mul(8)
             .ok_or_else(|| Error::invalid("VHDX: BAT size overflows"))?;
         if bat_entries_bytes > u64::from(bat_region.length) {
             return Err(Error::invalid("VHDX: BAT region is too small"));
         }
-        let mut raw_bat = vec![0u8; bat_entries_bytes as usize];
+        let bat_len = usize::try_from(bat_entries_bytes)
+            .map_err(|_| Error::invalid("VHDX: BAT is too large for this platform"))?;
+        let mut raw_bat = vec![0u8; bat_len];
         inner.read_at(bat_region.offset, &mut raw_bat)?;
         let bat: Vec<u64> = raw_bat
             .as_chunks::<8>()

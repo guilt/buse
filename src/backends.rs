@@ -267,6 +267,10 @@ impl BlockDevice for FileBackend {
         *self.size.write().expect("file backend size poisoned") = new_size;
         Ok(())
     }
+
+    fn path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
 }
 
 /// Drivers available through backend specs: RAID/escrow transforms, sector

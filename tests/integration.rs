@@ -296,6 +296,80 @@ fn nested_topology_cli_info() {
 }
 
 #[test]
+fn cli_help_version_create_make_vhd_and_info() {
+    let bin = env!("CARGO_BIN_EXE_buse");
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let version = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        version.contains(&format!("buse {}", env!("CARGO_PKG_VERSION"))),
+        "{version}"
+    );
+
+    let out = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "create", "info", "nbd", "attach", "ciphers", "parts", "gpt@N",
+    ] {
+        assert!(help.contains(needle), "help missing {needle}: {help}");
+    }
+
+    let dir = temp_dir("cli");
+    let raw = dir.join("disk.raw");
+    let out = std::process::Command::new(bin)
+        .args(["create", raw.to_str().unwrap(), "--size", "4K"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::metadata(&raw).unwrap().len(), 4096);
+
+    let vhd = dir.join("disk.vhd");
+    let out = std::process::Command::new(bin)
+        .args(["create", vhd.to_str().unwrap(), "--size", "4K", "--vhd"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::metadata(&vhd).unwrap().len(), 4096 + 512);
+
+    let wrapped = dir.join("wrapped.vhd");
+    let out = std::process::Command::new(bin)
+        .args(["make-vhd", raw.to_str().unwrap(), wrapped.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::metadata(&wrapped).unwrap().len(), 4096 + 512);
+
+    let out = std::process::Command::new(bin)
+        .args(["info", &format!("vhd:{}", wrapped.display())])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let info = String::from_utf8_lossy(&out.stdout);
+    assert!(info.contains("size: 4096 bytes"), "{info}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fixed_vhd_footer_and_roundtrip() {
     let dir = temp_dir("vhd");
 

@@ -1,18 +1,10 @@
 //! Container disk-image formats.
 //!
-//! Format backends sit *below* volume parsers and *above* raw byte sources:
-//!
-//! ```mermaid
-//! flowchart BT
-//!     SRC["byte source<br/>file: · mem:"] --> FMT["image format<br/>vhd · vhdx · qcow2 · vmdk"]
-//!     FMT --> TR["transform<br/>enc · raid* · ..."]
-//!     TR --> VP["volume parser<br/>gpt · mbr · apm<br/>future: LUKS · VeraCrypt · BitLocker"]
-//!     VP --> APP["filesystem / application"]
-//! ```
-//!
-//! Each format implements [`crate::block::BlockDevice`], so any format can be
-//! sliced by any volume parser or wrapped by any transform. Formats that need
-//! scratch space allocate clusters through the underlying device (`resize`).
+//! Format backends sit *below* partition-table volume parsers and *above* raw
+//! byte sources. Each format implements [`crate::block::BlockDevice`], so any
+//! format can be sliced by any volume parser or wrapped by any transform.
+//! Formats that need scratch space allocate clusters through the underlying
+//! device (`resize`).
 
 mod qcow2;
 mod vhd;
@@ -24,41 +16,94 @@ pub use vhd::VhdBackend;
 pub use vhdx::VhdxBackend;
 pub use vmdk::VmdkBackend;
 
+use crate::backends::FileBackend;
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
+use std::path::Path;
 use std::sync::Arc;
 
-/// Open an image format using the magic bytes at the start of `dev`.
-/// Used by `format:auto` style helpers and tests; grammar drivers select the
-/// format explicitly (`vhd:`, `vhdx:`, `qcow2:`, `vmdk:`).
-pub fn open_auto(dev: Arc<dyn BlockDevice>) -> Result<Box<dyn BlockDevice>> {
+const MAX_BACKING_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedFormat {
+    Vhd,
+    Vhdx,
+    Qcow2,
+    Vmdk,
+}
+
+fn detect(dev: &dyn BlockDevice) -> Result<Option<DetectedFormat>> {
     let mut magic = [0u8; 8];
     if dev.size() >= 8 {
         dev.read_at(0, &mut magic)?;
     }
-    if magic == *b"conectix" || (dev.size() >= 512 && footer_cookie(&*dev)? == *b"conectix") {
-        return Ok(Box::new(VhdBackend::open(dev)?));
+    if magic == *b"vhdxfile" {
+        return Ok(Some(DetectedFormat::Vhdx));
     }
     if magic[0..4] == *b"QFI\xfb" {
-        return Ok(Box::new(Qcow2Backend::open(dev)?));
+        return Ok(Some(DetectedFormat::Qcow2));
     }
     if magic[0..4] == *b"KDMV" {
-        return Ok(Box::new(VmdkBackend::open(dev)?));
+        return Ok(Some(DetectedFormat::Vmdk));
     }
-    if magic[0..8] == *b"vhdxfile" {
-        return Ok(Box::new(VhdxBackend::open(dev)?));
+    if magic == *b"conectix" {
+        return Ok(Some(DetectedFormat::Vhd));
     }
-    Err(Error::unsupported(
-        "unknown image format (expected VHD, VHDX, qcow2 or VMDK)",
-    ))
+    if let Some(cookie) = footer_cookie(dev)? {
+        if cookie == *b"conectix" {
+            return Ok(Some(DetectedFormat::Vhd));
+        }
+    }
+    Ok(None)
 }
 
-fn footer_cookie(dev: &dyn BlockDevice) -> Result<[u8; 8]> {
-    let mut cookie = [0u8; 8];
+fn footer_cookie(dev: &dyn BlockDevice) -> Result<Option<[u8; 8]>> {
     let size = dev.size();
     if size < 512 {
-        return Ok(cookie);
+        return Ok(None);
     }
+    let mut cookie = [0u8; 8];
     dev.read_at(size - 512, &mut cookie)?;
-    Ok(cookie)
+    Ok(Some(cookie))
+}
+
+fn open_detected(
+    dev: Arc<dyn BlockDevice>,
+    format: DetectedFormat,
+    depth: usize,
+) -> Result<Box<dyn BlockDevice>> {
+    if depth > MAX_BACKING_DEPTH {
+        return Err(Error::invalid(format!(
+            "image parent/backing chain is too deep (maximum {MAX_BACKING_DEPTH})"
+        )));
+    }
+    match format {
+        DetectedFormat::Vhd => Ok(Box::new(VhdBackend::open(dev)?)),
+        DetectedFormat::Vhdx => Ok(Box::new(VhdxBackend::open(dev)?)),
+        DetectedFormat::Qcow2 => Ok(Box::new(Qcow2Backend::open_depth(dev, depth)?)),
+        DetectedFormat::Vmdk => Ok(Box::new(VmdkBackend::open(dev)?)),
+    }
+}
+
+/// Open a linked backing/parent file read-only, auto-detecting its format.
+/// Unknown formats are treated as raw images.
+pub(crate) fn open_backing(path: &Path, depth: usize) -> Result<Box<dyn BlockDevice>> {
+    if depth > MAX_BACKING_DEPTH {
+        return Err(Error::invalid(format!(
+            "image parent/backing chain is too deep (maximum {MAX_BACKING_DEPTH})"
+        )));
+    }
+    let raw = FileBackend::open(path, true)?;
+    match detect(&raw)? {
+        Some(format) => open_detected(Arc::new(raw), format, depth),
+        None => Ok(Box::new(raw)),
+    }
+}
+
+/// Open an image format using the magic bytes at the start/end of `dev`.
+pub fn open_auto(dev: Arc<dyn BlockDevice>) -> Result<Box<dyn BlockDevice>> {
+    let format = detect(&*dev)?.ok_or_else(|| {
+        Error::unsupported("unknown image format (expected VHD, VHDX, qcow2 or VMDK)")
+    })?;
+    open_detected(dev, format, 0)
 }

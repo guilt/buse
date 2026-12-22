@@ -9,6 +9,11 @@ block devices". It exposes a portable `BlockDevice` backend as a real OS block
 volume on Linux, macOS, and Windows, with an in-process NBD server for
 everything else.
 
+Docs: [User guide](docs/USER_GUIDE.md) ·
+[Generated CLI reference](docs/CLI.md) ·
+[Developing](develop.md) ·
+[Changelog](CHANGELOG.md)
+
 ```mermaid
 flowchart TB
     APP["filesystem / application"]
@@ -36,7 +41,22 @@ flowchart TB
 | macOS | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel` and `xcode-27` CI images (`tests/platform_macos.rs`, 4/4) |
 | Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | implemented for Vista+: CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX); platform tests pass on GitHub `windows-2022`, `windows-2025` and `windows-11-arm` CI (real VHD attach/detach, 5/5) |
 | Any | **NBD** server (TCP + Unix socket) for remote/VM/other clients | implemented, tested |
-| Images & slices | **Container formats**: VHD, VHDX, qcow2, VMDK; **partition parsers**: GPT, MBR, APM, arbitrary `slice` | implemented, tested (including external `qemu-img check` where qemu is available) |
+| Images & slices | **Container formats**: VHD, VHDX, qcow2, VMDK; **partition parsers**: GPT, MBR, APM, arbitrary `slice` | subset implemented and tested — see [Reality check: what exists today](#reality-check-what-exists-today) for exact boundaries |
+
+### Reality check: what exists today
+
+This table is the source of truth for feature claims; anything not listed here
+is not implemented yet.
+
+| Area | Implemented and tested | Not implemented / explicitly rejected |
+|---|---|---|
+| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
+| OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files | live non-file backends on macOS/Windows; direct `libublksrv` integration; filesystems/mounting helpers |
+| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf volume formats, PQC key slots, threshold shares, cascades, BitLocker/VeraCrypt/LUKS/FileVault volume parsers |
+| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM/RAID metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
+| Image formats | **VHD** fixed + dynamic read/write; **VHDX** basic dynamic read/write for BAT states 0/2/3/6; **qcow2** v2/v3 uncompressed read/write with refcounts/COW and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1 read/write | VHD differencing; VHDX differencing, state-7 partial blocks/sector bitmaps, log replay; qcow2 internal snapshots, compressed clusters, external data files, internal encryption, refcount orders other than 8/16/32-bit; VMDK stream-optimized/split/flat/differencing |
+| OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
+| Fuzzing | deterministic parser/spec robustness smoke test in normal `cargo test`; `cargo-fuzz` targets for `backend_spec`, `partition_tables`, `formats`; scheduled fuzz workflow | continuous OSS-Fuzz integration and backing-chain/differencing corpora |
 
 The macOS route produces a *local* `/dev/diskN` block device (not a network
 volume), so it avoids the TCC `SystemPolicyNetworkVolumes` gate that blocks
@@ -74,6 +94,10 @@ tar -xzf buse-darwin-arm64.tar.gz
 cargo build --release
 ./target/release/buse --help
 ```
+
+Convenience targets: `make build` (with `crypto`), `make check`
+(fmt/clippy/tests/docs), `make docs` (regenerate `docs/CLI.md`), and
+`make fuzz-smoke`. See [`develop.md`](develop.md) for the full workflow.
 
 The core has no external Rust crate dependencies — only the Rust toolchain (std).
 The optional **`crypto`** feature adds the `enc` driver and cipher registry
@@ -423,9 +447,13 @@ Supported container formats:
   0/2/3/6. Partial sector-bitmap blocks (state 7), differencing disks and log
   replay are rejected with a clear error.
 * **qcow2** (`qcow2:`): v2/v3 uncompressed clusters, read/write with refcount
-  accounting and copy-on-write for shared clusters. Backing files, internal
-  snapshots, compressed clusters, external data files and internal encryption
-  are rejected (use an `enc@...` wrapper for encryption).
+  accounting and copy-on-write for shared clusters. Backing-file chains are
+  supported read-only: relative backing paths are resolved from the image file's
+  directory (maximum chain depth 8), inherited data is read through, and writes
+  copy-on-write into the overlay. Backing files need a file path (not a `mem:`
+  or opaque nested backend). Internal snapshots, compressed clusters, external
+  data files and internal encryption are rejected (use an `enc@...` wrapper for
+  encryption). Refcount orders 3/4 (8/16/32-bit entries) are supported.
 * **VMDK** (`vmdk:`): monolithic/hosted sparse v1 extents (the default
   `qemu-img create -f vmdk` layout), read/write. Stream-optimized, split and
   differencing extents are rejected.
@@ -457,14 +485,33 @@ backends over NBD instead (`buse nbd <spec>`).
 | Suite | What it covers | How to run |
 |---|---|---|
 | `tests/drivers.rs` (21) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs, nested topology parsing/Display and composed RAID-0-over-RAID-1 / RAID-5-over-mirrors — all RAM-backed | `cargo test --test drivers` |
-| `tests/integration.rs` (8) | NBD protocol round trips, backends, VHD footer, size parsing, nested topology CLI `info` | `cargo test --test integration` |
+| `tests/integration.rs` (9) | NBD protocol round trips, backends, VHD footer, size parsing, nested topology CLI `info`, `--version`/`--help`/`create`/`make-vhd`/`info` CLI flows | `cargo test --test integration` |
 | `tests/keys.rs` (4) | key specs (`hex:`, `base64:`, auto-detect, `env:`, `file:`, `utf8:`), `enc` grammar parse/Display/errors, nested encrypted-pair spec, cipher registry aliases/canonicalization | `cargo test --test keys` |
 | `tests/crypto.rs` (5, `crypto` feature) | every registered cipher round trip with ciphertext-on-backing check, wrong-key rejection, unaligned RMW, read-only, env key, standalone CLI `info`/`ciphers`, encrypted mirrored pairs under RAID-0 | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` (6) | GPT (512/4096 sectors, CRC checks), MBR primaries + extended/logical EBRs, APM, `SliceDevice` bounds/read-only, volume driver grammar/Display/errors, real-file partition slicing and `buse parts` | `cargo test --test volumes` |
-| `tests/formats.rs` (2) | fixed VHD backend/grammar/auto-detect; qemu-generated qcow2, VMDK, dynamic/fixed VHD and VHDX read/write, external `qemu-img check`, GPT-inside-qcow2 layering and `buse parts` through a format wrapper (qemu cases skip if `qemu-img` is absent) | `cargo test --test formats` |
+| `tests/formats.rs` (2) | fixed VHD backend/grammar/auto-detect; qemu-generated qcow2, VMDK, dynamic/fixed VHD and VHDX read/write, qcow2 backing-file overlay inheritance + COW, external `qemu-img check`, GPT-inside-qcow2 layering and `buse parts` through a format wrapper (qemu cases skip if `qemu-img` is absent) | `cargo test --test formats` |
+| `tests/fuzz_smoke.rs` (1) | deterministic malformed/truncated input smoke pass over partition parsers, VHD/VHDX/qcow2/VMDK backends, backend-spec grammar and key-spec parsing | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` (4) | real `diskutil image attach`: `/dev/rdiskN` write/read lands in the image, detach, read-only attach rejects writes, bad targets | `cargo test` on macOS (runs automatically, no root) |
 | `tests/platform_linux.rs` (4, `#[ignore]`) | real ublk: `/dev/ublkbN` I/O and capacity, RAID-5 + escrow + RAID-Z, read-only, `detach` by node/id, ext4 `mkfs`/`mount`/remount | `scripts/vm-test-linux.sh`, or on a Linux host as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (5, `#[ignore]`) | real `virtdisk.dll` on Windows 7+: VHD attach/write/read/detach, backing-file check, read-only attach, `make-vhd`, bad backends; on Vista: clean "unsupported" error and skipped attach tests | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
+
+### Fuzzing
+
+The normal test suite includes deterministic malformed-input checks in
+`tests/fuzz_smoke.rs` so parser hardening runs on every CI invocation. Full
+libFuzzer targets live in the standalone [`fuzz/`](fuzz/) Cargo project:
+
+```sh
+cargo install cargo-fuzz
+cargo +nightly fuzz run backend_spec
+cargo +nightly fuzz run partition_tables
+cargo +nightly fuzz run formats
+```
+
+A scheduled GitHub workflow (`.github/workflows/fuzz.yml`) runs short fuzz
+passes for each target. The fuzzers assert that malformed/truncated inputs are
+rejected cleanly (no panics, overflows, or unbounded allocations); they are not
+yet connected to OSS-Fuzz.
 
 ### Linux platform tests in QEMU
 
@@ -508,7 +555,7 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
 ### CI / CD
 
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `rustfmt`,
-  `clippy -D warnings`, and the test suites across **all standard
+  `clippy -D warnings`, `make docs-check`, and the test suites across **all standard
   GitHub-hosted runner images** (free for public repositories):
   * Linux: `ubuntu-22.04` (kernel 5.15), `ubuntu-24.04` (6.8), `ubuntu-26.04`
     (7.0), each on x64 and arm64, plus `ubuntu-slim`.
@@ -609,14 +656,19 @@ specifications:
   AES and (X)ChaCha20 are independently audited/constant-time upstream; the
   extra RustCrypto cipher families are unaudited compatibility/agility options.
   The legacy rust9x Windows packages omit the `crypto` feature.
-* Disk image formats are raw container backends: VHD/VHDX/qcow2/VMDK snapshot
-  chains, backing/parent files, compressed clusters, internal format
-  encryption, VHDX log replay and partial-block sector bitmaps are intentionally
-  rejected rather than guessed. `buse` does not yet parse LUKS/VeraCrypt/
-  BitLocker/FileVault volume headers or filesystems; those become volume-parser
-  drivers above the current `BlockDevice` layer. OCI/Docker images are layered
-  tar archives, not block devices, and belong in a filesystem/overlay layer
-  above this one.
+* Disk image formats are raw container backends with deliberate limits (see
+  [Reality check](#reality-check-what-exists-today)): qcow2 supports read-only
+  backing-file chains but rejects internal snapshots, compressed clusters,
+  external data files and internal encryption; VHD rejects differencing; VHDX
+  rejects state-7 partial blocks/sector bitmaps, differencing and log replay;
+  VMDK supports sparse v1 extents only (not stream-optimized, split, flat or
+  differencing). `buse` does not yet parse LUKS/VeraCrypt/BitLocker/FileVault
+  volume headers or filesystems; those become volume-parser drivers above the
+  current `BlockDevice` layer. OCI/Docker images are layered tar archives, not
+  block devices, and belong in a filesystem/overlay layer above this one.
+* Parser fuzzing currently consists of deterministic smoke tests in CI plus
+  short scheduled libFuzzer passes; there is no continuous OSS-Fuzz deployment
+  or backing-chain/differencing fuzz corpus yet.
 * Linux backend is exercised in QEMU (Ubuntu 26.04 arm64, kernel 7.0) via
   `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-24.04` / `ubuntu-26.04`
   runners (x64 and arm64, real `ublk_drv`), not yet on bare-metal Linux.
@@ -677,13 +729,19 @@ flowchart TB
 | `src/error.rs` | `Error` / `Result` types |
 | `src/vhd.rs` | fixed VHD footer writer / parser |
 | `src/volumes/` | GPT, MBR, APM parsers and `SliceDevice` |
-| `src/formats/` | VHD, VHDX, qcow2 and VMDK image backends |
+| `src/formats/` | VHD, VHDX, qcow2 (with backing chains) and VMDK image backends |
+| `fuzz/` | standalone `cargo-fuzz` targets (`backend_spec`, `partition_tables`, `formats`) and instructions |
+| `docs/` | hand-written `USER_GUIDE.md` and generated `CLI.md` (`make docs`) |
+| `CHANGELOG.md` | release history |
+| `develop.md` | contributor/architecture/testing/fuzzing/release guide |
+| `Makefile` | build/test/check/docs/fuzz convenience targets |
 | `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` drivers |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix socket) |
 | `src/platform/` | Linux `ublk`, macOS DiskImages and Windows Virtual Disk API frontends |
 | `src/main.rs` | CLI |
 | `tests/` | integration and real platform test suites |
 | `scripts/vm-test-linux.sh` | boots Ubuntu 26.04 under QEMU and runs the Linux suite |
+| `scripts/gen-docs.sh` | generates `docs/CLI.md` from `buse --help` and `buse ciphers` |
 | `scripts/windows-legacy-smoke.ps1` | PowerShell smoke test for legacy Windows builds |
 | `.github/workflows/ci.yml`, `.github/workflows/release.yml` | CI matrix and release packaging |
 | `appveyor.yml` | AppVeyor config for Windows Server 2012 R2 (NT 6.3) |

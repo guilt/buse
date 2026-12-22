@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use std::path::Path;
 
 /// Standard sector size in bytes.
 pub const SECTOR_SIZE: u64 = 512;
@@ -43,6 +44,13 @@ pub trait BlockDevice: Send + Sync {
         Err(Error::unsupported(
             "resize is not supported by this block device",
         ))
+    }
+
+    /// Filesystem path of the underlying raw image, when this device is a
+    /// file-backed leaf. Container formats use this to resolve relative
+    /// backing/parent paths.
+    fn path(&self) -> Option<&Path> {
+        None
     }
 }
 
