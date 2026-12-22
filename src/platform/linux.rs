@@ -2,10 +2,15 @@
 //!
 //! `ublk` is a generic userspace block driver (mainline since Linux 6.0).
 //! buse serves its backend over a local Unix-socket NBD server and asks the
-//! `ublk` tool (from ubdsrv / ublk-tools) to create an NBD-backed ublk device:
+//! `ublk` tool (from ublksrv) to create an NBD-backed ublk device:
 //!
-//! ```text
-//! ublk add -t nbd -n <id> --unix <socket> --export_name buse [--read_only]
+//! ```mermaid
+//! flowchart LR
+//!     APP["application / filesystem"] --> DEV["/dev/ublkbN"]
+//!     DEV --> UBLK["ublk_drv"]
+//!     UBLK <-->|"NBD over Unix socket"| BUSE["buse NBD server"]
+//!     BUSE --> BACKEND["buse BlockDevice stack"]
+//!     TOOL["ublk add -t nbd"] -.->|creates| UBLK
 //! ```
 //!
 //! This gives a real `/dev/ublkbN` whose I/O is served by buse in userspace.
@@ -38,7 +43,7 @@ fn install_signal_handlers() {
 fn ublk_list_output() -> Result<String> {
     let out = Command::new("ublk").arg("list").output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            Error::unsupported("ublk tool not found; install ubdsrv / ublk-tools and load ublk_drv")
+            Error::unsupported("ublk tool not found; install ublksrv and load ublk_drv")
         } else {
             Error::Io(e)
         }

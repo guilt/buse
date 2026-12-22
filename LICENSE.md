@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
 
 ---
 
-buse has **zero Rust crate dependencies**. It builds on the platform facilities
-and open-source projects credited in the [Credits](README.md#credits) section of
-the README; those components remain under their own licenses.
+buse's core has **zero Rust crate dependencies**; the optional `crypto` feature
+builds on RustCrypto crates. buse builds on the platform facilities and
+open-source projects credited in the [Credits](README.md#credits) section of the
+README; those components remain under their own licenses.

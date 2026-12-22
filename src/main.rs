@@ -13,9 +13,10 @@ COMMANDS:
     create <path> --size <size> [--vhd]
         Create a raw sparse image (default) or a fixed VHD (--vhd).
 
-    make-vhd <raw> <out.vhd>
+    make-vhd <raw> [out.vhd]
         Wrap a raw image in a fixed VHD (for Windows attach).
-        Use the same path for <raw> and <out.vhd> to append in place.
+        Defaults to <raw>.vhd; use the same path for <raw> and <out.vhd>
+        to append in place.
 
     info <backend>
         Print size and block size of a backend.
@@ -69,7 +70,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
      quote paths containing commas, parentheses or spaces)
 
 KEY SPECS (for enc@...; prefer env:/file: over inline keys):
-    hex:<hex>   base64:<b64>   env:<VAR>   file:<path>   utf8:<text>
+    hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
+    file:<path>   utf8:<text> | text:<text>
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))
 
 SIZES:

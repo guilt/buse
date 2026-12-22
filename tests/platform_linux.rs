@@ -8,7 +8,7 @@
 //! sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1
 //! ```
 //!
-//! or use `scripts/vm/run-linux-tests.sh`, which boots an Ubuntu cloud image
+//! or use `scripts/vm-test-linux.sh`, which boots an Ubuntu cloud image
 //! under QEMU and runs this file against a real kernel. The `BUSE_BIN`
 //! environment variable can point at a prebuilt `buse` binary (useful inside
 //! a VM where the build directory does not exist).

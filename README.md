@@ -20,9 +20,10 @@ flowchart TB
         SRC["byte sources<br/>file: · mem:"]
         NBD["NBD server<br/>TCP · Unix socket"]
         VP --> TR --> FMT --> SRC
+        SRC -.-> NBD
     end
     APP --> VP
-    BUSE --> LINUX["Linux: ublk<br/>ublk add -t nbd<br/>/dev/ublkbN"]
+    NBD --> LINUX["Linux: ublk<br/>ublk add -t nbd<br/>/dev/ublkbN"]
     BUSE --> MAC["macOS: DiskImages<br/>diskutil image attach<br/>/dev/diskN"]
     BUSE --> WIN["Windows: Virtual Disk API<br/>virtdisk.dll VHD/VHDX<br/>PhysicalDriveN"]
 ```
@@ -32,7 +33,7 @@ flowchart TB
 | Platform | Mechanism | Status |
 |---|---|---|
 | Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | implemented, tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach (4/4) |
-| macOS | **DiskImages**: `diskutil image attach --noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on `macos-15`, `macos-26` and `xcode-27` CI images (`tests/platform_macos.rs`, 4/4) |
+| macOS | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel` and `xcode-27` CI images (`tests/platform_macos.rs`, 4/4) |
 | Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | implemented for Vista+: CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX); platform tests pass on GitHub `windows-2022`, `windows-2025` and `windows-11-arm` CI (real VHD attach/detach, 5/5) |
 | Any | **NBD** server (TCP + Unix socket) for remote/VM/other clients | implemented, tested |
 | Images & slices | **Container formats**: VHD, VHDX, qcow2, VMDK; **partition parsers**: GPT, MBR, APM, arbitrary `slice` | implemented, tested (including external `qemu-img check` where qemu is available) |
@@ -175,7 +176,7 @@ supported on macOS (use NBD for remote access).
 Run from an **Administrator** shell.
 
 ```powershell
-buse create disk.vhd --size 64M --vhd     # fixed VHD (sparse on NTFS)
+buse create disk.vhd --size 64M --vhd     # fixed VHD
 # or wrap an existing raw image:
 buse make-vhd disk.raw disk.vhd           # same path = append footer in place
 buse attach disk.vhd                      # -> \\.\PhysicalDriveN
@@ -337,20 +338,24 @@ export BUSE_KEY="hex:$(openssl rand -hex 64)"     # 64 bytes for aes-256-xts
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
 
 # Other standard ciphers use the same grammar (check `buse ciphers` for key bytes)
-export SM4_KEY="hex:$(openssl rand -hex 32)"      # 32 bytes for sm4-xts
+export SM4_KEY="hex:$(openssl rand -hex 32)"       # 32 bytes for sm4-xts
+export CAMELLIA_KEY="hex:$(openssl rand -hex 64)"  # 64 bytes for camellia-256-xts
+export CHACHA_KEY="hex:$(openssl rand -hex 32)"    # 32 bytes for chacha20
 buse info 'enc@sm4-xts:env:SM4_KEY:(mem:64K)'
 buse info 'enc@camellia-256-xts:env:CAMELLIA_KEY:(mem:64K)'
 buse info 'enc@chacha20:env:CHACHA_KEY:(mem:64K)'
 
 # Inline base64 / plain hex also work (visible in process list — for testing only)
-buse info 'enc@aes-128-xts:base64:<32-byte-key>:(mem:64K)'
-buse info 'enc@aes-256-xts:<128-hex-chars>:(mem:64K)'
+buse info "enc@aes-128-xts:base64:$(openssl rand -base64 32):(mem:64K)"
+buse info "enc@aes-256-xts:$(openssl rand -hex 64):(mem:64K)"
 
 # Encrypted mirror pairs under RAID-0 (each disk is encrypted, each pair mirrored)
+export KEY_A="hex:$(openssl rand -hex 64)"
+export KEY_B="hex:$(openssl rand -hex 64)"
 buse info 'raid0@4K:(enc@aes-256-xts:env:KEY_A:(raid1:mem:32K,mem:32K)),(enc@aes-256-xts:env:KEY_B:(raid1:mem:32K,mem:32K))'
 
-# Standalone encrypted file image served over NBD
-BUSE_KEY=hex:... buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --listen 127.0.0.1:10809 --export enc
+# Standalone encrypted file image served over NBD (uses the disk's key)
+buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --listen 127.0.0.1:10809 --export enc
 ```
 
 Details and caveats:
@@ -406,8 +411,8 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 # Decrypt a whole-disk encrypted image first, then parse its GPT
 buse info 'gpt@1:(enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))'
 
-# Or wrap a single partition in encryption
-buse info 'enc@aes-256-xts:env:KEY:(gpt@1:(qcow2:vm.qcow2))'
+# Or wrap a single partition in encryption (using the same BUSE_KEY as above)
+buse info 'enc@aes-256-xts:env:BUSE_KEY:(gpt@1:(qcow2:vm.qcow2))'
 ```
 
 Supported container formats:
@@ -583,8 +588,9 @@ specifications:
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
-  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and `cross-rs/cross`;
-  **AppVeyor** for the Windows Server 2012 R2 legacy smoke-test configuration.
+  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and
+  `taiki-e/install-action` (for `cross-rs/cross`); **AppVeyor** for the
+  Windows Server 2012 R2 legacy smoke-test configuration.
 
 ## Limitations / roadmap
 
@@ -612,64 +618,76 @@ specifications:
   tar archives, not block devices, and belong in a filesystem/overlay layer
   above this one.
 * Linux backend is exercised in QEMU (Ubuntu 26.04 arm64, kernel 7.0) via
-  `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-latest` runner (real
-  `ublk_drv`), not yet on bare-metal Linux.
+  `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-24.04` / `ubuntu-26.04`
+  runners (x64 and arm64, real `ublk_drv`), not yet on bare-metal Linux.
 * Windows support is scoped to **Vista+**: CLI/NBD/VHD creation work on Vista+,
   `attach`/`detach` require Windows 7+ (VHD) or Windows 8+ (VHDX). The Windows
   platform tests run on GitHub's Windows runners; the experimental
   `windows-vista-x64` and `windows-vista-x86` packages are built with rust9x.
-  No Windows qcow2 images are bundled (only user-supplied ISOs can be used
-  under QEMU TCG on this arm64 Mac).
 
 ## Layout
 
+```mermaid
+flowchart TB
+    subgraph ENTRY["entry points and frontends"]
+        MAIN["src/main.rs<br/>CLI"]
+        LINUX["src/platform/linux.rs<br/>ublk frontend"]
+        MACOS["src/platform/macos.rs<br/>DiskImages frontend"]
+        WINDOWS["src/platform/windows.rs<br/>Virtual Disk API frontend"]
+        NBD["src/nbd.rs<br/>fixed-newstyle NBD server"]
+    end
+    subgraph CORE["core"]
+        BLOCK["src/block.rs<br/>BlockDevice trait + bounds checks"]
+        BACKENDS["src/backends.rs<br/>file/mem backends + nested spec parser"]
+        KEYS["src/keys.rs<br/>KeySpec key sources"]
+        CIPHERS["src/ciphers.rs<br/>cipher registry + builders"]
+        VHD["src/vhd.rs<br/>fixed VHD footer helpers"]
+        ERROR["src/error.rs<br/>error types"]
+    end
+    subgraph LAYERS["composable BlockDevice layers"]
+        DRIVERS["src/drivers/<br/>common · enc · raid0/1/4/5/raidz · escrow"]
+        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · slice"]
+        FORMATS["src/formats/<br/>mod · vhd · vhdx · qcow2 · vmdk"]
+    end
+    MAIN --> BACKENDS
+    MAIN --> NBD
+    MAIN --> VHD
+    LINUX --> NBD
+    LINUX --> BACKENDS
+    MACOS --> BACKENDS
+    WINDOWS --> BACKENDS
+    BACKENDS --> BLOCK
+    BACKENDS --> DRIVERS
+    BACKENDS --> VOLUMES
+    BACKENDS --> FORMATS
+    BACKENDS --> KEYS
+    DRIVERS --> CIPHERS
+    DRIVERS --> BLOCK
+    VOLUMES --> BLOCK
+    FORMATS --> BLOCK
 ```
-src/
-  block.rs          BlockDevice trait + bounds checking + resize support
-  backends.rs       FileBackend, MemoryBackend, BackendSpec, nested spec parser
-  keys.rs           KeySpec: hex/base64/env/file/utf8 key sources
-  ciphers.rs        cipher registry (names, key sizes, modes, metadata) + XTS/stream builders
-  volumes/          partition-table volume parsers and slicers
-    slice.rs        bounded BlockDevice byte-range slice
-    gpt.rs          GPT parser (CRC32, 512/4096 sectors, UTF-16 names)
-    mbr.rs          MBR + extended EBR chain parser
-    apm.rs          Apple Partition Map parser
-  formats/          container disk image backends
-    vhd.rs          fixed/dynamic VHD
-    vhdx.rs         basic dynamic VHDX
-    qcow2.rs        qcow2 v2/v3 uncompressed with refcounts/COW
-    vmdk.rs         VMware sparse VMDK
-  drivers/
-    common.rs       shared validation, XOR, degraded-I/O helpers
-    enc.rs          optional sector encryption over the cipher registry (crypto feature)
-    raid0.rs        striping
-    raid1.rs        N-way mirror
-    raid4.rs        dedicated-parity RAID
-    raid5.rs        distributed-parity RAID
-    raidz.rs        ZFS-style variable-width parity
-    escrow.rs       k-way bit escrow with majority vote
-  nbd.rs            fixed-newstyle NBD server (TCP + Unix socket)
-  vhd.rs            fixed VHD footer writer / parser
-  platform/
-    linux.rs        ublk frontend
-    macos.rs        DiskImages frontend
-    windows.rs      Virtual Disk API frontend
-  main.rs           CLI
-tests/integration.rs      NBD roundtrip, backends, VHD, size parsing
-tests/drivers.rs          memory-backed driver layout, parity, integrity tests
-tests/keys.rs             key specification and enc grammar tests
-tests/crypto.rs           all registered ciphers, key checks and encrypted-pair tests (crypto feature)
-tests/volumes.rs          GPT/MBR/APM parsing, slicing and slice grammar tests
-tests/formats.rs          VHD/VHDX/qcow2/VMDK backends and image/partition layering
-tests/platform_macos.rs   real DiskImages attach/write/read/detach tests
-tests/platform_linux.rs   real ublk attach/I/O/filesystem tests (root, ignored)
-tests/platform_windows.rs real VHD attach/write/read/detach tests (admin, ignored)
-scripts/vm-test-linux.sh  boots Ubuntu 26.04 under QEMU and runs the Linux suite
-scripts/windows-legacy-smoke.ps1  PowerShell smoke test for legacy Windows builds
-appveyor.yml              AppVeyor config for Windows Server 2012 R2 (NT 6.3)
-.cargo/rust9x.toml        rust9x build-std configuration
-.github/workflows/        CI and release packaging
-```
+
+| Path | Purpose |
+|---|---|
+| `src/lib.rs` | library crate root and public re-exports |
+| `src/block.rs` | `BlockDevice` trait, sector size and bounds checking |
+| `src/backends.rs` | `FileBackend`, `MemoryBackend`, `BackendSpec` and nested spec parser |
+| `src/keys.rs` | `KeySpec`: `hex:`/`base64:`/`env:`/`file:`/`utf8:` key sources |
+| `src/ciphers.rs` | cipher registry and XTS/stream builders (`crypto` feature) |
+| `src/error.rs` | `Error` / `Result` types |
+| `src/vhd.rs` | fixed VHD footer writer / parser |
+| `src/volumes/` | GPT, MBR, APM parsers and `SliceDevice` |
+| `src/formats/` | VHD, VHDX, qcow2 and VMDK image backends |
+| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` drivers |
+| `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix socket) |
+| `src/platform/` | Linux `ublk`, macOS DiskImages and Windows Virtual Disk API frontends |
+| `src/main.rs` | CLI |
+| `tests/` | integration and real platform test suites |
+| `scripts/vm-test-linux.sh` | boots Ubuntu 26.04 under QEMU and runs the Linux suite |
+| `scripts/windows-legacy-smoke.ps1` | PowerShell smoke test for legacy Windows builds |
+| `.github/workflows/ci.yml`, `.github/workflows/release.yml` | CI matrix and release packaging |
+| `appveyor.yml` | AppVeyor config for Windows Server 2012 R2 (NT 6.3) |
+| `.cargo/rust9x.toml` | rust9x `build-std` configuration |
 
 ## License
 

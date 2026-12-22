@@ -2,12 +2,12 @@
 //!
 //! Format backends sit *below* volume parsers and *above* raw byte sources:
 //!
-//! ```text
-//! filesystem / application
-//!   └─ volume parser: gpt / mbr / apm / future LUKS/VeraCrypt/BitLocker/...
-//!        └─ transform: enc / raid* / ...
-//!             └─ image format: vhd / vhdx / qcow2 / vmdk / ...
-//!                  └─ byte source: file: / mem: / ...
+//! ```mermaid
+//! flowchart BT
+//!     SRC["byte source<br/>file: · mem:"] --> FMT["image format<br/>vhd · vhdx · qcow2 · vmdk"]
+//!     FMT --> TR["transform<br/>enc · raid* · ..."]
+//!     TR --> VP["volume parser<br/>gpt · mbr · apm<br/>future: LUKS · VeraCrypt · BitLocker"]
+//!     VP --> APP["filesystem / application"]
 //! ```
 //!
 //! Each format implements [`crate::block::BlockDevice`], so any format can be
