@@ -6,6 +6,13 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Reorganized documentation around quick start, task recipes, and clear
+  command/option tables: simplified `README.md`, streamlined
+  `docs/USER_GUIDE.md` with updated architecture and frontend diagrams, and
+  moved detailed capability limits, driver internals, CI notes, and credits
+  into `develop.md`.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

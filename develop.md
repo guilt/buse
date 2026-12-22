@@ -1,7 +1,9 @@
 # Developing buse
 
-This guide covers building, testing, fuzzing, documentation generation,
-architecture invariants and the release workflow.
+Contributor and maintainer guide: local workflow, architecture, supported
+capabilities and limits, testing, fuzzing, CI/CD, release process, and credits.
+For user-facing usage see the [README](README.md) and
+[user guide](docs/USER_GUIDE.md).
 
 ## Quick commands
 
@@ -25,26 +27,7 @@ cargo test --release --locked
 cargo test --release --locked --features crypto
 ```
 
-## Repository layout
-
-| Path | Responsibility |
-|---|---|
-| `src/block.rs` | `BlockDevice` trait (`read_at`/`write_at`/`flush`/`discard`/`resize`/`path`), bounds checks, sector size |
-| `src/backends.rs` | `FileBackend`, `MemoryBackend`, `BackendSpec` parser and nested topology grammar |
-| `src/keys.rs` | `KeySpec` schemes and lazy resolution (`hex:`, `base64:`, `env:`, `file:`, `utf8:`, auto) |
-| `src/ciphers.rs` | cipher registry metadata + RustCrypto XTS/stream builders behind `crypto` |
-| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` `BlockDevice` transforms |
-| `src/volumes/` | partition-table parsers (GPT, MBR, APM) and `SliceDevice` |
-| `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK) and format auto-detection |
-| `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
-| `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk frontends |
-| `src/main.rs` | CLI command dispatch and built-in usage |
-| `tests/` | unit-style driver/parser tests and CLI integration tests |
-| `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
-| `docs/` | committed user guide and generated CLI reference |
-| `scripts/` | docs generator, Linux QEMU test runner, Windows legacy smoke script |
-
-### Layering invariant
+## Architecture
 
 Everything is a `BlockDevice`; layers compose in any order:
 
@@ -64,6 +47,162 @@ capabilities should be one of:
 3. a transform driver (`src/drivers/`, implements `BlockDevice`),
 4. a volume parser/slicer (`src/volumes/`, produces `BlockDevice` slices),
 5. a registry entry in `src/ciphers.rs` for a new cipher.
+
+### Repository layout
+
+```mermaid
+flowchart TB
+    subgraph ENTRY["entry points and frontends"]
+        MAIN["src/main.rs<br/>CLI"]
+        LINUX["src/platform/linux.rs<br/>ublk frontend"]
+        MACOS["src/platform/macos.rs<br/>DiskImages frontend"]
+        WINDOWS["src/platform/windows.rs<br/>Virtual Disk API frontend"]
+        NBD["src/nbd.rs<br/>fixed-newstyle NBD server"]
+    end
+    subgraph CORE["core"]
+        BLOCK["src/block.rs<br/>BlockDevice trait + bounds checks"]
+        BACKENDS["src/backends.rs<br/>file/mem backends + nested spec parser"]
+        KEYS["src/keys.rs<br/>KeySpec key sources"]
+        CIPHERS["src/ciphers.rs<br/>cipher registry + builders"]
+        VHD["src/vhd.rs<br/>fixed VHD footer helpers"]
+        ERROR["src/error.rs<br/>error types"]
+    end
+    subgraph LAYERS["composable BlockDevice layers"]
+        DRIVERS["src/drivers/<br/>common · enc · raid0/1/4/5/raidz · escrow"]
+        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · slice"]
+        FORMATS["src/formats/<br/>mod · vhd · vhdx · qcow2 · vmdk"]
+    end
+    MAIN --> BACKENDS
+    MAIN --> NBD
+    MAIN --> VHD
+    LINUX --> NBD
+    LINUX --> BACKENDS
+    MACOS --> BACKENDS
+    WINDOWS --> BACKENDS
+    BACKENDS --> BLOCK
+    BACKENDS --> DRIVERS
+    BACKENDS --> VOLUMES
+    BACKENDS --> FORMATS
+    BACKENDS --> KEYS
+    DRIVERS --> CIPHERS
+    DRIVERS --> BLOCK
+    VOLUMES --> BLOCK
+    FORMATS --> BLOCK
+```
+
+| Path | Responsibility |
+|---|---|
+| `src/lib.rs` | library crate root and public re-exports |
+| `src/block.rs` | `BlockDevice` trait (`read_at`/`write_at`/`flush`/`discard`/`resize`/`path`), bounds checks, sector size |
+| `src/backends.rs` | `FileBackend`, `MemoryBackend`, `BackendSpec` parser and nested topology grammar |
+| `src/keys.rs` | `KeySpec` schemes and lazy resolution (`hex:`, `base64:`, `env:`, `file:`, `utf8:`, auto) |
+| `src/ciphers.rs` | cipher registry metadata + RustCrypto XTS/stream builders behind `crypto` |
+| `src/error.rs` | `Error` / `Result` types |
+| `src/vhd.rs` | fixed VHD footer writer/parser |
+| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` `BlockDevice` transforms |
+| `src/volumes/` | partition-table parsers (GPT, MBR, APM) and `SliceDevice` |
+| `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK) and format auto-detection |
+| `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
+| `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk frontends |
+| `src/main.rs` | CLI command dispatch and built-in usage |
+| `tests/` | unit-style driver/parser tests and CLI integration tests |
+| `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
+| `docs/` | hand-written user guide and generated CLI reference |
+| `scripts/` | docs generator, Linux QEMU test runner, Windows legacy smoke script |
+| `CHANGELOG.md` | release history |
+| `Makefile` | build/test/check/docs/fuzz convenience targets |
+| `.github/workflows/ci.yml`, `release.yml`, `fuzz.yml` | CI matrix, release packaging, scheduled fuzzing |
+| `appveyor.yml` | AppVeyor config for Windows Server 2012 R2 (NT 6.3) |
+| `.cargo/rust9x.toml` | rust9x `build-std` configuration |
+
+## Supported capabilities and limits
+
+This table is the source of truth for feature claims; anything not listed here
+is not implemented yet.
+
+| Area | Implemented and tested | Not implemented / explicitly rejected |
+|---|---|---|
+| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
+| OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files | live non-file backends on macOS/Windows; direct `libublksrv` integration; filesystems/mounting helpers |
+| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf volume formats, PQC key slots, threshold shares, cascades, BitLocker/VeraCrypt/LUKS/FileVault volume parsers |
+| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM/RAID metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
+| Image formats | **VHD** fixed + dynamic read/write; **VHDX** basic dynamic read/write for BAT states 0/2/3/6; **qcow2** v2/v3 uncompressed read/write with refcounts/COW and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1 read/write | VHD differencing; VHDX differencing, state-7 partial blocks/sector bitmaps, log replay; qcow2 internal snapshots, compressed clusters, external data files, internal encryption, refcount orders other than 8/16/32-bit; VMDK stream-optimized/split/flat/differencing |
+| OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
+| Fuzzing | deterministic parser/spec robustness smoke test in normal `cargo test`; `cargo-fuzz` targets for `backend_spec`, `partition_tables`, `formats`; scheduled fuzz workflow | continuous OSS-Fuzz integration and backing-chain/differencing corpora |
+
+### Platform details
+
+| Platform | Mechanism | Notes |
+|---|---|---|
+| Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | Tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach. |
+| macOS | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | Tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel`, and `xcode-27` CI images (`tests/platform_macos.rs`). Produces a local `/dev/diskN` device. |
+| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). Platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`. |
+| Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients. |
+
+### Driver layouts and capacity
+
+| Driver | Spec | Layout | Capacity |
+|---|---|---|---|
+| `raid0` | `raid0[@CHUNK]:m,m,...` | chunk `k` on member `k % N` at offset `(k / N) * CHUNK` | `N * usable` |
+| `raid1` | `raid1:m,m,...` | every write goes to every member; reads fall back to the first healthy copy | `min(member size)` |
+| `raid4` | `raid4[@CHUNK]:m,m,m,...` | data chunks on members `0..N-2`, dedicated XOR parity on the last member; partial writes use read-modify-write | `(N-1) * usable` |
+| `raid5` | `raid5[@CHUNK]:m,m,m,...` | stripe `s` has parity on member `s % N`; data chunk `j` on `(p + 1 + j) % N`; RMW for partial stripes | `(N-1) * usable` |
+| `raidz` | `raidz[@SECTOR]:m,m,...` | ZFS-like variable-width stripes: widths cycle `1..N-1`; stripe `s` uses slots `start..start+w` for data and `start+w` for XOR parity, where `start = q*C + k*(k+3)/2`, `q = s/(N-1)`, `k = s%(N-1)`, `S = N(N-1)/2`, `C = S + N - 1`; ring slot `t` maps to member `t % N` at offset `(t / N) * SECTOR` | dense logical stripes up to the largest `T` with total chunks `<= N * floor(member_size / SECTOR)` |
+| `escrow` | `escrow:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member | `min(member size)` |
+| `enc` | `enc@CIPHER:"KEY-SPEC":(m)` | raw sector encryption via the cipher registry (`buse ciphers`): XTS for 128-bit block ciphers and sector-nonce stream mode for `chacha20` / `xchacha20`; deterministic and unauthenticated, no on-disk header | `m` size (must be a multiple of 512) |
+
+Notes:
+
+- `CHUNK` defaults to `64K` (minimum 512) and must be a power of two; `SECTOR`
+  defaults to `4K` and must be a power of two.
+- `usable` is the largest multiple of the chunk/sector that fits in the
+  smallest member.
+- `raidz` capacity examples with 4 KiB sectors: 4 × 64 KiB members → 21 stripes
+  (42 chunks, 168 KiB); 3 × 32 KiB → 9 stripes (13 chunks, 52 KiB); 5 × 64 KiB →
+  23 stripes (56 chunks, 224 KiB).
+- `escrow` corrects up to `(k-1)/2` corrupted members for odd `k` (for example
+  two corrupt members with `k=5`). For even `k`, majority ties fall back to the
+  lowest-index readable member.
+
+### Encryption registry
+
+Algorithm implementations come from the RustCrypto crates through the generic
+`cipher` traits; `src/ciphers.rs` is a registry of names, key lengths, modes
+and metadata, with one generic XTS wrapper for every 128-bit block cipher.
+`buse ciphers` prints the registry (canonical name, key bytes, mode, audit
+status, hardware support, availability, aliases).
+
+| Cipher family | Mode | Key bytes | Upstream status |
+|---|---|---|---|
+| `aes-128-xts`, `aes-256-xts` | XTS | 32, 64 | audited, constant-time, runtime AES-NI / VAES / ARMv8 AES |
+| `chacha20`, `xchacha20` | sector-nonce stream | 32 | audited, constant-time, runtime SIMD (AVX2/AVX-512/SSE2/NEON) |
+| `sm4-xts` | XTS | 32 | standard cipher, unaudited RustCrypto implementation |
+| `camellia-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
+| `aria-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
+| `kuznyechik-xts` | XTS | 64 | standard cipher, unaudited (SIMD with target features) |
+| `belt-xts`, `gift-128-xts` | XTS | 64, 32 | standard ciphers, unaudited |
+| `serpent-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+| `twofish-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+| `cast6-{128,192,256}-xts` | XTS | 32, 48, 64 | older 128-bit block cipher, unaudited |
+| `rc6-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
+
+Only `aes` and `chacha20` have independent security audits and constant-time
+implementations upstream; the other cipher crates are standard RustCrypto
+implementations with test vectors but without an audit or constant-time
+guarantee. Prefer AES-XTS or (X)ChaCha20 for new volumes; the other families
+exist for interoperability and algorithm agility. XTS requires a 128-bit block
+cipher, so legacy 64-bit block ciphers (DES, Blowfish, CAST5, IDEA, ...) are
+intentionally not exposed. Aliases such as `aes256-xts`, `camellia256-xts`,
+`sm4-128-xts` and `kuznyechik-256-xts` are accepted and canonicalized.
+
+XTS uses the 512-byte sector index as the IEEE 1619 tweak. Stream ciphers use
+the sector index (little-endian, in the first 8 nonce bytes) as a unique
+per-sector nonce, so sectors are independent and randomly addressable. Partial
+sector writes do read-modify-write under an internal lock; arbitrary unaligned
+offsets and lengths work through `BlockDevice`.
+
+Canonical `Display` shows the key spec; when using inline hex/base64 that
+string contains the key, so prefer `env:`/`file:` for real deployments.
 
 ## Adding a cipher
 
@@ -127,35 +266,132 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
   `scripts/gen-docs.sh`. Do not hand-edit `docs/CLI.md`; run `make docs`.
 - `make docs-check` (also in CI lint) fails if generated docs are stale.
 - Use Mermaid diagrams (not ASCII art) for architecture/layer diagrams.
-- Keep the README “Reality check: what exists today” table accurate whenever
-  a limitation is removed or a new format/parser is added.
+- Keep the capability table above accurate whenever a limitation is removed or
+  a new format/parser is added.
 
 ## Tests
 
-| Suite | Scope |
-|---|---|
-| `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar |
-| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help |
-| `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases |
-| `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, CLI info/ciphers |
-| `tests/volumes.rs` | GPT/MBR/APM parsing, slicing, `buse parts` |
-| `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 backing COW, layering, `qemu-img check` |
-| `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness |
-| `tests/platform_*.rs` | real OS attach/detach/I/O (macOS runs automatically; Linux/Windows elevated/ignored) |
+| Suite | Scope | How to run |
+|---|---|---|
+| `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar | `cargo test --test drivers` |
+| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help | `cargo test --test integration` |
+| `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
+| `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, CLI info/ciphers | `cargo test --features crypto --test crypto` |
+| `tests/volumes.rs` | GPT/MBR/APM parsing, slicing, `buse parts` | `cargo test --test volumes` |
+| `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 backing COW, layering, `qemu-img check` | `cargo test --test formats` |
+| `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
+| `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
+| `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount | `scripts/vm-test-linux.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
+| `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
 
 Platform tests require their native environment (Linux `ublk` + root, Windows
 Administrator + `virtdisk.dll`). CI runs them on the corresponding runners.
 
-## CI
+### Linux platform tests in QEMU
 
-- `.github/workflows/ci.yml`: lint (fmt, clippy, docs-check, default+crypto
-  tests), standard runner matrix (Linux/macOS/Windows), crypto feature jobs,
-  real ublk jobs on Ubuntu 24.04/26.04 x64+arm64, Windows virtdisk tests, and
-  rust9x legacy Vista+ builds/tests.
-- `.github/workflows/fuzz.yml`: scheduled/manual short libFuzzer passes.
-- `.github/workflows/release.yml`: triggered by `v*.*.*` tags; runs tests,
-  builds release archives (crypto feature on standard targets, zero-dep core
-  for rust9x), writes `checksums.txt`, publishes GitHub Release.
+`scripts/vm-test-linux.sh` boots an Ubuntu 26.04 cloud image under QEMU
+(HVF on macOS arm64, KVM on Linux), installs build tools and builds the `ublk`
+tool from [ublksrv](https://github.com/ublk-org/ublksrv) on first run, then
+copies in statically linked (`musl`) `buse` and `platform_linux` test binaries
+and runs them against the guest kernel's `ublk_drv`. The cloud image (~900 MB),
+overlay disk, and SSH key are cached in `target/vm/linux/`.
+
+```sh
+brew install qemu          # macOS host (Linux host: qemu-system-x86_64 + KVM)
+./scripts/vm-test-linux.sh
+```
+
+Useful knobs: `BUSE_VM_FRESH=1` discards the overlay and re-provisions ublksrv,
+`BUSE_VM_KEEP=1` leaves the VM running (prints the SSH command), and
+`BUSE_VM_PORT` / `BUSE_VM_DIR` override the forwarded SSH port and cache dir.
+Inside the guest the suite runs in ~1.5 s; the tests call `modprobe ublk_drv`
+themselves. On a real Linux machine the only extra requirements are root,
+`ublk_drv`, the `ublk` tool on `PATH`, `mkfs.ext4`, and `mount`.
+
+### Windows platform tests
+
+The Windows suite requires an **Administrator** shell and Windows 7 /
+Server 2008 R2 or later with `virtdisk.dll` (VHDX tests need Windows 8 /
+Server 2012+). On Vista the attach tests skip themselves and the dedicated
+test checks that `buse attach` / `detach` report a clean "requires Windows 7"
+error. CI runs the suite on `windows-2022`, `windows-2025`, and
+`windows-11-arm`; locally run it from an elevated prompt on real Windows:
+
+```powershell
+cargo test --test platform_windows -- --ignored --test-threads=1
+```
+
+`BUSE_BIN` can point the tests at a prebuilt `buse.exe`. For legacy Windows
+where a modern Rust test harness cannot run, `scripts/windows-legacy-smoke.ps1`
+takes a `buse.exe` path and exercises `--version`, `info`, VHD creation,
+attach/write/read/detach, `list`, and read-only attach using only PowerShell.
+
+## CI / CD
+
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `rustfmt`,
+  `clippy -D warnings`, `make docs-check`, and the test suites across all
+  standard GitHub-hosted runner images:
+  * Linux: `ubuntu-22.04` (kernel 5.15), `ubuntu-24.04` (6.8), `ubuntu-26.04`
+    (7.0), each on x64 and arm64, plus `ubuntu-slim`.
+  * macOS: `macos-15` and `macos-26` (arm64 and Intel) plus `xcode-27`
+    (macOS 27 arm64); the DiskImages platform tests run on every macOS image.
+  * Windows: `windows-2022`, `windows-2025`, and `windows-11-arm`, with the
+    elevated `virtdisk` platform tests on all three.
+  * Linux `ublk`: real `ublk_drv` tests on `ubuntu-24.04` and `ubuntu-26.04`
+    (x64 and arm64), building `ublksrv` and running `tests/platform_linux.rs`
+    as root. Ubuntu 22.04 (kernel 5.15, pre-ublk) runs the generic suite.
+  * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
+    x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
+    against them, and runs `scripts/windows-legacy-smoke.ps1`.
+  * Crypto: `tests/keys.rs` runs everywhere; a `crypto` job runs
+    `cargo test --release --locked --features crypto` on Ubuntu, macOS, and
+    Windows, and the lint job runs clippy/tests with all features.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) builds
+  release packages (with `--features crypto` for the standard
+  Linux/macOS/Windows targets) for Linux (amd64/arm64, plus experimental
+  386/armv7), macOS (Intel/Apple Silicon), Windows (amd64, plus experimental
+  386/arm64 and the rust9x-built Vista+ x64/x86 packages), writes
+  `checksums.txt`, and publishes them to a GitHub Release when a `v*.*.*` tag
+  is pushed.
+- [`appveyor.yml`](appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
+  the oldest free hosted Windows image available, via AppVeyor's open-source
+  plan (`image: Visual Studio 2015`). It downloads the latest
+  `buse-windows-vista-x64.zip` / `x86.zip` release assets and runs
+  `scripts/windows-legacy-smoke.ps1` on both. AppVeyor requires a one-time
+  project setup at <https://ci.appveyor.com> (sign in with GitHub and add
+  `guilt/buse`); no hosted CI service offers free Windows Vista/7/8/XP client
+  runners. AppVeyor's BYOC agent supports self-hosted Windows 7 SP1 x64 and
+  Windows 8.1 x64 hosts if you want to test those directly.
+
+### Windows version targets
+
+Rust 1.78+ targets Windows 10+ by default. The `windows-vista-x64` and
+`windows-vista-x86` release packages are built with the
+[rust9x](https://github.com/rust9x/docs) toolchain (fork at
+[guilt/rust9x](https://github.com/guilt/rust9x)) using its
+`x86_64-rust9x-windows-msvc` / `i686-rust9x-windows-msvc` targets and the
+[r9xrsrt](https://github.com/rust9x/r9xrsrt) runtime, with `-Zbuild-std`
+configured in [`.cargo/rust9x.toml`](.cargo/rust9x.toml). The x86_64 support
+in r9xrsrt (`__chkstk` stack probe and `IMAGE_TLS_DIRECTORY64`) lives in
+[guilt/r9xrsrt `x86_64-support`](https://github.com/guilt/r9xrsrt/tree/x86_64-support)
+and is proposed upstream as
+[rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
+
+`virtdisk.dll` is loaded with `LoadLibraryW`/`GetProcAddress` at runtime rather
+than imported at load time, so the executable starts on Windows Vista (which
+has no `virtdisk.dll`) and reports a clean "requires Windows 7+" error on
+`attach`.
+
+| Windows version | CLI / VHD creation / NBD | `attach` / `detach` | `list` |
+|---|---|---|---|
+| Vista / Server 2008 | works | not available (no `virtdisk.dll`; clean unsupported error) | `wmic` fallback |
+| 7 / Server 2008 R2 | works | VHD only (VHDX is rejected by the OS) | `wmic` fallback |
+| 8 / Server 2012+ | works | VHD and VHDX | PowerShell `Get-Disk` |
+
+Cross-target `cargo check` works for `x86_64-unknown-linux-gnu`,
+`x86_64-pc-windows-gnu`, and `i686-pc-windows-gnu`. With `mingw-w64` installed,
+the x86_64 Windows binary and tests also link
+(`cargo build --release --target x86_64-pc-windows-gnu`).
 
 ## Release checklist
 
@@ -170,3 +406,53 @@ Administrator + `virtdisk.dll`). CI runs them on the corresponding runners.
 
 Note: rust9x Windows packages intentionally omit the `crypto` feature; keep
 the default core build free of external crate dependencies.
+
+## Credits
+
+buse's core is written from scratch in Rust with **zero crate dependencies**;
+the optional `crypto` feature builds on the RustCrypto/xts-mode crates below,
+and the whole project stands on the shoulders of these projects and
+specifications:
+
+* **[ublk](https://github.com/ublk-org/ublksrv)** (`ublksrv` / `ublk` tool and
+  the Linux kernel `ublk_drv` by Ming Lei and contributors) — the userspace
+  block driver and `ublk add -t nbd` target that buse drives on Linux. buse
+  shells out to the `ublk` binary and serves it over its own NBD server.
+* **Linux kernel `ublk_drv`** — mainlined since Linux 6.0; `/dev/ublkbN`
+  devices in the Linux tests come from the real kernel driver.
+* **NBD protocol** — originally by Pavel Machek, with the protocol maintained
+  by the [NBD project](https://github.com/NetworkBlockDevice/nbd) (Wouter
+  Verhelst and contributors). buse's NBD server is an independent
+  implementation of the fixed-newstyle/simple-reply wire protocol.
+* **Apple DiskImages** — `diskutil image attach` and `hdiutil` provide the
+  macOS `/dev/diskN` frontend.
+* **Microsoft Virtual Disk API** (`virtdisk.dll`) and the **VHD/VHDX image
+  format specification** — used for Windows attach/detach; VHD/VHDX are
+  trademarks of Microsoft.
+* **rust9x** ([docs](https://github.com/rust9x/docs),
+  [guilt/rust9x](https://github.com/guilt/rust9x)) and the **r9xrsrt**
+  runtime — the legacy Windows Rust target and runtime used to build the
+  experimental Windows Vista+ packages, since modern stable Rust targets
+  Windows 10+. The x86_64 pieces of r9xrsrt (`__chkstk` and
+  `IMAGE_TLS_DIRECTORY64`) were added in
+  [guilt/r9xrsrt](https://github.com/guilt/r9xrsrt/tree/x86_64-support) and
+  proposed upstream as [rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
+* **QEMU** (Fabrice Bellard and contributors) — used by
+  `scripts/vm-test-linux.sh` to boot the Linux test VM and by the optional
+  qcow2/VMDK/VHD/VHDX compatibility checks in `tests/formats.rs`; **Ubuntu cloud
+  images** (Canonical) provide the guest root filesystem.
+* **mingw-w64** — used for cross-linking the Windows GNU targets during local
+  development.
+* **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
+  `cargo`, `rustfmt`, and `clippy`.
+* **RustCrypto** (`cipher`, `aes`, `chacha20`, `camellia`, `aria`, `sm4`,
+  `kuznyechik`, `serpent`, `twofish`, `cast6`, `rc6`, `gift-cipher`,
+  `belt-block`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the optional
+  `crypto` feature's cipher implementations, generic XTS sector transform and
+  key wiping.
+* **GitHub Actions** and the action authors used in CI: `actions/checkout`,
+  `actions/upload-artifact`, `actions/download-artifact`,
+  `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
+  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and
+  `taiki-e/install-action` (for `cross-rs/cross`); **AppVeyor** for the
+  Windows Server 2012 R2 legacy smoke-test configuration.

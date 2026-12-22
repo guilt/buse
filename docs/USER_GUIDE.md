@@ -1,94 +1,239 @@
 # buse User Guide
 
-Complete task-oriented guide for using the `buse` CLI and backend-spec grammar.
-For architecture, development and release workflows see
-[`develop.md`](../develop.md). For the generated command reference see
-[`CLI.md`](CLI.md).
+Task-oriented guide to using `buse`: create backends, inspect and slice them,
+serve them over NBD, attach them as OS block devices, compose RAID or
+encrypted layers, and find quick fixes when something does not work.
 
-## 1. Install / build
+- [CLI reference](CLI.md) — generated `--help` and cipher registry output
+- [Developing](../develop.md) — architecture, tests, CI, release process
+- [Project overview](../README.md)
 
-Use a release archive from the [Releases](https://github.com/guilt/buse/releases)
-page, or build locally:
+## Contents
+
+1. [Quick start](#1-quick-start)
+2. [How buse works](#2-how-buse-works)
+3. [Commands and options](#3-commands-and-options)
+4. [Backend spec reference](#4-backend-spec-reference)
+5. [Disk images and partitions](#5-disk-images-and-partitions)
+6. [Encryption and key specs](#6-encryption-and-key-specs)
+7. [Platform setup](#7-platform-setup)
+8. [Troubleshooting](#8-troubleshooting)
+
+## 1. Quick start
+
+### Install
+
+Download a package from [Releases](https://github.com/guilt/buse/releases), or
+build locally:
 
 ```sh
-make build                 # cargo build --release --features crypto
+make build                 # release binary with crypto feature
 ./target/release/buse --version
 ```
 
-Without the optional `crypto` feature the binary is dependency-free:
+To build without the optional encryption feature:
 
 ```sh
 cargo build --release --locked
 ```
 
-The `enc@...` grammar parses in either build, but opening an encrypted device
-without the feature returns a clear error.
-
-## 2. Core concepts
-
-`buse` exposes a `BlockDevice` as a file, an in-memory disk, an NBD export, or
-an OS block device. Backends compose in layers:
-
-```mermaid
-flowchart BT
-    SRC["byte source<br/>file: / mem:"] --> FMT["image format<br/>vhd / vhdx / qcow2 / vmdk"]
-    FMT --> TR["transform<br/>enc / RAID / escrow"]
-    TR --> VP["volume parser<br/>gpt / mbr / apm / slice"]
-    VP --> APP["filesystem / application"]
-```
-
-You can omit layers: `file:disk.img` is already a `BlockDevice`; add only the
-layers you need.
-
-## 3. Quick start
+### Create, inspect, and use an image
 
 ```sh
-# Create a sparse 64 MiB raw image
+# Create a 64 MiB sparse raw image
 buse create disk.raw --size 64M
 
 # Inspect it
 buse info disk.raw
 
-# Serve it over NBD (TCP 127.0.0.1:10809 by default)
+# Serve it over NBD (default 127.0.0.1:10809, export name "buse")
 buse nbd disk.raw --export data
-
-# Linux only: attach it as /dev/ublkbN (foreground; Ctrl-C detaches)
-sudo buse attach disk.raw
-
-# macOS (prints /dev/diskN), Windows Administrator prompt:
-buse attach disk.raw
-buse detach /dev/disk4
 ```
 
-### Windows VHD creation
+Attach it directly as an OS block volume:
 
-```powershell
+```sh
+# Linux: prints /dev/ublkbN, stays in foreground; Ctrl-C detaches
+sudo buse attach disk.raw
+
+# macOS: prints /dev/diskN
+buse attach disk.raw
+
+# Windows: run from an Administrator prompt
 buse create disk.vhd --size 64M --vhd
-# or wrap an existing raw image:
-buse make-vhd disk.raw disk.vhd
 buse attach disk.vhd
 buse detach disk.vhd
 ```
 
-## 4. Command summary
+A RAM disk works without creating any files:
 
-| Command | Purpose |
+```sh
+buse info mem:64M
+buse nbd mem:64M --listen 127.0.0.1:10809 --export ram
+```
+
+## 2. How buse works
+
+A backend spec describes a `BlockDevice`. Layers are optional and compose in
+any order; a plain file is already a valid backend.
+
+```mermaid
+flowchart BT
+    SRC["byte sources<br/>file: · mem:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
+    FMT --> XFORM["transforms<br/>RAID · escrow · enc"]
+    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · slice"]
+    PARTS --> USE["filesystem / application"]
+```
+
+The same backend can be used in different ways:
+
+```mermaid
+flowchart LR
+    DEV["backend spec"] --> INFO["buse info / parts"]
+    DEV --> NBD["buse nbd<br/>TCP or Unix socket"]
+    DEV --> LINUX["Linux attach<br/>ublk → /dev/ublkbN"]
+    DEV --> MAC["macOS attach<br/>DiskImages → /dev/diskN"]
+    DEV --> WIN["Windows attach<br/>Virtual Disk API → PhysicalDriveN"]
+```
+
+Common composition examples:
+
+```sh
+# Raw file
+buse info disk.img
+
+# Partition 1 inside a qcow2 image
+buse info 'gpt@1:(qcow2:vm.qcow2)'
+
+# RAID-0 across two mirrors (four RAM disks total)
+buse info 'raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)'
+
+# Encrypted file-backed disk
+buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
+```
+
+## 3. Commands and options
+
+Run `buse --help` or see [CLI.md](CLI.md) for the generated reference.
+
+### `create`
+
+```text
+buse create <path> --size <size> [--vhd]
+```
+
+Creates a sparse raw image (default) or a fixed VHD (`--vhd`).
+
+| Option | Meaning |
 |---|---|
-| `buse create <path> --size <size> [--vhd]` | Create a raw sparse image or fixed VHD |
-| `buse make-vhd <raw> [out.vhd]` | Wrap raw data in a fixed VHD; same path appends in place |
-| `buse info <backend>` | Show size, block size and read-only state |
-| `buse nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]` | Serve any backend over NBD |
-| `buse attach <backend> [--read-only] [--export NAME]` | Attach via Linux ublk, macOS DiskImages or Windows VirtualDisk |
-| `buse detach <target>` | Detach by ublk id/device, `/dev/diskN`, or VHD/VHDX path |
-| `buse list` | List attached volumes using OS tooling |
-| `buse ciphers` | List cipher registry, key lengths, modes, audit/hardware metadata |
-| `buse parts <backend>` | Probe GPT/MBR/APM and list partitions |
-| `buse --version` / `buse --help` | Version and built-in usage |
+| `--size SIZE` | Required. `64M`, `1G`, `512K`, `4096`, `10MiB`, etc. `K/M/G/T` are binary (1024^n). |
+| `--vhd` | Write a fixed VHD instead of a raw sparse file. |
 
-Sizes accept `K/M/G/T` (binary, 1024^n), optional `B`/`iB`, or plain bytes, e.g.
-`64M`, `1G`, `512K`, `4096`, `10MiB`.
+### `make-vhd`
 
-## 5. Backend grammar
+```text
+buse make-vhd <raw> [out.vhd]
+```
+
+Wraps a raw image in a fixed VHD for Windows attach. If `out.vhd` is omitted,
+the output is `<raw>.vhd`. Using the same path for both arguments appends the
+VHD footer in place.
+
+### `info`
+
+```text
+buse info <backend>
+```
+
+Prints backend size, block size, and read-only state. It opens the backend
+read-only, so `read_only: true` is expected.
+
+### `nbd`
+
+```text
+buse nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
+```
+
+Serves any backend over NBD.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--listen ADDR` | `127.0.0.1:10809` | TCP listen address. |
+| `--unix PATH` | — | Listen on a Unix domain socket instead of TCP (Unix only). |
+| `--export NAME` | `buse` | NBD export name. |
+| `--read-only`, `--readonly` | off | Reject writes and advertise the export read-only. |
+
+### `attach`
+
+```text
+buse attach <backend> [--read-only] [--export NAME]
+```
+
+Attaches a backend as an OS block device:
+
+- **Linux:** starts a local NBD server and attaches a `ublk` device
+  (`/dev/ublkbN`). Runs in the foreground; Ctrl-C detaches.
+- **macOS:** attaches a raw/sparse image file with DiskImages and prints
+  `/dev/diskN`.
+- **Windows:** attaches a VHD/VHDX file with the Virtual Disk API and prints
+  `\\.\PhysicalDriveN`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--export NAME` | `buse` | NBD export name used by the Linux `ublk` frontend. |
+| `--read-only`, `--readonly` | off | Attach read-only. |
+
+### `detach`
+
+```text
+buse detach <target>
+```
+
+Detaches an attached volume. Targets depend on the platform:
+
+| Platform | Target |
+|---|---|
+| Linux | `ublk` device id or `/dev/ublkbN` |
+| macOS | `/dev/diskN` |
+| Windows | Path to the `.vhd` or `.vhdx` file |
+
+### `list`
+
+```text
+buse list
+```
+
+Lists attached volumes using OS tooling (`lsblk`/`ublk`, `diskutil`, or
+PowerShell `Get-Disk`/`wmic`). `buse ls` is an alias.
+
+### `parts`
+
+```text
+buse parts <backend>
+```
+
+Probes GPT, MBR, or Apple Partition Map and prints the scheme, sector size,
+partition index, type, name, start offset, and size.
+
+### `ciphers`
+
+```text
+buse ciphers
+```
+
+Lists registered ciphers with key length in bytes, mode, audit status,
+hardware support, availability in the current build, and aliases.
+
+### `--version` / `--help`
+
+```sh
+buse --version
+buse --help
+```
+
+## 4. Backend spec reference
+
+### Grammar
 
 ```text
 spec   := "(" spec ")" | file leaf | mem leaf | driver | bare path
@@ -99,46 +244,87 @@ leaf   := "file:" path | "mem:" size | quoted-path | path
 
 Rules:
 
-- A driver with multiple members (RAID/escrow) lists them separated by commas.
+- Multi-member drivers (RAID, escrow) take comma-separated members.
 - A driver used as a member of another driver must be parenthesized:
   `raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)`.
 - Single-member drivers (`enc`, `gpt`, `mbr`, `apm`, `slice`, image formats)
-  accept exactly one member.
+  take exactly one member.
 - Quote paths containing commas, parentheses, spaces, or quotes with `"..."` or
-  `'...'`; escapes `\\` and `\"` are supported.
+  `'...'`; `\\` and `\"` escapes are supported.
 - Nesting is limited to 32 levels.
-- Canonical `Display` output round-trips through the parser; aliases are
-  canonicalized.
+- Canonical output round-trips through the parser; aliases are canonicalized.
 
 ### Backends and drivers
 
-| Spec | Meaning |
-|---|---|
-| `file:<path>` / bare path | Raw image file |
-| `mem:<size>` | In-memory RAM disk |
-| `raid0[@CHUNK]:m,m,...` | Striping (default 64K, minimum 512, power of two) |
-| `raid1:m,m,...` | N-way mirror, degraded reads allowed |
-| `raid4[@CHUNK]:m,m,m,...` | Dedicated XOR parity member |
-| `raid5[@CHUNK]:m,m,m,...` | Rotating distributed parity |
-| `raidz[@SECTOR]:m,m,...` | ZFS-style variable-width parity |
-| `escrow:m,m,...,m` | k-way bit escrow with per-bit majority vote |
-| `enc@CIPHER:"KEY-SPEC":(m)` | Raw sector encryption (`crypto` feature) |
-| `gpt@N:(disk)` | GPT partition N (1-based) |
-| `mbr@N:(disk)` | MBR partition N (primaries 1-4, logicals 5+) |
-| `apm@N:(disk)` | Apple Partition Map entry N |
-| `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
-| `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container |
-| `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container |
+| Spec | Meaning | Notes |
+|---|---|---|
+| `file:<path>` / bare path | Raw image file | — |
+| `mem:<size>` | In-memory RAM disk | e.g. `mem:64M` |
+| `raid0[@CHUNK]:m,m,...` | Striping | Default chunk `64K`, minimum 512, power of two |
+| `raid1:m,m,...` | N-way mirror | Degraded reads allowed |
+| `raid4[@CHUNK]:m,m,m,...` | Dedicated XOR parity | Read-modify-write for partial writes |
+| `raid5[@CHUNK]:m,m,m,...` | Rotating distributed parity | Read-modify-write for partial stripes |
+| `raidz[@SECTOR]:m,m,...` | ZFS-style variable-width parity | Default sector `4K` |
+| `escrow:m,m,...,m` | k-way bit escrow | Per-bit majority vote, corrects up to `(k-1)/2` bad members for odd `k` |
+| `enc@CIPHER:"KEY-SPEC":(m)` | Raw sector encryption | Requires `crypto` feature; see [Encryption](#6-encryption-and-key-specs) |
+| `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
+| `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
+| `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
+| `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
+| `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
+| `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below |
 
-## 6. Disk images and partitioning
+Notes:
+
+- `CHUNK` and `SECTOR` must be powers of two.
+- `usable` is the largest multiple of the chunk/sector that fits in the
+  smallest member.
+- `raid0`, `raid4`, `raid5`, and `raidz` become read-only if any member is
+  read-only. `raid1` and `escrow` allow degraded operation and become read-only
+  only if all members are read-only.
+- For even `k`, `escrow` majority ties fall back to the lowest-index readable
+  member.
+
+Examples:
 
 ```sh
-# Probe partitions in a raw, qcow2 or VHDX backend
+# Inspect a RAM-only RAID-5 array
+buse info 'raid5@4K:mem:64K,mem:64K,mem:64K'
+
+# Serve it over NBD
+buse nbd 'raid5@4K:mem:64K,mem:64K,mem:64K' --listen 127.0.0.1:10809 --export array
+
+# File-backed RAID-Z or an escrow trio
+buse attach 'raidz@4K:file:a.img,file:b.img,file:c.img'
+buse attach 'escrow:file:a.img,file:b.img,file:c.img'
+```
+
+### Nested topologies
+
+Wrap a composed driver in parentheses when it is a member of another driver.
+Flat specs keep working unchanged.
+
+```sh
+# RAID-0 across two RAID-1 pairs
+buse info 'raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)'
+
+# RAID-5 over three mirrors
+buse nbd 'raid5@4K:(raid1:mem:1M,mem:1M),(raid1:mem:1M,mem:1M),(raid1:mem:1M,mem:1M)' \
+  --listen 127.0.0.1:10809 --export nested
+
+# Three levels: RAID-0 of [RAID-5 over mirrors] and [RAID-0 of files]
+buse info 'raid0@4K:(raid5@4K:(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K)),(raid0@4K:mem:32K,mem:32K)'
+```
+
+## 5. Disk images and partitions
+
+```sh
+# Probe partitions in a raw image, qcow2, or VHDX
 buse parts file:disk.img
 buse parts qcow2:vm.qcow2
 buse parts vhdx:hyperv.vhdx
 
-# Slice partition 1 from a qcow2 disk and inspect it
+# Inspect partition 1 of a qcow2 disk
 buse info 'gpt@1:(qcow2:vm.qcow2)'
 
 # Arbitrary slice: 16 MiB starting at 1 MiB
@@ -148,7 +334,7 @@ buse info 'slice@1M+16M:(vmdk:appl.vmdk)'
 buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 ```
 
-### Container format support
+### Container formats
 
 | Format | Supported | Rejected / not implemented |
 |---|---|---|
@@ -157,26 +343,27 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 | qcow2 (`qcow2:`) | v2/v3 uncompressed read/write, refcounts, COW, read-only backing-file chains (relative paths, depth 8) | Internal snapshots, compressed clusters, external data files, internal encryption; backing chain requires file-backed image |
 | VMDK (`vmdk:`) | Monolithic/hosted sparse v1 read/write | Stream-optimized, split, flat, differencing |
 
-CLI image **creation** supports raw sparse files and fixed VHD only. Existing
+CLI image creation supports raw sparse files and fixed VHD. Existing
 qcow2/VMDK/VHDX/dynamic VHD images can be opened and written through their
 format drivers.
 
-### Partition table support
+### Partition tables
 
-- **GPT**: primary header at LBA 1, 512/4096-byte logical-sector detection,
-  header + entry-array CRC32 verification, common type names and UTF-16 labels.
-- **MBR**: protective-MBR detection (defers to GPT), four primaries and extended
-  EBR chains as logical partitions 5+, boot flag and common types.
-- **APM**: Apple driver descriptor and partition map entries.
+- **GPT:** primary header at LBA 1, 512/4096-byte logical-sector detection,
+  header and entry-array CRC32 verification, common type names and UTF-16
+  labels.
+- **MBR:** protective-MBR detection (defers to GPT), four primaries and
+  extended EBR chains as logical partitions 5+, boot flag and common types.
+- **APM:** Apple driver descriptor and partition map entries.
 
 Not implemented: BSD disklabel, Sun VTOC, LVM/RAID metadata, filesystem parsing.
 
-## 7. Encryption and key specs
+## 6. Encryption and key specs
 
-The `crypto` feature adds `enc@CIPHER:KEY-SPEC:(member)` over 512-byte sectors.
-XTS ciphers use the sector index as the IEEE 1619 tweak; stream ciphers use it
-as a per-sector nonce. All ciphers are deterministic and unauthenticated — this
-is a raw transform, not an authenticated volume format.
+The `crypto` feature adds `enc@CIPHER:"KEY-SPEC":(member)` over 512-byte
+sectors. XTS ciphers use the sector index as the IEEE 1619 tweak; stream
+ciphers use it as a per-sector nonce. The transform is deterministic and
+unauthenticated, with no on-disk header, passphrase KDF, or PQC key slots.
 
 ```sh
 buse ciphers
@@ -185,7 +372,7 @@ buse ciphers
 export BUSE_KEY="hex:$(openssl rand -hex 64)"       # aes-256-xts
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
 
-# Other ciphers: key lengths are in `buse ciphers`
+# Other ciphers: key lengths are listed in `buse ciphers`
 export SM4_KEY="hex:$(openssl rand -hex 32)"
 buse info 'enc@sm4-xts:env:SM4_KEY:(mem:64K)'
 export CHACHA_KEY="hex:$(openssl rand -hex 32)"
@@ -210,69 +397,91 @@ buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --export enc
 | `utf8:<text>` / `text:<text>` | Raw UTF-8 bytes (quote if containing `:` or `,`) |
 | bare hex/base64 | Auto-detected when no `scheme:` prefix is present |
 
-Security notes:
+Notes:
 
-- Prefer `env:`/`file:` over inline keys: canonical `Display` includes inline
-  keys and command lines are visible in process lists/history.
-- Only `aes` and `chacha20` are independently audited/constant-time upstream.
-  Other RustCrypto cipher families are compatibility/agility options, marked
-  `unaudited` in `buse ciphers`.
-- Keys are resolved and length-checked when the device is opened; the resolved
-  key buffer is zeroized after device construction.
-- No on-disk header, passphrase KDF, authentication or PQC yet.
+- Prefer `env:` or `file:` for real keys; inline keys appear in process lists
+  and shell history.
+- AES-XTS and (X)ChaCha20 are the recommended ciphers. Other registered
+  families are available for interoperability and are marked `unaudited` in
+  `buse ciphers`.
+- Required key lengths depend on the cipher; keys are resolved and
+  length-checked when the device is opened. For XTS ciphers, the key is split
+  in half into the data and tweak keys.
+- The backing device size must be a non-zero multiple of 512 bytes. Partial
+  sector writes use read-modify-write under an internal lock.
 
-## 8. OS integration and NBD
+## 7. Platform setup
 
 ### Linux (ublk)
 
-Requires `ublk_drv` (`sudo modprobe ublk_drv`) and the `ublk` tool from
+Requirements: `ublk_drv` loaded and the `ublk` management tool from
 [ublksrv](https://github.com/ublk-org/ublksrv) on `PATH`.
 
 ```sh
+sudo modprobe ublk_drv
 sudo buse attach disk.raw
+# In another shell:
 sudo mkfs.ext4 /dev/ublkb0
 sudo mount /dev/ublkb0 /mnt
-# Ctrl-C detaches, or: sudo buse detach 0
+sudo buse detach 0
 ```
 
-Any driver/topology works live, including `mem:`.
+`buse attach` runs in the foreground serving I/O over a local Unix-socket NBD
+server. Any backend works live, including `mem:` and RAID drivers. Ctrl-C or
+`SIGTERM` detaches; `buse detach <id|device>` from another shell also works.
 
 ### macOS
 
-DiskImages attaches a raw/sparse image file and prints a `/dev/diskN` node.
-File-backed only; `mem:` and live remote backends must use NBD.
+```sh
+buse create disk.raw --size 64M
+buse attach disk.raw             # -> /dev/disk4
+sudo diskutil eraseDisk APFS BuseDisk /dev/disk4   # optional: format and mount
+buse detach /dev/disk4
+```
+
+Uses `diskutil image attach --mountPolicy noMount [--readOnly] <image>` on
+macOS 26+ with an `hdiutil attach` fallback on older systems. Attach operates
+on a raw/sparse image file; use NBD for memory or remote backends.
 
 ### Windows
 
-Run from an Administrator prompt. VHD works on Windows 7+; VHDX needs Windows
-8+. The CLI starts on Vista+ via rust9x release packages, with clean errors for
-unsupported operations.
+Run from an Administrator prompt.
+
+```powershell
+buse create disk.vhd --size 64M --vhd     # fixed VHD
+# or wrap an existing raw image:
+buse make-vhd disk.raw disk.vhd           # same path appends footer in place
+buse attach disk.vhd                      # -> \\.\PhysicalDriveN
+buse detach disk.vhd
+```
+
+Existing `.vhdx` images are also accepted by `attach`/`detach`. VHD works on
+Windows 7+; VHDX needs Windows 8+.
 
 ### NBD
 
-`buse nbd <backend>` serves fixed-newstyle NBD over TCP or Unix socket:
+`buse nbd <backend>` serves fixed-newstyle NBD over TCP or a Unix socket:
 
 ```sh
 buse nbd 'raid5@4K:mem:64K,mem:64K,mem:64K' --listen 127.0.0.1:10809 --export array
 buse nbd disk.raw --unix /tmp/buse.sock --export raw
 ```
 
-## 9. Limitations / troubleshooting
+## 8. Troubleshooting
 
-- `buse info` opens backends read-only, so `read_only: true` is expected.
-- `no supported partition table found`: disk has no GPT/MBR/APM signature, or
-  the GPT CRC is invalid.
-- `compiled without the 'crypto' feature`: rebuild with `--features crypto`.
-- `VHDX ... not supported` / qcow2/VMDK feature errors: see the support table
-  above; convert with `qemu-img` where appropriate.
-- Attach on macOS/Windows requires a single file image; nested driver specs
-  must be served via NBD.
-- OCI/Docker images are layered tar archives, not block devices; they are not
-  supported as a block backend.
+| Symptom | Fix |
+|---|---|
+| `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
+| `no supported partition table found` | Disk has no GPT/MBR/APM signature, or the GPT CRC is invalid. |
+| `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
+| Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
+| `attach` rejects a driver spec or `mem:` backend on macOS/Windows | Those platforms attach image files; serve the backend with `buse nbd` instead. |
+| Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
+| Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |
 
-## 10. More documentation
+## More documentation
 
-- [`CLI.md`](CLI.md) — generated CLI help + cipher registry output
-- [`../README.md`](../README.md) — project overview and full compatibility matrix
-- [`../develop.md`](../develop.md) — architecture, testing, fuzzing and release process
-- [`../CHANGELOG.md`](../CHANGELOG.md) — release history
+- [CLI reference](CLI.md) — generated `buse --help` and `buse ciphers` output
+- [Project overview](../README.md) — overview, quick start, install, and command summary
+- [Developing](../develop.md) — architecture, detailed limits, tests, fuzzing, CI, and release process
+- [Changelog](../CHANGELOG.md) — release history
