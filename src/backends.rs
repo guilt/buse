@@ -284,6 +284,10 @@ pub enum DriverKind {
     RaidZ,
     Escrow,
     Enc,
+    Md,
+    Luks,
+    BitLocker,
+    FileVault,
     Gpt,
     Mbr,
     Apm,
@@ -304,6 +308,10 @@ impl DriverKind {
             DriverKind::RaidZ => "raidz",
             DriverKind::Escrow => "escrow",
             DriverKind::Enc => "enc",
+            DriverKind::Md => "md",
+            DriverKind::Luks => "luks",
+            DriverKind::BitLocker => "bitlocker",
+            DriverKind::FileVault => "filevault",
             DriverKind::Gpt => "gpt",
             DriverKind::Mbr => "mbr",
             DriverKind::Apm => "apm",
@@ -324,6 +332,10 @@ impl DriverKind {
             "raidz" => Some(DriverKind::RaidZ),
             "escrow" => Some(DriverKind::Escrow),
             "enc" => Some(DriverKind::Enc),
+            "md" => Some(DriverKind::Md),
+            "luks" => Some(DriverKind::Luks),
+            "bitlocker" => Some(DriverKind::BitLocker),
+            "filevault" | "corestorage" => Some(DriverKind::FileVault),
             "gpt" => Some(DriverKind::Gpt),
             "mbr" | "msdos" => Some(DriverKind::Mbr),
             "apm" => Some(DriverKind::Apm),
@@ -351,7 +363,20 @@ impl DriverKind {
     }
 
     pub fn is_single_member(self) -> bool {
-        self == DriverKind::Enc || self.is_partition_scheme() || self.is_image_format()
+        self == DriverKind::Enc
+            || matches!(
+                self,
+                DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault
+            )
+            || self.is_partition_scheme()
+            || self.is_image_format()
+    }
+
+    fn is_keyed_volume(self) -> bool {
+        matches!(
+            self,
+            DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault
+        )
     }
 }
 
@@ -408,11 +433,12 @@ impl BackendSpec {
             BackendSpec::Memory(size) => Ok(Arc::new(MemoryBackend::new(*size, read_only)?)),
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
-                if d.kind == DriverKind::Enc {
+                if d.kind == DriverKind::Enc || d.kind.is_keyed_volume() {
                     let _ = read_only;
-                    return Err(Error::unsupported(
-                        "enc: this build was compiled without the 'crypto' feature",
-                    ));
+                    return Err(Error::unsupported(format!(
+                        "{}: this build was compiled without the 'crypto' feature",
+                        d.kind.name()
+                    )));
                 }
                 let members: Vec<Arc<dyn BlockDevice>> = d
                     .members
@@ -438,6 +464,7 @@ impl BackendSpec {
                         None => RaidZ::new(members)?,
                     }),
                     DriverKind::Escrow => Arc::new(Escrow::new(members)?),
+                    DriverKind::Md => Arc::new(volumes::MdDevice::assemble(members)?),
                     #[cfg(feature = "crypto")]
                     DriverKind::Enc => {
                         let cipher = d
@@ -458,6 +485,35 @@ impl BackendSpec {
                     }
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Enc => unreachable!("checked above"),
+                    #[cfg(feature = "crypto")]
+                    DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault => {
+                        let key = zeroize::Zeroizing::new(
+                            d.key
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "{}: missing key specification",
+                                        d.kind.name()
+                                    ))
+                                })?
+                                .resolve()?,
+                        );
+                        let member = single_member(d.kind, members)?;
+                        match d.kind {
+                            DriverKind::Luks => volumes::open_luks(member, &key, read_only)?,
+                            DriverKind::BitLocker => {
+                                volumes::open_bitlocker(member, &key, read_only)?
+                            }
+                            DriverKind::FileVault => {
+                                volumes::open_filevault(member, &key, read_only)?
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault => {
+                        unreachable!("checked above")
+                    }
                     DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm => {
                         let index: usize = d
                             .selector
@@ -542,6 +598,16 @@ impl fmt::Display for DriverSpec {
                 .map(ToString::to_string)
                 .unwrap_or_default();
             write!(f, "enc@{cipher}:{}:", quote_always(&key))?;
+            if let Some(member) = self.members.first() {
+                write!(f, "({member})")?;
+            }
+            return Ok(());
+        }
+        if self.kind.is_keyed_volume() {
+            write!(f, "{}:", self.kind.name())?;
+            if let Some(key) = &self.key {
+                write!(f, "{}:", quote_always(&key.to_string()))?;
+            }
             if let Some(member) = self.members.first() {
                 write!(f, "({member})")?;
             }
@@ -794,7 +860,7 @@ impl<'a> SpecParser<'a> {
             let cipher = param_str
                 .ok_or_else(|| Error::invalid("enc: expected enc@<cipher>:<key-spec>:<member>"))?;
             let cipher = normalize_cipher(cipher)?;
-            let key = self.parse_key_spec()?;
+            let key = self.parse_key_spec(kind)?;
             let member = self.parse_member(kind, depth)?;
             self.skip_ws();
             if matches!(self.peek(), Some(',')) {
@@ -805,6 +871,31 @@ impl<'a> SpecParser<'a> {
                 param: None,
                 selector: None,
                 cipher: Some(cipher),
+                key: Some(key),
+                members: vec![member],
+            }));
+        }
+        if kind.is_keyed_volume() {
+            if param_str.is_some() {
+                return Err(Error::invalid(format!(
+                    "{}: does not accept an @parameter",
+                    kind.name()
+                )));
+            }
+            let key = self.parse_key_spec(kind)?;
+            let member = self.parse_member(kind, depth)?;
+            self.skip_ws();
+            if matches!(self.peek(), Some(',')) {
+                return Err(Error::invalid(format!(
+                    "{}: expects exactly one member device",
+                    kind.name()
+                )));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                selector: None,
+                cipher: None,
                 key: Some(key),
                 members: vec![member],
             }));
@@ -863,9 +954,14 @@ impl<'a> SpecParser<'a> {
                 members,
             }));
         }
-        if param_str.is_some() && matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
+        if param_str.is_some()
+            && matches!(
+                kind,
+                DriverKind::Raid1 | DriverKind::Escrow | DriverKind::Md
+            )
+        {
             return Err(Error::invalid(format!(
-                "{}: does not accept an @size parameter",
+                "{}: does not accept an @parameter",
                 kind.name()
             )));
         }
@@ -895,27 +991,30 @@ impl<'a> SpecParser<'a> {
         }))
     }
 
-    /// Parse the key specification of an `enc` driver, terminated by the `:`
-    /// that introduces its single member. Quoted strings may contain any
-    /// characters; unquoted `scheme:payload` forms are accepted for the known
-    /// schemes.
-    fn parse_key_spec(&mut self) -> Result<KeySpec> {
+    /// Parse the key specification of a keyed driver (`enc`, `luks`,
+    /// `bitlocker`, `filevault`), terminated by the `:` that introduces its
+    /// single member. Quoted strings may contain any characters; unquoted
+    /// `scheme:payload` forms are accepted for the known schemes.
+    fn parse_key_spec(&mut self, kind: DriverKind) -> Result<KeySpec> {
         self.skip_ws();
+        let name = kind.name();
         let text = match self.peek() {
-            None => return Err(Error::invalid("enc: missing key specification")),
+            None => return Err(Error::invalid(format!("{name}: missing key specification"))),
             Some('"') | Some('\'') => {
                 let s = self.parse_quoted()?;
                 self.skip_ws();
                 if self.bump() != Some(':') {
-                    return Err(Error::invalid("enc: expected ':' after key specification"));
+                    return Err(Error::invalid(format!(
+                        "{name}: expected ':' after key specification"
+                    )));
                 }
                 s
             }
             Some(_) => {
                 let start = self.pos;
-                let first_colon = self
-                    .find_colon()
-                    .ok_or_else(|| Error::invalid("enc: expected ':' after key specification"))?;
+                let first_colon = self.find_colon().ok_or_else(|| {
+                    Error::invalid(format!("{name}: expected ':' after key specification"))
+                })?;
                 let token = self.input[start..first_colon].trim();
                 let scheme = token.to_ascii_lowercase();
                 let known_scheme = matches!(
@@ -926,7 +1025,7 @@ impl<'a> SpecParser<'a> {
                     self.pos = first_colon + 1;
                     let payload_start = self.pos;
                     let payload_colon = self.find_colon().ok_or_else(|| {
-                        Error::invalid("enc: expected ':' after key specification")
+                        Error::invalid(format!("{name}: expected ':' after key specification"))
                     })?;
                     let payload = self.input[payload_start..payload_colon].trim();
                     self.pos = payload_colon + 1;

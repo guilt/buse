@@ -6,6 +6,23 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+### Added
+- Linux md RAID volume driver (`md:m,m,...`): parses 0.90 and 1.x
+  superblocks, assembles linear/RAID-0/1/4/5/6 arrays from a full member set,
+  and updates parity in place for writes.
+- Encrypted volume drivers behind the optional `crypto` feature:
+  `luks:"KEY-SPEC":(image)` for LUKS1/LUKS2, `bitlocker:"KEY-SPEC":(image)`
+  for BitLocker password/recovery-password volumes, and
+  `filevault:"KEY-SPEC":(image)` (alias `corestorage`) for Apple
+  CoreStorage/FileVault 2. Unlocked volumes expose a normal `BlockDevice` and
+  work with `info`, `parts`, `nbd`, and `attach`; writes re-encrypt through the
+  volume layer with read-only fallback when the format refuses writes.
+- Tests for md assembly/parity and encrypted-volume unlock using committed
+  fixtures (`tests/md.rs`, `tests/volume_unlock.rs`, `tests/fixtures/`), plus
+  parser fuzz-smoke seeds for the new volume formats.
+
 ### Changed
 - Reorganized documentation around quick start, task recipes, and clear
   command/option tables: simplified `README.md`, streamlined
@@ -81,7 +98,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/guilt/buse/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/guilt/buse/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/guilt/buse/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/guilt/buse/compare/v0.1.2...v0.2.0

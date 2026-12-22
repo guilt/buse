@@ -271,6 +271,10 @@ Rules:
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
+| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6; full member set |
+| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
+| `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password or 48-digit recovery password |
+| `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below |
 
@@ -410,6 +414,57 @@ Notes:
 - The backing device size must be a non-zero multiple of 512 bytes. Partial
   sector writes use read-modify-write under an internal lock.
 
+### Unlocking encrypted volumes
+
+The `crypto` feature also opens existing encrypted volumes and exposes their
+decrypted payload as a normal `BlockDevice` (so `info`, `parts`, `nbd` and
+`attach` work on it):
+
+```sh
+# LUKS1 / LUKS2 (AES-XTS and AES-CBC)
+buse info 'luks:env:LUKS_KEY:(file:disk.img)'
+buse parts 'luks:env:LUKS_KEY:(file:disk.img)'   # parse a GPT inside LUKS
+buse nbd 'luks:env:LUKS_KEY:(file:disk.img)' --export unlocked
+
+# BitLocker: password or 48-digit recovery password
+buse info 'bitlocker:"utf8:my password":(file:windows.img)'
+buse info 'bitlocker:"utf8:123456-123456-...":(file:windows.img)'
+
+# Apple CoreStorage / FileVault 2: passphrase or recovery key
+buse info 'filevault:"utf8:my password":(file:mac.img)'
+buse info 'filevault:env:FV_KEY:(file:mac.img)'
+```
+
+Notes:
+
+- Passphrases/secrets are resolved through the same key-spec syntax and must
+  be UTF-8. Use `env:` or `file:` to avoid putting them on the command line.
+- `buse info` opens read-only. `nbd`/`attach` open writable by default; writes
+  re-encrypt through the volume layer. Some formats fall back to read-only when
+  their metadata/state does not permit safe writes.
+- `corestorage` is accepted as an alias for `filevault`.
+- Unsupported ciphers, damaged metadata and wrong keys fail with a clear error
+  rather than silently decrypting with the wrong parameters.
+- APFS-native encryption and VeraCrypt are not covered by these volume
+  unlockers.
+
+### Linux md RAID arrays
+
+`md:m,m,...` reads Linux md metadata (0.90 and 1.x) and assembles an array
+from its member devices. It supports linear, RAID-0, RAID-1, RAID-4, RAID-5
+and RAID-6, with in-place parity updates for writes. All active member roles
+must be provided; degraded assembly, RAID-10, reshape, journal and clustered
+metadata are rejected with a clear error.
+
+```sh
+# Inspect and serve a three-disk RAID-5 array
+buse info 'md:file:disk1.img,file:disk2.img,file:disk3.img'
+buse nbd 'md:file:disk1.img,file:disk2.img,file:disk3.img' --export md0
+
+# Layer a filesystem/partition parser on top of the assembled array
+buse parts 'md:file:disk1.img,file:disk2.img,file:disk3.img'
+```
+
 ## 7. Platform setup
 
 ### Linux (ublk)
@@ -475,6 +530,8 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 | `no supported partition table found` | Disk has no GPT/MBR/APM signature, or the GPT CRC is invalid. |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
+| `md: missing member role(s)` | Provide every active member device; degraded md assembly is not supported. |
+| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault secrets must be UTF-8. |
 | `attach` rejects a driver spec or `mem:` backend on macOS/Windows | Those platforms attach image files; serve the backend with `buse nbd` instead. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
 | Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |

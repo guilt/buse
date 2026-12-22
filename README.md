@@ -124,7 +124,11 @@ command and option.
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
+| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
+| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature) |
+| `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume (`crypto` feature) |
+| `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
 
 Wrap a nested driver in parentheses:
 
@@ -174,6 +178,28 @@ buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
 Key specs: `hex:`, `base64:` / `b64:`, `env:`, `file:`, `utf8:` / `text:`, or
 plain hex/base64. AES-XTS and (X)ChaCha20 are the recommended ciphers. See the
 [user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for more examples.
+
+The `crypto` feature also unlocks existing encrypted volumes, including
+partitions or filesystems inside them:
+
+```sh
+# LUKS1/LUKS2
+export LUKS_KEY="my passphrase"
+buse info 'luks:env:LUKS_KEY:(file:disk.img)'
+buse parts 'luks:env:LUKS_KEY:(file:disk.img)'
+
+# BitLocker (password or 48-digit recovery password)
+buse info 'bitlocker:"utf8:123456-...":(file:windows.img)'
+
+# Apple CoreStorage / FileVault 2
+buse info 'filevault:"utf8:my password":(file:mac.img)'
+```
+
+Linux md arrays can be assembled directly from their members:
+
+```sh
+buse info 'md:file:disk1.img,file:disk2.img,file:disk3.img'
+```
 
 ## Install
 

@@ -1,6 +1,6 @@
 [package]
 name = "buse"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "buse — a cross-platform userspace block device framework (ublk / DiskImages / VHD + NBD)"
 license = "MIT"
@@ -36,6 +36,10 @@ crypto = [
     "dep:rc6",
     "dep:gift-cipher",
     "dep:belt-block",
+    "dep:atlas-fs-core",
+    "dep:atlas-luks",
+    "dep:atlas-bitlocker",
+    "dep:atlas-corestorage",
 ]
 
 [dependencies]
@@ -54,3 +58,7 @@ cast6 = { version = "0.2", optional = true, features = ["zeroize"] }
 rc6 = { version = "0.1", optional = true, features = ["zeroize"] }
 gift-cipher = { version = "0.1", optional = true, features = ["zeroize"] }
 belt-block = { version = "0.2", optional = true, features = ["zeroize"] }
+atlas-fs-core = { version = "=26.1.1-a", optional = true }
+atlas-luks = { version = "=26.1.1-a", optional = true }
+atlas-bitlocker = { version = "=26.1.1-a", optional = true }
+atlas-corestorage = { version = "=26.1.1-a", optional = true }

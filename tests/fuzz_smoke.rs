@@ -52,6 +52,7 @@ fn exercise_bytes(data: &[u8]) {
             let _ = table.partitions.len();
         }
         let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(data.to_vec(), true));
+        let _ = volumes::MdDevice::assemble(vec![dev.clone()]);
         probe_format(VhdBackend::open(dev.clone()).map(|d| Box::new(d) as Box<dyn BlockDevice>));
         probe_format(VhdxBackend::open(dev.clone()).map(|d| Box::new(d) as Box<dyn BlockDevice>));
         probe_format(Qcow2Backend::open(dev.clone()).map(|d| Box::new(d) as Box<dyn BlockDevice>));
@@ -85,7 +86,7 @@ fn fuzz_smoke_parsers_and_specs() {
 
     // Structured seeds: known format/table signatures in otherwise random data
     // steer parsers deeper into their header/table handling.
-    let seeds: [(&[u8], usize, usize); 14] = [
+    let seeds: [(&[u8], usize, usize); 17] = [
         (b"EFI PART", 512, 8192),
         (b"EFI PART", 4096, 12288),
         (b"QFI\xfb", 0, 2048),
@@ -99,7 +100,10 @@ fn fuzz_smoke_parsers_and_specs() {
         (b"metadata", 0, 4096),
         (b"regi", 0, 4096),
         (b"head", 0, 4096),
-        (b"<spec>", 0, 64),
+        (b"LUKS\xba\xbe", 0, 4096),
+        (b"-FVE-FS-", 3, 8192),
+        (b"CS", 88, 4096),
+        (&0xa92b_4efcu32.to_le_bytes(), 4096, 8192),
     ];
     for (magic, offset, total) in seeds {
         for _ in 0..32 {
@@ -124,6 +128,10 @@ fn fuzz_smoke_parsers_and_specs() {
     let base_specs = [
         "raid0@4K:(raid1:mem:64K,mem:64K),(mem:64K)",
         "enc@aes-256-xts:env:KEY:(file:disk.img)",
+        "md:mem:64K,mem:64K",
+        "luks:env:KEY:(file:disk.img)",
+        "bitlocker:\"utf8:password\":(file:disk.img)",
+        "filevault:env:KEY:(file:disk.img)",
         "gpt@1:(qcow2:disk.qcow2)",
         "slice@4K+8K:(mem:64K)",
     ];

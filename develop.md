@@ -69,7 +69,7 @@ flowchart TB
     end
     subgraph LAYERS["composable BlockDevice layers"]
         DRIVERS["src/drivers/<br/>common · enc · raid0/1/4/5/raidz · escrow"]
-        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · slice"]
+        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · slice · md · unlock"]
         FORMATS["src/formats/<br/>mod · vhd · vhdx · qcow2 · vmdk"]
     end
     MAIN --> BACKENDS
@@ -100,7 +100,7 @@ flowchart TB
 | `src/error.rs` | `Error` / `Result` types |
 | `src/vhd.rs` | fixed VHD footer writer/parser |
 | `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` `BlockDevice` transforms |
-| `src/volumes/` | partition-table parsers (GPT, MBR, APM) and `SliceDevice` |
+| `src/volumes/` | partition-table parsers (GPT, MBR, APM), `SliceDevice`, md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault unlock adapters (`unlock.rs`, `crypto` feature) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK) and format auto-detection |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
 | `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk frontends |
@@ -124,8 +124,9 @@ is not implemented yet.
 |---|---|---|
 | Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
 | OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files | live non-file backends on macOS/Windows; direct `libublksrv` integration; filesystems/mounting helpers |
-| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf volume formats, PQC key slots, threshold shares, cascades, BitLocker/VeraCrypt/LUKS/FileVault volume parsers |
-| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM/RAID metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
+| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf native volume formats, PQC key slots, threshold shares, cascades, VeraCrypt |
+| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
+| md / encrypted volumes | **md** 0.90 and 1.x metadata for linear, RAID-0/1/4/5/6 with parity updates and full member assembly; **LUKS1/LUKS2** (AES-XTS/CBC, PBKDF2/Argon2), **BitLocker** (password/recovery password, AES-CBC/XTS), **CoreStorage/FileVault 2** (passphrase/recovery key, AES-XTS) read/write unlock with safe-write fallback (`crypto` feature for encrypted formats) | degraded md assembly, md RAID-10/reshape/journal/cluster; LUKS integrity/re-encryption; BitLocker TPM/startup-key/clear-key and Elephant diffuser; APFS-native encryption and VeraCrypt; fixtures for every vendor edge case |
 | Image formats | **VHD** fixed + dynamic read/write; **VHDX** basic dynamic read/write for BAT states 0/2/3/6; **qcow2** v2/v3 uncompressed read/write with refcounts/COW and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1 read/write | VHD differencing; VHDX differencing, state-7 partial blocks/sector bitmaps, log replay; qcow2 internal snapshots, compressed clusters, external data files, internal encryption, refcount orders other than 8/16/32-bit; VMDK stream-optimized/split/flat/differencing |
 | OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
 | Fuzzing | deterministic parser/spec robustness smoke test in normal `cargo test`; `cargo-fuzz` targets for `backend_spec`, `partition_tables`, `formats`; scheduled fuzz workflow | continuous OSS-Fuzz integration and backing-chain/differencing corpora |
@@ -278,6 +279,8 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
 | `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM parsing, slicing, `buse parts` | `cargo test --test volumes` |
+| `tests/md.rs` | md 0.90/1.x metadata, linear/RAID-0/1/4/5/6 assembly, parity updates, malformed metadata | `cargo test --test md` |
+| `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2, BitLocker and FileVault fixtures: read/write unlock, wrong keys, grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 backing COW, layering, `qemu-img check` | `cargo test --test formats` |
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
@@ -450,6 +453,10 @@ specifications:
   `belt-block`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the optional
   `crypto` feature's cipher implementations, generic XTS sector transform and
   key wiping.
+* **Atlas** (`atlas-luks`, `atlas-bitlocker`, `atlas-corestorage`,
+  `atlas-fs-core`, MIT OR Apache-2.0) — pure-Rust LUKS1/LUKS2, BitLocker and
+  Apple CoreStorage/FileVault 2 readers/writers used by the optional `crypto`
+  feature's encrypted-volume unlock drivers.
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,

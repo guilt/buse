@@ -1,15 +1,19 @@
-//! Partition table readers and volume slicing.
+//! Partition table readers, encrypted-volume unlockers and volume slicing.
 //!
-//! Partition tables are volume parsers: they read metadata from a block device
-//! and expose child [`BlockDevice`]s (slices) for individual partitions. This
-//! module currently understands GPT, MBR (with extended/logical partitions)
-//! and Apple Partition Map.
+//! Volume parsers read metadata from a block device and expose child
+//! [`BlockDevice`]s: partition slices (GPT, MBR with extended/logical
+//! partitions, Apple Partition Map), Linux md RAID arrays, and decrypted
+//! LUKS / BitLocker / Apple CoreStorage (FileVault 2) volumes.
 
 mod apm;
 mod gpt;
 mod mbr;
+mod md;
 mod slice;
+#[cfg(feature = "crypto")]
+mod unlock;
 
+pub use md::MdDevice;
 pub use slice::SliceDevice;
 
 use crate::block::BlockDevice;
@@ -152,6 +156,36 @@ pub fn open_auto_partition(dev: Arc<dyn BlockDevice>, index: usize) -> Result<Sl
         ))
     })?;
     SliceDevice::new(dev, part.start, part.len)
+}
+
+/// Unlock a LUKS1/LUKS2 volume using a UTF-8 passphrase.
+#[cfg(feature = "crypto")]
+pub fn open_luks(
+    dev: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    unlock::open_luks(dev, key, read_only)
+}
+
+/// Unlock a BitLocker volume using a password or 48-digit recovery password.
+#[cfg(feature = "crypto")]
+pub fn open_bitlocker(
+    dev: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    unlock::open_bitlocker(dev, key, read_only)
+}
+
+/// Unlock an Apple CoreStorage / FileVault 2 logical volume.
+#[cfg(feature = "crypto")]
+pub fn open_filevault(
+    dev: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    unlock::open_filevault(dev, key, read_only)
 }
 
 pub(crate) fn le_u16(b: &[u8]) -> u16 {

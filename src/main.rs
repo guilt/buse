@@ -60,6 +60,13 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
     enc@CIPHER:\"<key-spec>\":(<m>)       sector encryption (crypto feature;
                                         see `buse ciphers`; e.g. aes-256-xts)
+    md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
+                                        linear/0/1/4/5/6, full member set)
+    luks:\"<key-spec>\":(<image>)         unlock LUKS1/LUKS2 (crypto feature)
+    bitlocker:\"<key-spec>\":(<image>)    unlock BitLocker password/recovery
+                                        volume (crypto feature)
+    filevault:\"<key-spec>\":(<image>)    unlock Apple CoreStorage/FileVault 2
+                                        volume (crypto feature)
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
     apm@N:(<disk>)                       slice Apple Partition Map entry N
@@ -69,7 +76,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 
-KEY SPECS (for enc@...; prefer env:/file: over inline keys):
+KEY SPECS (for enc@.../luks/bitlocker/filevault; prefer env:/file: over inline keys):
     hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
     file:<path>   utf8:<text> | text:<text>
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))

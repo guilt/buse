@@ -1,0 +1,410 @@
+//! Linux md RAID superblock parsing and assembled array I/O tests.
+
+use buse::backends::{BackendSpec, DriverKind, MemoryBackend};
+use buse::volumes::MdDevice;
+use buse::BlockDevice;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+enum Meta {
+    V11,
+    V12,
+    V10,
+    V090,
+}
+
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+    }
+    out
+}
+
+fn checksum_v1(buf: &mut [u8], max_dev: usize) {
+    let needed = 256 + max_dev * 2;
+    buf[216..220].fill(0);
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    while i + 4 <= needed {
+        sum = sum.wrapping_add(u64::from(u32::from_le_bytes(
+            buf[i..i + 4].try_into().unwrap(),
+        )));
+        i += 4;
+    }
+    if needed - i == 2 {
+        sum = sum.wrapping_add(u64::from(u16::from_le_bytes(
+            buf[i..i + 2].try_into().unwrap(),
+        )));
+    }
+    let csum = ((sum & 0xffff_ffff) + (sum >> 32)) as u32;
+    buf[216..220].copy_from_slice(&csum.to_le_bytes());
+}
+
+fn checksum_v0(buf: &mut [u8]) {
+    buf[152..156].fill(0);
+    let mut sum = 0u64;
+    for chunk in buf[..4096].as_chunks::<4>().0 {
+        sum = sum.wrapping_add(u64::from(u32::from_le_bytes(*chunk)));
+    }
+    let csum = ((sum & 0xffff_ffff) + (sum >> 32)) as u32;
+    buf[152..156].copy_from_slice(&csum.to_le_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_member(
+    meta: Meta,
+    dev_number: usize,
+    role: u16,
+    level: i32,
+    layout: u32,
+    raid_disks: usize,
+    chunk_sectors: u32,
+    component_sectors: u64,
+) -> MemoryBackend {
+    let dev_sectors: u64 = if matches!(meta, Meta::V090) { 256 } else { 64 };
+    let data_offset: u64 = match meta {
+        Meta::V11 | Meta::V12 => 16,
+        Meta::V10 => 0,
+        Meta::V090 => 0,
+    };
+    let mut image = vec![0u8; (dev_sectors * 512) as usize];
+    let mut sb = vec![0u8; 4096];
+    let super_offset = match meta {
+        Meta::V11 => 0u64,
+        Meta::V12 => 8u64,
+        Meta::V10 => (dev_sectors - 16) & !7,
+        Meta::V090 => (dev_sectors & !127) - 128,
+    };
+    match meta {
+        Meta::V11 | Meta::V12 | Meta::V10 => {
+            sb[0..4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+            sb[4..8].copy_from_slice(&1u32.to_le_bytes());
+            sb[16..32].fill(0xAB);
+            sb[32..39].copy_from_slice(b"testmd0");
+            sb[72..76].copy_from_slice(&(level as u32).to_le_bytes());
+            sb[76..80].copy_from_slice(&layout.to_le_bytes());
+            sb[80..88].copy_from_slice(&component_sectors.to_le_bytes());
+            sb[88..92].copy_from_slice(&chunk_sectors.to_le_bytes());
+            sb[92..96].copy_from_slice(&(raid_disks as u32).to_le_bytes());
+            sb[128..136].copy_from_slice(&data_offset.to_le_bytes());
+            sb[136..144].copy_from_slice(&component_sectors.to_le_bytes());
+            sb[144..152].copy_from_slice(&super_offset.to_le_bytes());
+            sb[160..164].copy_from_slice(&(dev_number as u32).to_le_bytes());
+            sb[220..224].copy_from_slice(&(raid_disks as u32).to_le_bytes());
+            sb[256 + dev_number * 2..258 + dev_number * 2].copy_from_slice(&role.to_le_bytes());
+            checksum_v1(&mut sb, raid_disks);
+        }
+        Meta::V090 => {
+            sb[0..4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+            sb[4..8].copy_from_slice(&0u32.to_le_bytes());
+            sb[8..12].copy_from_slice(&90u32.to_le_bytes());
+            sb[20..24].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+            sb[28..32].copy_from_slice(&(level as u32).to_le_bytes());
+            sb[32..36].copy_from_slice(&((component_sectors / 2) as u32).to_le_bytes());
+            sb[40..44].copy_from_slice(&(raid_disks as u32).to_le_bytes());
+            sb[52..56].copy_from_slice(&0x2222_2222u32.to_le_bytes());
+            sb[56..60].copy_from_slice(&0x3333_3333u32.to_le_bytes());
+            sb[60..64].copy_from_slice(&0x4444_4444u32.to_le_bytes());
+            sb[256..260].copy_from_slice(&layout.to_le_bytes());
+            sb[260..264].copy_from_slice(&(chunk_sectors * 512).to_le_bytes());
+            let this_disk = 3968usize;
+            sb[this_disk..this_disk + 4].copy_from_slice(&(dev_number as u32).to_le_bytes());
+            sb[this_disk + 12..this_disk + 16].copy_from_slice(&(role as u32).to_le_bytes());
+            sb[this_disk + 16..this_disk + 20].copy_from_slice(&6u32.to_le_bytes());
+            checksum_v0(&mut sb);
+        }
+    }
+    let off = (super_offset * 512) as usize;
+    image[off..off + 4096].copy_from_slice(&sb);
+    MemoryBackend::from_bytes(image, false)
+}
+
+fn build_array(
+    meta: Meta,
+    level: i32,
+    layout: u32,
+    raid_disks: usize,
+    chunk_sectors: u32,
+    component_sectors: u64,
+) -> (MdDevice, Vec<Arc<MemoryBackend>>) {
+    let mut members = Vec::new();
+    for role in 0..raid_disks {
+        let m = make_member(
+            meta,
+            role,
+            role as u16,
+            level,
+            layout,
+            raid_disks,
+            chunk_sectors,
+            component_sectors,
+        );
+        members.push(Arc::new(m));
+    }
+    let devs: Vec<Arc<dyn BlockDevice>> = members.iter().map(|m| m.clone() as _).collect();
+    let md = MdDevice::assemble(devs).unwrap();
+    (md, members)
+}
+
+fn data_offset_bytes(meta: Meta) -> u64 {
+    match meta {
+        Meta::V11 | Meta::V12 => 16 * 512,
+        Meta::V10 | Meta::V090 => 0,
+    }
+}
+
+#[test]
+fn md_raid0_raid1_linear_and_versions() {
+    for meta in [Meta::V11, Meta::V12, Meta::V10, Meta::V090] {
+        let (dev, members) = build_array(meta, 1, 0, 2, 0, 16);
+        assert_eq!(dev.size(), 16 * 512);
+        let data = pattern(0x11, 8192);
+        dev.write_at(0, &data).unwrap();
+        let mut got = vec![0u8; data.len()];
+        dev.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+        // Both mirrors hold identical bytes at the member data offset.
+        for member in &members {
+            let mut raw = vec![0u8; 8192];
+            member.read_at(data_offset_bytes(meta), &mut raw).unwrap();
+            assert_eq!(raw, data);
+        }
+    }
+
+    let (dev, members) = build_array(Meta::V12, 0, 0, 2, 4, 16);
+    assert_eq!(dev.size(), 32 * 512);
+    let data = pattern(0x22, 32 * 512);
+    dev.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    // RAID0 stripes 4-sector chunks across the two members.
+    let mut chunk = vec![0u8; 4 * 512];
+    members[0].read_at(16 * 512, &mut chunk).unwrap();
+    assert_eq!(chunk, data[..4 * 512]);
+    members[1].read_at(16 * 512, &mut chunk).unwrap();
+    assert_eq!(chunk, data[4 * 512..8 * 512]);
+
+    // Linear concatenates role 0 then role 1 with unequal member sizes.
+    let m0 = Arc::new(make_member(Meta::V12, 0, 0, -1, 0, 2, 0, 8));
+    let m1 = Arc::new(make_member(Meta::V12, 1, 1, -1, 0, 2, 0, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![m0.clone(), m1.clone()];
+    let linear = MdDevice::assemble(devs).unwrap();
+    assert_eq!(linear.size(), 24 * 512);
+    let data = pattern(0x33, 24 * 512);
+    linear.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    linear.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    let mut raw0 = vec![0u8; 8 * 512];
+    m0.read_at(16 * 512, &mut raw0).unwrap();
+    assert_eq!(raw0, data[..8 * 512]);
+    let mut raw1 = vec![0u8; 16 * 512];
+    m1.read_at(16 * 512, &mut raw1).unwrap();
+    assert_eq!(raw1, data[8 * 512..]);
+}
+
+fn verify_parity_raid4(
+    members: &[Arc<MemoryBackend>],
+    meta: Meta,
+    stripes: usize,
+    chunk_sectors: u64,
+    chunk_bytes: usize,
+) {
+    let off = data_offset_bytes(meta) as usize;
+    let data_disks = members.len() - 1;
+    for stripe in 0..stripes {
+        let mut parity = vec![0u8; chunk_bytes];
+        for member in members.iter().take(data_disks) {
+            let mut buf = vec![0u8; chunk_bytes];
+            let at = off + ((stripe as u64 * chunk_sectors) * 512) as usize;
+            member.read_at(at as u64, &mut buf).unwrap();
+            for (p, b) in parity.iter_mut().zip(&buf) {
+                *p ^= b;
+            }
+        }
+        let mut stored = vec![0u8; chunk_bytes];
+        let at = off + ((stripe as u64 * chunk_sectors) * 512) as usize;
+        members[data_disks].read_at(at as u64, &mut stored).unwrap();
+        assert_eq!(stored, parity, "raid4 parity mismatch in stripe {stripe}");
+    }
+}
+
+fn verify_parity_raid5_ls(
+    members: &[Arc<MemoryBackend>],
+    meta: Meta,
+    stripes: usize,
+    chunk_sectors: u64,
+    chunk_bytes: usize,
+) {
+    let off = data_offset_bytes(meta) as usize;
+    let n = members.len();
+    let data_disks = n - 1;
+    for stripe in 0..stripes {
+        let pd_idx = data_disks - (stripe % n);
+        let mut parity = vec![0u8; chunk_bytes];
+        for (disk, member) in members.iter().enumerate().take(n) {
+            if disk == pd_idx {
+                continue;
+            }
+            let mut buf = vec![0u8; chunk_bytes];
+            let at = off + ((stripe as u64 * chunk_sectors) * 512) as usize;
+            member.read_at(at as u64, &mut buf).unwrap();
+            for (p, b) in parity.iter_mut().zip(&buf) {
+                *p ^= b;
+            }
+        }
+        let mut stored = vec![0u8; chunk_bytes];
+        let at = off + ((stripe as u64 * chunk_sectors) * 512) as usize;
+        members[pd_idx].read_at(at as u64, &mut stored).unwrap();
+        assert_eq!(stored, parity, "raid5 parity mismatch in stripe {stripe}");
+    }
+}
+
+#[test]
+fn md_raid4_raid5_raid6_roundtrip_and_parity() {
+    // RAID4: last member is dedicated parity.
+    let (dev, members) = build_array(Meta::V12, 4, 0, 3, 4, 16);
+    assert_eq!(dev.size(), 2 * 16 * 512);
+    let data = pattern(0x44, (2 * 16 * 512) as usize);
+    dev.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    verify_parity_raid4(&members, Meta::V12, 4, 4, 4 * 512);
+
+    // Partial-sector write updates data and parity via RMW.
+    let patch = pattern(0x45, 777);
+    dev.write_at(123, &patch).unwrap();
+    let mut p = vec![0u8; patch.len()];
+    dev.read_at(123, &mut p).unwrap();
+    assert_eq!(p, patch);
+    verify_parity_raid4(&members, Meta::V12, 4, 4, 4 * 512);
+
+    // RAID5 default layout is left-symmetric (2).
+    let (dev, members) = build_array(Meta::V12, 5, 2, 3, 4, 16);
+    assert_eq!(dev.size(), 2 * 16 * 512);
+    let data = pattern(0x55, (2 * 16 * 512) as usize);
+    dev.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    verify_parity_raid5_ls(&members, Meta::V12, 4, 4, 4 * 512);
+    let patch = pattern(0x56, 1500);
+    dev.write_at(4096 - 700, &patch).unwrap();
+    let mut p = vec![0u8; patch.len()];
+    dev.read_at(4096 - 700, &mut p).unwrap();
+    assert_eq!(p, patch);
+    verify_parity_raid5_ls(&members, Meta::V12, 4, 4, 4 * 512);
+
+    // RAID6 (4 disks, 2 data + P + Q), default left-symmetric layout.
+    let (dev, members) = build_array(Meta::V12, 6, 2, 4, 4, 8);
+    assert_eq!(dev.size(), 2 * 8 * 512);
+    let data = pattern(0x66, (2 * 8 * 512) as usize);
+    dev.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    // P is the XOR of the two data chunks in each stripe.
+    let off = data_offset_bytes(Meta::V12) as usize;
+    for stripe in 0..2u64 {
+        let pd = 3 - (stripe as usize % 4);
+        let qd = (pd + 1) % 4;
+        let mut p_expected = vec![0u8; 4 * 512];
+        for (disk, member) in members.iter().enumerate().take(4) {
+            if disk == pd || disk == qd {
+                continue;
+            }
+            let mut buf = vec![0u8; 4 * 512];
+            member
+                .read_at(off as u64 + stripe * 4 * 512, &mut buf)
+                .unwrap();
+            for (p, b) in p_expected.iter_mut().zip(&buf) {
+                *p ^= b;
+            }
+        }
+        let mut stored = vec![0u8; 4 * 512];
+        members[pd]
+            .read_at(off as u64 + stripe * 4 * 512, &mut stored)
+            .unwrap();
+        assert_eq!(stored, p_expected, "raid6 P mismatch in stripe {stripe}");
+    }
+    let patch = pattern(0x67, 999);
+    dev.write_at(333, &patch).unwrap();
+    let mut p = vec![0u8; patch.len()];
+    dev.read_at(333, &mut p).unwrap();
+    assert_eq!(p, patch);
+
+    // Read-only propagation from any member.
+    let ro_members: Vec<Arc<dyn BlockDevice>> = (0..3)
+        .map(|role| {
+            let m = make_member(Meta::V12, role, role as u16, 5, 2, 3, 4, 16);
+            let mut bytes = vec![0u8; m.size() as usize];
+            m.read_at(0, &mut bytes).unwrap();
+            Arc::new(MemoryBackend::from_bytes(bytes, true)) as Arc<dyn BlockDevice>
+        })
+        .collect();
+    let ro_md = MdDevice::assemble(ro_members).unwrap();
+    assert!(ro_md.read_only());
+    assert!(ro_md.write_at(0, b"x").is_err());
+}
+
+#[test]
+fn md_rejects_invalid_metadata_and_grammar() {
+    // Grammar and canonical Display.
+    let parsed = BackendSpec::parse("md:mem:64K,mem:64K").unwrap();
+    match &parsed {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.kind, DriverKind::Md);
+            assert_eq!(d.members.len(), 2);
+        }
+        other => panic!("expected md driver, got {other:?}"),
+    }
+    assert_eq!(parsed.to_string(), "md:mem:64K,mem:64K");
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    assert!(BackendSpec::parse("md@4K:mem:64K,mem:64K").is_err());
+    // Opening plain memory members without md metadata fails cleanly.
+    assert!(parsed.open(false).is_err());
+
+    // Corrupt checksum.
+    let bad = Arc::new(make_member(Meta::V12, 0, 0, 1, 0, 2, 0, 16));
+    let mut bytes = vec![0u8; bad.size() as usize];
+    bad.read_at(0, &mut bytes).unwrap();
+    bytes[4096 + 216] ^= 0xff;
+    let bad_member = Arc::new(MemoryBackend::from_bytes(bytes, false));
+    let good = Arc::new(make_member(Meta::V12, 1, 1, 1, 0, 2, 0, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![bad_member, good.clone()];
+    assert!(MdDevice::assemble(devs).is_err());
+
+    // Missing role 1.
+    let only0 = Arc::new(make_member(Meta::V12, 0, 0, 1, 0, 2, 0, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![only0];
+    assert!(MdDevice::assemble(devs).is_err());
+
+    // Duplicate role.
+    let dup = Arc::new(make_member(Meta::V12, 0, 1, 1, 0, 2, 0, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![good.clone(), dup];
+    assert!(MdDevice::assemble(devs).is_err());
+
+    // Spare member.
+    let spare = Arc::new(make_member(Meta::V12, 1, 0xffff, 1, 0, 2, 0, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![good.clone(), spare];
+    assert!(MdDevice::assemble(devs).is_err());
+
+    // Unsupported RAID10.
+    let r10_0 = Arc::new(make_member(Meta::V12, 0, 0, 10, 0, 2, 4, 16));
+    let r10_1 = Arc::new(make_member(Meta::V12, 1, 1, 10, 0, 2, 4, 16));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![r10_0, r10_1];
+    assert!(MdDevice::assemble(devs).is_err());
+
+    // Unequal member sizes for RAID0.
+    let a = Arc::new(make_member(Meta::V12, 0, 0, 0, 0, 2, 4, 16));
+    let b = Arc::new(make_member(Meta::V12, 1, 1, 0, 0, 2, 4, 8));
+    let devs: Vec<Arc<dyn BlockDevice>> = vec![a, b];
+    assert!(MdDevice::assemble(devs).is_err());
+}
