@@ -49,8 +49,13 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
     raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
     escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
+    enc@CIPHER:\"<key-spec>\":(<m>)     AES-XTS raw sector encryption (crypto feature)
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
+
+KEY SPECS (for enc@...; prefer env:/file: over inline keys):
+    hex:<hex>   base64:<b64>   env:<VAR>   file:<path>   utf8:<text>
+    (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))
 
 SIZES:
     64M, 1G, 512K, 4096, 10MiB ... (binary multiples: K/M/G/T = 1024^n)

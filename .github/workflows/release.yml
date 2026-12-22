@@ -29,8 +29,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Test
+      - name: Test (default features)
         run: cargo test --release --locked
+
+      - name: Test (crypto feature)
+        run: cargo test --release --locked --features crypto
 
   build:
     name: Build ${{ matrix.platform }}
@@ -156,9 +159,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.cross }}" == "true" ]]; then
-            cross build --release --locked --target "${{ matrix.target }}"
+            cross build --release --locked --features crypto --target "${{ matrix.target }}"
           else
-            cargo build --release --locked --target "${{ matrix.target }}"
+            cargo build --release --locked --features crypto --target "${{ matrix.target }}"
           fi
 
       - name: Build (rust9x)

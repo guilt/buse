@@ -1,6 +1,7 @@
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::drivers::{Escrow, Raid0, Raid1, Raid4, Raid5, RaidZ};
 use crate::error::{Error, Result};
+use crate::keys::KeySpec;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -248,6 +249,7 @@ pub enum DriverKind {
     Raid5,
     RaidZ,
     Escrow,
+    Enc,
 }
 
 impl DriverKind {
@@ -259,6 +261,7 @@ impl DriverKind {
             DriverKind::Raid5 => "raid5",
             DriverKind::RaidZ => "raidz",
             DriverKind::Escrow => "escrow",
+            DriverKind::Enc => "enc",
         }
     }
 
@@ -270,6 +273,7 @@ impl DriverKind {
             "raid5" => Some(DriverKind::Raid5),
             "raidz" => Some(DriverKind::RaidZ),
             "escrow" => Some(DriverKind::Escrow),
+            "enc" => Some(DriverKind::Enc),
             _ => None,
         }
     }
@@ -284,6 +288,10 @@ pub struct DriverSpec {
     pub kind: DriverKind,
     /// Chunk size for raid0/raid4/raid5, or sector size for raidz.
     pub param: Option<usize>,
+    /// Cipher name for `enc` (e.g. `aes-256-xts`).
+    pub cipher: Option<String>,
+    /// Key specification for `enc`.
+    pub key: Option<KeySpec>,
     pub members: Vec<BackendSpec>,
 }
 
@@ -320,6 +328,13 @@ impl BackendSpec {
             BackendSpec::File(path) => Ok(Arc::new(FileBackend::open(path, read_only)?)),
             BackendSpec::Memory(size) => Ok(Arc::new(MemoryBackend::new(*size, read_only)?)),
             BackendSpec::Driver(d) => {
+                #[cfg(not(feature = "crypto"))]
+                if d.kind == DriverKind::Enc {
+                    let _ = read_only;
+                    return Err(Error::unsupported(
+                        "enc: this build was compiled without the 'crypto' feature",
+                    ));
+                }
                 let members: Vec<Arc<dyn BlockDevice>> = d
                     .members
                     .iter()
@@ -344,6 +359,25 @@ impl BackendSpec {
                         None => RaidZ::new(members)?,
                     }),
                     DriverKind::Escrow => Arc::new(Escrow::new(members)?),
+                    #[cfg(feature = "crypto")]
+                    DriverKind::Enc => {
+                        let cipher = d
+                            .cipher
+                            .as_deref()
+                            .ok_or_else(|| Error::invalid("enc: missing cipher"))?;
+                        let key = d
+                            .key
+                            .as_ref()
+                            .ok_or_else(|| Error::invalid("enc: missing key specification"))?
+                            .resolve()?;
+                        let member = members
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| Error::invalid("enc: missing member device"))?;
+                        Arc::new(crate::drivers::Enc::new(member, cipher, &key)?)
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    DriverKind::Enc => unreachable!("checked above"),
                 };
                 Ok(dev)
             }
@@ -371,6 +405,19 @@ impl fmt::Display for BackendSpec {
 
 impl fmt::Display for DriverSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == DriverKind::Enc {
+            let cipher = self.cipher.as_deref().unwrap_or("");
+            let key = self
+                .key
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            write!(f, "enc@{cipher}:{}:", quote_always(&key))?;
+            if let Some(member) = self.members.first() {
+                write!(f, "({member})")?;
+            }
+            return Ok(());
+        }
         write!(f, "{}", self.kind.name())?;
         if let Some(param) = self.param {
             write!(f, "@{}", format_size(param as u64))?;
@@ -387,6 +434,20 @@ impl fmt::Display for DriverSpec {
         }
         Ok(())
     }
+}
+
+fn quote_always(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn format_size(bytes: u64) -> String {
@@ -434,6 +495,16 @@ fn split_driver_head(head: &str) -> (&str, Option<&str>) {
     match head.split_once('@') {
         Some((name, param)) => (name.trim(), Some(param.trim())),
         None => (head.trim(), None),
+    }
+}
+
+fn normalize_cipher(cipher: &str) -> Result<String> {
+    match cipher.trim().to_ascii_lowercase().as_str() {
+        "aes-256-xts" | "aes256-xts" => Ok("aes-256-xts".to_string()),
+        "aes-128-xts" | "aes128-xts" => Ok("aes-128-xts".to_string()),
+        other => Err(Error::invalid(format!(
+            "enc: unknown cipher '{other}' (supported: aes-256-xts, aes-128-xts)"
+        ))),
     }
 }
 
@@ -552,6 +623,24 @@ impl<'a> SpecParser<'a> {
         param_str: Option<&str>,
         depth: usize,
     ) -> Result<BackendSpec> {
+        if kind == DriverKind::Enc {
+            let cipher = param_str
+                .ok_or_else(|| Error::invalid("enc: expected enc@<cipher>:<key-spec>:<member>"))?;
+            let cipher = normalize_cipher(cipher)?;
+            let key = self.parse_key_spec()?;
+            let member = self.parse_member(kind, depth)?;
+            self.skip_ws();
+            if matches!(self.peek(), Some(',')) {
+                return Err(Error::invalid("enc: expects exactly one member device"));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                cipher: Some(cipher),
+                key: Some(key),
+                members: vec![member],
+            }));
+        }
         if param_str.is_some() && matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
             return Err(Error::invalid(format!(
                 "{}: does not accept an @size parameter",
@@ -577,8 +666,55 @@ impl<'a> SpecParser<'a> {
         Ok(BackendSpec::Driver(DriverSpec {
             kind,
             param,
+            cipher: None,
+            key: None,
             members,
         }))
+    }
+
+    /// Parse the key specification of an `enc` driver, terminated by the `:`
+    /// that introduces its single member. Quoted strings may contain any
+    /// characters; unquoted `scheme:payload` forms are accepted for the known
+    /// schemes.
+    fn parse_key_spec(&mut self) -> Result<KeySpec> {
+        self.skip_ws();
+        let text = match self.peek() {
+            None => return Err(Error::invalid("enc: missing key specification")),
+            Some('"') | Some('\'') => {
+                let s = self.parse_quoted()?;
+                self.skip_ws();
+                if self.bump() != Some(':') {
+                    return Err(Error::invalid("enc: expected ':' after key specification"));
+                }
+                s
+            }
+            Some(_) => {
+                let start = self.pos;
+                let first_colon = self
+                    .find_colon()
+                    .ok_or_else(|| Error::invalid("enc: expected ':' after key specification"))?;
+                let token = self.input[start..first_colon].trim();
+                let scheme = token.to_ascii_lowercase();
+                let known_scheme = matches!(
+                    scheme.as_str(),
+                    "hex" | "base64" | "b64" | "env" | "file" | "utf8" | "text"
+                );
+                if known_scheme {
+                    self.pos = first_colon + 1;
+                    let payload_start = self.pos;
+                    let payload_colon = self.find_colon().ok_or_else(|| {
+                        Error::invalid("enc: expected ':' after key specification")
+                    })?;
+                    let payload = self.input[payload_start..payload_colon].trim();
+                    self.pos = payload_colon + 1;
+                    format!("{token}:{payload}")
+                } else {
+                    self.pos = first_colon + 1;
+                    token.to_string()
+                }
+            }
+        };
+        KeySpec::parse(&text)
     }
 
     fn parse_members(&mut self, kind: DriverKind, depth: usize) -> Result<Vec<BackendSpec>> {

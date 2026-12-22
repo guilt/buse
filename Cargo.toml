@@ -14,3 +14,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "buse"
 path = "src/main.rs"
+
+[features]
+default = []
+# Modular encryption layer (raw AES-XTS block transform + key sources).
+crypto = ["dep:aes", "dep:xts-mode", "dep:zeroize"]
+
+[dependencies]
+aes = { version = "0.9", optional = true, default-features = false }
+xts-mode = { version = "0.6", optional = true }
+zeroize = { version = "1", optional = true }

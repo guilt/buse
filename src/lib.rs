@@ -11,12 +11,16 @@ pub mod backends;
 pub mod block;
 pub mod drivers;
 pub mod error;
+pub mod keys;
 pub mod nbd;
 pub mod platform;
 pub mod vhd;
 
 pub use backends::BackendSpec;
 pub use block::BlockDevice;
+#[cfg(feature = "crypto")]
+pub use drivers::Enc;
 pub use drivers::{Escrow, Raid0, Raid1, Raid4, Raid5, RaidZ};
 pub use error::{Error, Result};
+pub use keys::KeySpec;
 pub use nbd::{NbdListener, NbdServer};

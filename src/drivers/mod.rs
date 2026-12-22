@@ -14,6 +14,8 @@
 //! over NBD or attached through any buse platform frontend.
 
 mod common;
+#[cfg(feature = "crypto")]
+mod enc;
 mod escrow;
 mod raid0;
 mod raid1;
@@ -22,6 +24,8 @@ mod raid5;
 mod raidz;
 
 pub use common::{DEFAULT_CHUNK, DEFAULT_RAIDZ_SECTOR, MIN_CHUNK};
+#[cfg(feature = "crypto")]
+pub use enc::Enc;
 pub use escrow::Escrow;
 pub use raid0::Raid0;
 pub use raid1::Raid1;

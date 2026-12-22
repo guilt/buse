@@ -69,7 +69,21 @@ cargo build --release
 ./target/release/buse --help
 ```
 
-No external Rust crates are required — only the Rust toolchain (std). Cross-target
+The core has no external Rust crate dependencies — only the Rust toolchain (std).
+The optional **`crypto`** feature adds the `enc` driver using RustCrypto
+[`aes`](https://crates.io/crates/aes), [`xts-mode`](https://crates.io/crates/xts-mode),
+and [`zeroize`](https://crates.io/crates/zeroize):
+
+```sh
+cargo build --release --features crypto
+cargo test  --release --features crypto
+```
+
+Release packages for Linux, macOS, and Windows are built with `--features crypto`;
+the experimental rust9x Vista+ packages currently ship the zero-dependency core
+only.
+
+Cross-target
 `cargo check` works for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, and
 `i686-pc-windows-gnu`. With `mingw-w64` installed, the x86_64 Windows binary and
 tests also link (`cargo build --release --target x86_64-pc-windows-gnu`).
@@ -188,6 +202,7 @@ parentheses, so arbitrary deep topologies compose without special cases.
 | `raid5` | `raid5[@CHUNK]:m,m,m,...` | stripe `s` has parity on member `s % N`; data chunk `j` on `(p + 1 + j) % N`; RMW for partial stripes | `(N-1) * usable` |
 | `raidz` | `raidz[@SECTOR]:m,m,...` | ZFS-like variable-width stripes: widths cycle `1..N-1`; stripe `s` uses slots `start..start+w` for data and `start+w` for XOR parity, where `start = q*C + k*(k+3)/2`, `q = s/(N-1)`, `k = s%(N-1)`, `S = N(N-1)/2`, `C = S + N - 1`; ring slot `t` maps to member `t % N` at offset `(t / N) * SECTOR` | dense logical stripes up to the largest `T` with total chunks `<= N * floor(member_size / SECTOR)` |
 | `escrow` | `escrow:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member | `min(member size)` |
+| `enc` | `enc@CIPHER:"KEY-SPEC":(m)` | raw AES-XTS transform over 512-byte sectors (`aes-256-xts`: 64-byte key, `aes-128-xts`: 32-byte key); deterministic and unauthenticated, no on-disk header | `m` size (must be a multiple of 512) |
 
 Notes:
 
@@ -246,9 +261,58 @@ Grammar and rules:
   parentheses, and spaces in file names; e.g. `raid1:"/tmp/disk, 1.img","/tmp/disk 2.img"`.
 * Nesting is limited to 32 levels (`MAX_TOPOLOGY_DEPTH`); `BackendSpec`
   implements `Display` and round-trips through the parser in canonical form.
-* Every layer implements `BlockDevice`, so future layers (encryption,
-  bit-split/erasure, remote members) slot into the same grammar and the same
+* Every layer implements `BlockDevice`, so future layers (bit-split/erasure,
+  remote members, key-share drivers) slot into the same grammar and the same
   `buse info` / `nbd` / `attach` commands.
+
+### Encryption and key specs
+
+`enc@<cipher>:"<key-spec>":(<member>)` wraps any member with raw AES-XTS sector
+encryption. It needs the `crypto` feature (`--features crypto`); without it the
+grammar still parses, and opening the device returns a clear "compiled without
+the crypto feature" error.
+
+Key specifications are URI-like `scheme:payload` strings, or plain hex/base64:
+
+| Key spec | Meaning |
+|---|---|
+| `hex:<hex>` | hex bytes (optional `0x` prefix) |
+| `base64:<b64>` / `b64:<b64>` | standard or URL-safe base64, padding optional |
+| `env:<VAR>` | read `VAR` from the environment; its value is parsed as a key spec (or auto-detected hex/base64, or raw UTF-8 fallback) |
+| `file:<path>` | raw key bytes from a file (trailing CR/LF stripped) |
+| `utf8:<text>` / `text:<text>` | raw UTF-8 bytes (e.g. a passphrase; quote it if it contains `:` or `,`) |
+| bare hex/base64 | auto-detected when no `scheme:` prefix is present |
+
+```sh
+# Preferred: key passed through the environment (not visible in `ps`/shell history)
+export BUSE_KEY="hex:$(openssl rand -hex 64)"     # 64 bytes for aes-256-xts
+buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
+
+# Inline base64 / plain hex also work (visible in process list — for testing only)
+buse info 'enc@aes-128-xts:base64:<32-byte-key>:(mem:64K)'
+buse info 'enc@aes-256-xts:<128-hex-chars>:(mem:64K)'
+
+# Encrypted mirror pairs under RAID-0 (each disk is encrypted, each pair mirrored)
+buse info 'raid0@4K:(enc@aes-256-xts:env:KEY_A:(raid1:mem:32K,mem:32K)),(enc@aes-256-xts:env:KEY_B:(raid1:mem:32K,mem:32K))'
+
+# Standalone encrypted file image served over NBD
+BUSE_KEY=hex:... buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --listen 127.0.0.1:10809 --export enc
+```
+
+Details and caveats:
+
+* `aes-256-xts` requires a 64-byte key; `aes-128-xts` requires 32 bytes. Keys are
+  resolved when the device is opened and checked for length there.
+* The backing device size must be a non-zero multiple of 512 bytes. Partial
+  sector writes do read-modify-write under an internal lock; arbitrary unaligned
+  offsets and lengths work through `BlockDevice`.
+* This is the **raw** composable transform: no on-disk header, no passphrase
+  KDF, no authentication (XTS is deterministic and malleable, the standard
+  trade-off for sector encryption), and no PQC yet. An authenticated native
+  volume format with Argon2id, PQC key slots (ML-KEM), and threshold key shares
+  builds on top of this layer.
+* Canonical `Display` shows the key spec; when using inline hex/base64 that
+  string contains the key, so prefer `env:`/`file:` for real deployments.
 
 On Linux (`ublk`) any driver spec can be attached directly. On macOS and
 Windows, `attach` requires a single file image, so serve driver or `mem:`
@@ -260,6 +324,8 @@ backends over NBD instead (`buse nbd <spec>`).
 |---|---|---|
 | `tests/drivers.rs` (21) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs, nested topology parsing/Display and composed RAID-0-over-RAID-1 / RAID-5-over-mirrors — all RAM-backed | `cargo test --test drivers` |
 | `tests/integration.rs` (8) | NBD protocol round trips, backends, VHD footer, size parsing, nested topology CLI `info` | `cargo test --test integration` |
+| `tests/keys.rs` (3) | key specs (`hex:`, `base64:`, auto-detect, `env:`, `file:`, `utf8:`), `enc` grammar parse/Display/errors, nested encrypted-pair spec | `cargo test --test keys` |
+| `tests/crypto.rs` (3, `crypto` feature) | AES-256-XTS / AES-128-XTS round trips, ciphertext-on-disk check, unaligned RMW, read-only, env key, standalone CLI `info`, encrypted mirrored pairs under RAID-0 | `cargo test --features crypto --test crypto` |
 | `tests/platform_macos.rs` (4) | real `diskutil image attach`: `/dev/rdiskN` write/read lands in the image, detach, read-only attach rejects writes, bad targets | `cargo test` on macOS (runs automatically, no root) |
 | `tests/platform_linux.rs` (4, `#[ignore]`) | real ublk: `/dev/ublkbN` I/O and capacity, RAID-5 + escrow + RAID-Z, read-only, `detach` by node/id, ext4 `mkfs`/`mount`/remount | `scripts/vm-test-linux.sh`, or on a Linux host as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (5, `#[ignore]`) | real `virtdisk.dll` on Windows 7+: VHD attach/write/read/detach, backing-file check, read-only attach, `make-vhd`, bad backends; on Vista: clean "unsupported" error and skipped attach tests | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
@@ -321,8 +387,12 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
     x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
     against them, and runs `scripts/windows-legacy-smoke.ps1`.
+  * Crypto: `tests/keys.rs` runs everywhere; a `crypto` job runs
+    `cargo test --release --locked --features crypto` on Ubuntu, macOS, and
+    Windows, and the lint job runs clippy/tests with all features.
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) builds
-  release packages for Linux (amd64/arm64, plus experimental 386/armv7), macOS
+  release packages (with `--features crypto` for the standard Linux/macOS/Windows
+  targets) for Linux (amd64/arm64, plus experimental 386/armv7), macOS
   (Intel/Apple Silicon), Windows (amd64, plus experimental 386/arm64 and the
   rust9x-built Vista+ x64/x86 packages), writes `checksums.txt`, and publishes
   them to a GitHub Release when a `v*.*.*` tag is pushed.
@@ -338,8 +408,10 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
 
 ## Credits
 
-buse is written from scratch in Rust with **zero crate dependencies**, but it
-stands on the shoulders of these projects and specifications:
+buse's core is written from scratch in Rust with **zero crate dependencies**;
+the optional `crypto` feature builds on the RustCrypto/xts-mode crates below,
+and the whole project stands on the shoulders of these projects and
+specifications:
 
 * **[ublk](https://github.com/ublk-org/ublksrv)** (`ublksrv` / `ublk` tool and
   the Linux kernel `ublk_drv` by Ming Lei and contributors) — the userspace
@@ -371,6 +443,8 @@ stands on the shoulders of these projects and specifications:
   development.
 * **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
   `cargo`, `rustfmt`, and `clippy`.
+* **RustCrypto** (`aes`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the
+  optional `crypto` feature's AES-XTS block transform and key wiping.
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
@@ -386,6 +460,9 @@ stands on the shoulders of these projects and specifications:
 * Not yet implemented: direct `libublksrv` integration (no external `ublk`
   binary), dynamic VHD/VHDX creation, NBD client backend (`buse attach
   nbd://...`), TLS/structured replies, multipath, caching, Windows service.
+* Encryption is currently the raw AES-XTS `enc` layer: no authenticated
+  header/KDF, no PQC key slots, no threshold key shares, and no VeraCrypt
+  provider yet; the legacy rust9x Windows packages omit the `crypto` feature.
 * Linux backend is exercised in QEMU (Ubuntu 26.04 arm64, kernel 7.0) via
   `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-latest` runner (real
   `ublk_drv`), not yet on bare-metal Linux.
@@ -401,9 +478,11 @@ stands on the shoulders of these projects and specifications:
 ```
 src/
   block.rs          BlockDevice trait + bounds checking
-  backends.rs       FileBackend, MemoryBackend, BackendSpec, size parser
+  backends.rs       FileBackend, MemoryBackend, BackendSpec, nested spec parser
+  keys.rs           KeySpec: hex/base64/env/file/utf8 key sources
   drivers/
     common.rs       shared validation, XOR, degraded-I/O helpers
+    enc.rs          optional AES-XTS sector encryption (crypto feature)
     raid0.rs        striping
     raid1.rs        N-way mirror
     raid4.rs        dedicated-parity RAID
@@ -419,6 +498,8 @@ src/
   main.rs           CLI
 tests/integration.rs      NBD roundtrip, backends, VHD, size parsing
 tests/drivers.rs          memory-backed driver layout, parity, integrity tests
+tests/keys.rs             key specification and enc grammar tests
+tests/crypto.rs           AES-XTS encryption and encrypted-pair tests (crypto feature)
 tests/platform_macos.rs   real DiskImages attach/write/read/detach tests
 tests/platform_linux.rs   real ublk attach/I/O/filesystem tests (root, ignored)
 tests/platform_windows.rs real VHD attach/write/read/detach tests (admin, ignored)
