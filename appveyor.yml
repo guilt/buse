@@ -1,0 +1,30 @@
+# AppVeyor CI for legacy Windows (Windows Server 2012 R2 / NT 6.3, the oldest
+# free hosted Windows image available). The "Visual Studio 2015" image runs on
+# Windows Server 2012 R2 and has Administrator rights, so it can exercise the
+# rust9x-built Vista+ packages (Virtual Disk API attach/detach, VHD creation).
+#
+# Enable this project at https://ci.appveyor.com (sign in with GitHub, add
+# guilt/buse); AppVeyor's open-source plan is free for public repositories.
+version: '{build}'
+image: Visual Studio 2015
+clone_depth: 1
+build: off
+
+install:
+  - ps: |
+      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+      $base = "https://github.com/guilt/buse/releases/latest/download"
+      foreach ($arch in @("x64", "x86")) {
+        $zip = Join-Path $env:APPVEYOR_BUILD_FOLDER "buse-windows-vista-$arch.zip"
+        Invoke-WebRequest -Uri "$base/buse-windows-vista-$arch.zip" -OutFile $zip
+        $dest = Join-Path $env:APPVEYOR_BUILD_FOLDER "pkg-$arch"
+        Expand-Archive -Path $zip -DestinationPath $dest -Force
+      }
+
+test_script:
+  - ps: |
+      Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+      & powershell -NoProfile -ExecutionPolicy Bypass -File "$env:APPVEYOR_BUILD_FOLDER\scripts\windows-legacy-smoke.ps1" -BuseExe "$env:APPVEYOR_BUILD_FOLDER\pkg-x64\buse.exe"
+      if ($LASTEXITCODE -ne 0) { throw "x64 smoke test failed with exit code $LASTEXITCODE" }
+      & powershell -NoProfile -ExecutionPolicy Bypass -File "$env:APPVEYOR_BUILD_FOLDER\scripts\windows-legacy-smoke.ps1" -BuseExe "$env:APPVEYOR_BUILD_FOLDER\pkg-x86\buse.exe"
+      if ($LASTEXITCODE -ne 0) { throw "x86 smoke test failed with exit code $LASTEXITCODE" }

@@ -21,7 +21,7 @@ env:
 jobs:
   lint:
     name: Format, clippy, test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -43,14 +43,33 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
+  # Every standard GitHub-hosted runner image (free for public repositories).
+  # This covers old Ubuntu kernels (22.04 = 5.15, 24.04 = 6.8), the latest
+  # Ubuntu 26.04, arm64 Linux, old/new Intel and Apple Silicon macOS, and
+  # Windows Server 2022/2025 plus Windows 11 Arm64.
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os:
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - ubuntu-slim
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
+          - xcode-27
+          - windows-2022
+          - windows-2025
+          - windows-11-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -64,9 +83,13 @@ jobs:
         run: cargo test --release --locked
 
   windows-platform:
-    name: Windows virtdisk platform tests
-    runs-on: windows-latest
-    timeout-minutes: 20
+    name: Windows virtdisk platform tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
     steps:
       - uses: actions/checkout@v4
 
@@ -80,15 +103,17 @@ jobs:
         run: cargo test --release --locked --test platform_windows -- --ignored --test-threads=1 --nocapture
 
   windows-legacy:
-    name: Windows Vista+ (rust9x ${{ matrix.target }})
-    runs-on: windows-latest
+    name: Windows Vista+ (rust9x ${{ matrix.target }} on ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-rust9x-windows-msvc, msvc_arch: x64 }
-          - { target: i686-rust9x-windows-msvc, msvc_arch: x86 }
+          - { os: windows-2025, target: x86_64-rust9x-windows-msvc, msvc_arch: x64 }
+          - { os: windows-2025, target: i686-rust9x-windows-msvc, msvc_arch: x86 }
+          - { os: windows-2022, target: x86_64-rust9x-windows-msvc, msvc_arch: x64 }
+          - { os: windows-2022, target: i686-rust9x-windows-msvc, msvc_arch: x86 }
     steps:
       - uses: actions/checkout@v4
 
@@ -169,11 +194,21 @@ jobs:
         run: |
           cargo test --release --locked --test platform_windows -- --ignored --test-threads=1 --nocapture
 
+      - name: Run PowerShell legacy smoke test (also used on AppVeyor 2012 R2)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-legacy-smoke.ps1 -BuseExe "target/${{ matrix.target }}/release/buse.exe"
+
+  # Real ublk_drv requires Linux 6.0+. Ubuntu 24.04 (6.8) and 26.04 (7.0)
+  # both qualify; 22.04 (5.15) is covered by the generic test matrix only.
   linux-ublk:
-    name: Linux ublk platform tests (experimental)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    continue-on-error: true
+    name: Linux ublk platform tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04, ubuntu-26.04-arm]
     steps:
       - uses: actions/checkout@v4
 
@@ -190,6 +225,17 @@ jobs:
             autoconf automake libtool pkg-config liburing-dev \
             gcc g++ make e2fsprogs
 
+      - name: Load ublk_drv (install modules-extra if needed)
+        run: |
+          set -euo pipefail
+          sudo modprobe ublk_drv || true
+          if [ ! -e /dev/ublk-control ]; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe ublk_drv || true
+          fi
+          uname -r
+          ls -l /dev/ublk-control
+
       - name: Build ublksrv (ublk tool)
         run: |
           set -euo pipefail
@@ -199,7 +245,6 @@ jobs:
           ./configure
           make -j"$(nproc)"
           sudo make install
-          sudo modprobe ublk_drv || true
 
       - name: Build release binary and platform test
         run: |
