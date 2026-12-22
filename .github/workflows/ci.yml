@@ -1,0 +1,217 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned commit of guilt/r9xrsrt branch x86_64-support (PR rust9x/r9xrsrt#1).
+  R9XRSRT_COMMIT: cbc691e8d5865f119934f87e1edcd8f64728a68c
+
+jobs:
+  lint:
+    name: Format, clippy, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --release --locked
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+  windows-platform:
+    name: Windows virtdisk platform tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test (real VHD attach/detach)
+        run: cargo test --release --locked --test platform_windows -- --ignored --test-threads=1 --nocapture
+
+  windows-legacy:
+    name: Windows Vista+ (rust9x ${{ matrix.target }})
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-rust9x-windows-msvc, msvc_arch: x64 }
+          - { target: i686-rust9x-windows-msvc, msvc_arch: x86 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (host test harness)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Install rust9x toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "rust9x-1.100.0-v2"
+          $archive = "$env:RUNNER_TEMP\rust9x.7z"
+          Invoke-WebRequest -Uri "https://github.com/rust9x/rust/releases/download/$ver/$ver-x86_64-pc-windows-msvc.7z" -OutFile $archive
+          7z x $archive "-o$env:RUNNER_TEMP\rust9x" -y | Out-Null
+          $rustc = Get-ChildItem "$env:RUNNER_TEMP\rust9x" -Recurse -Filter rustc.exe | Select-Object -First 1
+          $root = Split-Path (Split-Path $rustc.FullName -Parent) -Parent
+          rustup toolchain link rust9x $root
+          rustup run rust9x rustc --version
+          "RUST9X_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare rust9x std source
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/rust9x-src"
+          rm -rf "$SRC"
+          git clone --depth 1 --filter=blob:none --sparse --branch rust9x-1.100.0-v2 https://github.com/rust9x/rust.git "$SRC"
+          cd "$SRC"
+          git sparse-checkout set library
+          rm -rf library/backtrace
+          git clone --depth 1 --branch rust9x-1.100 https://github.com/rust9x/backtrace-rs.git library/backtrace
+
+      - name: Install rust9x std source
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUST9X_ROOT "lib/rustlib/src/rust"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP/rust9x-src/library" (Join-Path $dest "library")
+
+      - name: Build r9xrsrt (guilt/r9xrsrt x86_64-support)
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP "r9xrsrt"
+          if (-not (Test-Path $src)) {
+            git init $src
+            git -C $src remote add origin https://github.com/guilt/r9xrsrt.git
+            git -C $src fetch --depth 1 origin $env:R9XRSRT_COMMIT
+            git -C $src checkout -q FETCH_HEAD
+          }
+          Push-Location $src
+          $env:RUSTC_WRAPPER = ""
+          cargo +rust9x build --release --target ${{ matrix.target }}
+          Pop-Location
+
+      - name: Build buse (rust9x)
+        shell: pwsh
+        env:
+          RUSTFLAGS: >-
+            -Zunicows=no -Clink-arg=/SUBSYSTEM:CONSOLE,4.0
+            -Clink-arg=/STACK:8388608
+            -Ctarget-feature=+crt-static
+            -Clink-arg=/LIBPATH:${{ runner.temp }}/r9xrsrt/target/${{ matrix.target }}/release
+        run: |
+          $env:RUSTC_WRAPPER = ""
+          cargo +rust9x build --release --locked --target "${{ matrix.target }}" --config .cargo/rust9x.toml --config 'profile.release.panic="abort"'
+          & "target/${{ matrix.target }}/release/buse.exe" --version
+          & "target/${{ matrix.target }}/release/buse.exe" info "raid5@4K:mem:64K,mem:64K,mem:64K"
+
+      - name: Run Windows platform tests against the rust9x build
+        shell: pwsh
+        env:
+          BUSE_BIN: ${{ github.workspace }}/target/${{ matrix.target }}/release/buse.exe
+        run: |
+          cargo test --release --locked --test platform_windows -- --ignored --test-threads=1 --nocapture
+
+  linux-ublk:
+    name: Linux ublk platform tests (experimental)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake libtool pkg-config liburing-dev \
+            gcc g++ make e2fsprogs
+
+      - name: Build ublksrv (ublk tool)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ublk-org/ublksrv.git /tmp/ublksrv
+          cd /tmp/ublksrv
+          autoreconf -i
+          ./configure
+          make -j"$(nproc)"
+          sudo make install
+          sudo modprobe ublk_drv || true
+
+      - name: Build release binary and platform test
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          cargo test --release --locked --test platform_linux --no-run --message-format=json \
+            | python3 -c 'import sys, json; [print(m["executable"]) for l in sys.stdin for m in [json.loads(l)] if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "platform_linux" and m.get("executable")]' \
+            > /tmp/platform_linux_bin
+          cat /tmp/platform_linux_bin
+
+      - name: Run ublk tests as root
+        run: |
+          set -euo pipefail
+          sudo env BUSE_BIN="$PWD/target/release/buse" \
+            "$(cat /tmp/platform_linux_bin)" --ignored --test-threads=1 --nocapture

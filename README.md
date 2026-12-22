@@ -1,0 +1,379 @@
+# buse
+
+[![CI](https://github.com/guilt/buse/actions/workflows/ci.yml/badge.svg)](https://github.com/guilt/buse/actions/workflows/ci.yml)
+[![Release](https://github.com/guilt/buse/actions/workflows/release.yml/badge.svg)](https://github.com/guilt/buse/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
+
+**buse** is a cross-platform userspace block device framework — think "FUSE for
+block devices". It exposes a portable `BlockDevice` backend as a real OS block
+volume on Linux, macOS, and Windows, with an in-process NBD server for
+everything else.
+
+```
+                 ┌──────────────────────────────┐
+                 │  core (Rust, no deps)        │
+                 │  BlockDevice trait           │
+                 │  file / memory backends      │
+                 │  NBD server (TCP / Unix)     │
+                 └──────────────┬───────────────┘
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+   Linux: ublk            macOS: DiskImages      Windows: Virtual Disk API
+   ublk add -t nbd ...    diskutil image attach  virtdisk.dll VHD/VHDX
+   /dev/ublkbN            /dev/diskN             \\.\PhysicalDriveN
+```
+
+## What works
+
+| Platform | Mechanism | Status |
+|---|---|---|
+| Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | implemented, tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-latest` CI: `/dev/ublkbN` I/O, ext4 mount, read-only, detach (4/4) |
+| macOS | **DiskImages**: `diskutil image attach --noMount` on a raw/sparse image (fallback `hdiutil`) | implemented, tested on macOS 27 and GitHub `macos-15` CI (`tests/platform_macos.rs`, 4/4) |
+| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | implemented for Vista+: CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX); platform tests pass on GitHub `windows-latest` CI (real VHD attach/detach, 5/5) |
+| Any | **NBD** server (TCP + Unix socket) for remote/VM/other clients | implemented, tested |
+
+The macOS route produces a *local* `/dev/diskN` block device (not a network
+volume), so it avoids the TCC `SystemPolicyNetworkVolumes` gate that blocks
+NFS-loopback FUSE mounts from SSH sessions.
+
+## Install
+
+Prebuilt packages are published on the
+[Releases](https://github.com/guilt/buse/releases) page (built by
+[`.github/workflows/release.yml`](.github/workflows/release.yml)):
+
+| Asset | Target | Notes |
+|---|---|---|
+| `buse-linux-amd64.tar.gz` | `x86_64-unknown-linux-musl` | static musl binary |
+| `buse-linux-arm64.tar.gz` | `aarch64-unknown-linux-musl` | static musl binary |
+| `buse-darwin-amd64.tar.gz` | `x86_64-apple-darwin` | Intel macOS |
+| `buse-darwin-arm64.tar.gz` | `aarch64-apple-darwin` | Apple Silicon macOS |
+| `buse-windows-amd64.zip` | `x86_64-pc-windows-msvc` | Windows 10+ |
+| `buse-windows-vista-x64.zip` | `x86_64-rust9x-windows-msvc` | experimental: Vista+ x64 via rust9x (r9xrsrt) |
+| `buse-windows-vista-x86.zip` | `i686-rust9x-windows-msvc` | experimental: Vista+ x86 via rust9x (r9xrsrt) |
+| `buse-linux-386.tar.gz`, `buse-linux-armv7.tar.gz`, `buse-windows-386.zip`, `buse-windows-arm64.zip` | experimental targets | best-effort, marked experimental in CI |
+| `checksums.txt` | — | SHA-256 of every asset |
+
+Each archive contains the `buse` binary (or `buse.exe`), `README.md`, and
+`LICENSE.md`. On Unix:
+
+```sh
+tar -xzf buse-darwin-arm64.tar.gz
+./buse --help
+```
+
+## Build
+
+```sh
+cargo build --release
+./target/release/buse --help
+```
+
+No external Rust crates are required — only the Rust toolchain (std). Cross-target
+`cargo check` works for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-gnu`, and
+`i686-pc-windows-gnu`. With `mingw-w64` installed, the x86_64 Windows binary and
+tests also link (`cargo build --release --target x86_64-pc-windows-gnu`).
+`virtdisk.dll` is loaded with `LoadLibraryW`/`GetProcAddress` at runtime rather
+than imported at load time, so the executable starts on Windows Vista (which has
+no `virtdisk.dll`) and reports a clean "requires Windows 7+" error on `attach`.
+
+**Windows version targets**: Rust 1.78+ targets Windows 10+ by default. The
+`windows-vista-x64` and `windows-vista-x86` release packages are built with the
+[rust9x](https://github.com/rust9x/docs) toolchain (fork at
+[guilt/rust9x](https://github.com/guilt/rust9x)) using its
+`x86_64-rust9x-windows-msvc` / `i686-rust9x-windows-msvc` targets and the
+[r9xrsrt](https://github.com/rust9x/r9xrsrt) runtime, with `-Zbuild-std`
+configured in [`.cargo/rust9x.toml`](.cargo/rust9x.toml). The x86_64 support
+in r9xrsrt (`__chkstk` stack probe and `IMAGE_TLS_DIRECTORY64`) lives in
+[guilt/r9xrsrt `x86_64-support`](https://github.com/guilt/r9xrsrt/tree/x86_64-support)
+and is proposed upstream as
+[rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
+
+## Usage
+
+```sh
+# Create a 64 MiB raw sparse image (or --vhd for a fixed VHD)
+buse create disk.raw --size 64M
+
+# Inspect a backend
+buse info disk.raw
+
+# Attach it as an OS block volume
+buse attach disk.raw          # prints /dev/diskN, /dev/ublkbN, or \\.\PhysicalDriveN
+buse list
+buse detach <device>
+
+# Serve any backend over NBD
+buse nbd disk.raw --listen 127.0.0.1:10809 --export buse
+```
+
+Backends:
+
+* `file:<path>` — raw image file (a bare path works too)
+* `mem:<size>` — in-memory RAM disk, e.g. `mem:64M`
+* driver specs composed from other backends (see [Sample drivers](#sample-drivers))
+
+Sizes accept `K/M/G/T` (binary, 1024^n), optional `B`/`iB`, or plain bytes.
+
+### Linux (ublk)
+
+Requirements: `ublk_drv` loaded (`sudo modprobe ublk_drv`) and the `ublk`
+management tool from [ublksrv](https://github.com/ublk-org/ublksrv) installed
+(Ubuntu 26.04 has no `ublk` package; build it with `autoreconf -i &&
+./configure && make && sudo make install`).
+
+```sh
+sudo buse attach disk.raw        # starts local NBD server + `ublk add -t nbd`
+# /dev/ublkb0
+# Ctrl-C detaches (or from another shell: sudo buse detach 0)
+sudo mkfs.ext4 /dev/ublkb0
+```
+
+`buse attach` runs in the foreground serving I/O; the NBD socket is a Unix
+domain socket in `$TMPDIR` (default `/tmp`). Any backend works live, including
+`mem:64M`. `buse detach <id>` from another shell deletes the device and the
+foreground `attach` process notices and exits; Ctrl-C / SIGTERM detaches too.
+
+### macOS
+
+```sh
+buse create disk.raw --size 64M
+buse attach disk.raw             # -> /dev/disk4
+sudo diskutil eraseDisk APFS BuseDisk /dev/disk4   # optional: format & mount
+buse detach /dev/disk4
+```
+
+Uses `diskutil image attach --mountPolicy noMount [--readOnly] <image>` (macOS 26+)
+with a `hdiutil attach` fallback for older systems. This is file-backed: the OS
+reads the raw image directly, so `mem:` and live remote backends are not
+supported on macOS (use NBD for remote access).
+
+### Windows
+
+Run from an **Administrator** shell.
+
+```powershell
+buse create disk.vhd --size 64M --vhd     # fixed VHD (sparse on NTFS)
+# or wrap an existing raw image:
+buse make-vhd disk.raw disk.vhd           # same path = append footer in place
+buse attach disk.vhd                      # -> \\.\PhysicalDriveN
+buse detach disk.vhd
+```
+
+Existing `.vhdx` images are also accepted by `attach`/`detach`.
+
+Windows compatibility (Vista+):
+
+| Windows version | CLI / VHD creation / NBD | `attach` / `detach` | `list` |
+|---|---|---|---|
+| Vista / Server 2008 | works | not available (no `virtdisk.dll`; clean unsupported error) | `wmic` fallback |
+| 7 / Server 2008 R2 | works | VHD only (VHDX is rejected by the OS) | `wmic` fallback |
+| 8 / Server 2012+ | works | VHD and VHDX | PowerShell `Get-Disk` |
+
+Builds from current stable Rust target Windows 10+; for Vista/7/8 use the
+rust9x toolchain (see [Build](#build)).
+
+## Sample drivers
+
+`buse::drivers` contains software RAID-style `BlockDevice` implementations
+that compose other `BlockDevice`s. Members are `file:`, `mem:`, or bare file
+paths; nested driver specs are not accepted on the CLI.
+
+| Driver | Spec | Layout | Capacity |
+|---|---|---|---|
+| `raid0` | `raid0[@CHUNK]:m,m,...` | chunk `k` on member `k % N` at offset `(k / N) * CHUNK` | `N * usable` |
+| `raid1` | `raid1:m,m,...` | every write goes to every member; reads fall back to the first healthy copy | `min(member size)` |
+| `raid4` | `raid4[@CHUNK]:m,m,m,...` | data chunks on members `0..N-2`, dedicated XOR parity on the last member; partial writes use read-modify-write | `(N-1) * usable` |
+| `raid5` | `raid5[@CHUNK]:m,m,m,...` | stripe `s` has parity on member `s % N`; data chunk `j` on `(p + 1 + j) % N`; RMW for partial stripes | `(N-1) * usable` |
+| `raidz` | `raidz[@SECTOR]:m,m,...` | ZFS-like variable-width stripes: widths cycle `1..N-1`; stripe `s` uses slots `start..start+w` for data and `start+w` for XOR parity, where `start = q*C + k*(k+3)/2`, `q = s/(N-1)`, `k = s%(N-1)`, `S = N(N-1)/2`, `C = S + N - 1`; ring slot `t` maps to member `t % N` at offset `(t / N) * SECTOR` | dense logical stripes up to the largest `T` with total chunks `<= N * floor(member_size / SECTOR)` |
+| `escrow` | `escrow:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member | `min(member size)` |
+
+Notes:
+
+* `CHUNK` defaults to `64K` (minimum 512) and must be a power of two; `SECTOR`
+  defaults to `4K` and must be a power of two.
+* `usable` is the largest multiple of the chunk/sector that fits in the
+  smallest member.
+* `raid0`, `raid4`, `raid5`, and `raidz` become read-only if **any** member is
+  read-only. `raid1` and `escrow` allow degraded operation and become read-only
+  only if **all** members are read-only.
+* `raidz` capacity examples with 4 KiB sectors: 4 × 64 KiB members → 21 stripes
+  (42 chunks, 168 KiB); 3 × 32 KiB → 9 stripes (13 chunks, 52 KiB); 5 × 64 KiB →
+  23 stripes (56 chunks, 224 KiB).
+* `escrow` corrects up to `(k-1)/2` corrupted members for odd `k` (for example
+  two corrupt members with `k=5`). For even `k`, majority ties fall back to the
+  lowest-index readable member.
+
+Examples:
+
+```sh
+# Inspect (opens read-only, so drivers report read_only: true)
+buse info 'raid5@4K:mem:64K,mem:64K,mem:64K'
+
+# Serve a RAM-only RAID-5 array over NBD
+buse nbd 'raid5@4K:mem:64K,mem:64K,mem:64K' --listen 127.0.0.1:10809 --export array
+
+# File-backed RAID-Z, or an escrow trio
+buse attach 'raidz@4K:file:a.img,file:b.img,file:c.img'
+buse attach 'escrow:file:a.img,file:b.img,file:c.img'
+```
+
+On Linux (`ublk`) any driver spec can be attached directly. On macOS and
+Windows, `attach` requires a single file image, so serve driver or `mem:`
+backends over NBD instead (`buse nbd <spec>`).
+
+## Tests
+
+| Suite | What it covers | How to run |
+|---|---|---|
+| `tests/drivers.rs` (18) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs — all RAM-backed | `cargo test --test drivers` |
+| `tests/integration.rs` (7) | NBD protocol round trips, backends, VHD footer, size parsing | `cargo test --test integration` |
+| `tests/platform_macos.rs` (4) | real `diskutil image attach`: `/dev/rdiskN` write/read lands in the image, detach, read-only attach rejects writes, bad targets | `cargo test` on macOS (runs automatically, no root) |
+| `tests/platform_linux.rs` (4, `#[ignore]`) | real ublk: `/dev/ublkbN` I/O and capacity, RAID-5 + escrow + RAID-Z, read-only, `detach` by node/id, ext4 `mkfs`/`mount`/remount | `scripts/vm-test-linux.sh`, or on a Linux host as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
+| `tests/platform_windows.rs` (5, `#[ignore]`) | real `virtdisk.dll` on Windows 7+: VHD attach/write/read/detach, backing-file check, read-only attach, `make-vhd`, bad backends; on Vista: clean "unsupported" error and skipped attach tests | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
+
+### Linux platform tests in QEMU
+
+`scripts/vm-test-linux.sh` boots an Ubuntu 26.04 cloud image under QEMU
+(HVF on macOS arm64, KVM on Linux), installs build tools and builds the `ublk`
+tool from [ublksrv](https://github.com/ublk-org/ublksrv) on first run, then
+copies in statically linked (`musl`) `buse` and `platform_linux` test binaries
+and runs them against the guest kernel's `ublk_drv`. The cloud image (~900 MB),
+overlay disk, and SSH key are cached in `target/vm/linux/`.
+
+```sh
+brew install qemu          # macOS host (Linux host: qemu-system-x86_64 + KVM)
+./scripts/vm-test-linux.sh
+```
+
+Useful knobs: `BUSE_VM_FRESH=1` discards the overlay and re-provisions ublksrv,
+`BUSE_VM_KEEP=1` leaves the VM running (prints the SSH command), and
+`BUSE_VM_PORT` / `BUSE_VM_DIR` override the forwarded SSH port and cache dir.
+Inside the guest the suite runs in ~1.5 s; the tests call `modprobe ublk_drv`
+themselves. On a real Linux machine the only extra requirements are root,
+`ublk_drv`, the `ublk` tool on `PATH`, `mkfs.ext4`, and `mount`.
+
+### Windows platform tests
+
+The Windows suite requires an **Administrator** shell and Windows 7 /
+Server 2008 R2 or later with `virtdisk.dll` (VHDX tests need Windows 8 /
+Server 2012+). On Vista the attach tests skip themselves and the dedicated
+test checks that `buse attach` / `detach` report a clean "requires Windows 7"
+error. CI runs the suite on `windows-latest`; locally run it from an elevated
+prompt on real Windows:
+
+```powershell
+cargo test --test platform_windows -- --ignored --test-threads=1
+```
+
+`BUSE_BIN` can point the tests at a prebuilt `buse.exe`.
+
+### CI / CD
+
+* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `rustfmt`,
+  `clippy -D warnings`, and the test suites on Linux, macOS, and Windows,
+  including the elevated Windows `virtdisk` platform tests (real VHD
+  attach/detach on `windows-latest`), an experimental Linux `ublk` job that
+  builds `ublksrv` and runs `tests/platform_linux.rs` as root, and a
+  `windows-legacy` job that builds both rust9x targets (Vista+ x64 and x86) and
+  runs the Windows platform tests against those legacy binaries.
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) builds
+  release packages for Linux (amd64/arm64, plus experimental 386/armv7), macOS
+  (Intel/Apple Silicon), Windows (amd64, plus experimental 386/arm64 and the
+  rust9x-built Vista+ x64/x86 packages), writes `checksums.txt`, and publishes
+  them to a GitHub Release when a `v*.*.*` tag is pushed.
+
+## Credits
+
+buse is written from scratch in Rust with **zero crate dependencies**, but it
+stands on the shoulders of these projects and specifications:
+
+* **[ublk](https://github.com/ublk-org/ublksrv)** (`ublksrv` / `ublk` tool and
+  the Linux kernel `ublk_drv` by Ming Lei and contributors) — the userspace
+  block driver and `ublk add -t nbd` target that buse drives on Linux. buse
+  shells out to the `ublk` binary and serves it over its own NBD server.
+* **Linux kernel `ublk_drv`** — mainlined since Linux 6.0; `/dev/ublkbN`
+  devices in the Linux tests come from the real kernel driver.
+* **NBD protocol** — originally by Pavel Machek, with the protocol maintained
+  by the [NBD project](https://github.com/NetworkBlockDevice/nbd) (Wouter
+  Verhelst and contributors). buse's NBD server is an independent
+  implementation of the fixed-newstyle/simple-reply wire protocol.
+* **Apple DiskImages** — `diskutil image attach` and `hdiutil` provide the
+  macOS `/dev/diskN` frontend.
+* **Microsoft Virtual Disk API** (`virtdisk.dll`) and the **VHD/VHDX image
+  format specification** — used for Windows attach/detach; VHD/VHDX are
+  trademarks of Microsoft.
+* **rust9x** ([docs](https://github.com/rust9x/docs),
+  [guilt/rust9x](https://github.com/guilt/rust9x)) and the **r9xrsrt**
+  runtime — the legacy Windows Rust target and runtime used to build the
+  experimental Windows Vista+ packages, since modern stable Rust targets
+  Windows 10+. The x86_64 pieces of r9xrsrt (`__chkstk` and
+  `IMAGE_TLS_DIRECTORY64`) were added in
+  [guilt/r9xrsrt](https://github.com/guilt/r9xrsrt/tree/x86_64-support) and
+  proposed upstream as [rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
+* **QEMU** (Fabrice Bellard and contributors) — used by
+  `scripts/vm-test-linux.sh` to boot the Linux test VM; **Ubuntu cloud images**
+  (Canonical) provide the guest root filesystem.
+* **mingw-w64** — used for cross-linking the Windows GNU targets during local
+  development.
+* **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
+  `cargo`, `rustfmt`, and `clippy`.
+* **GitHub Actions** and the action authors used in CI: `actions/checkout`,
+  `actions/upload-artifact`, `actions/download-artifact`,
+  `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
+  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and `cross-rs/cross`.
+
+## Limitations / roadmap
+
+* **macOS / Windows are file-backed**: DiskImages and VHD attach operate on an
+  image file. Live, callback-served volumes on those platforms would need an
+  FSKit filesystem (macOS) or a signed kernel driver / iSCSI target (Windows).
+* **Linux is live**: ublk + NBD streams I/O to the Rust backend.
+* Not yet implemented: direct `libublksrv` integration (no external `ublk`
+  binary), dynamic VHD/VHDX creation, NBD client backend (`buse attach
+  nbd://...`), TLS/structured replies, multipath, caching, Windows service.
+* Linux backend is exercised in QEMU (Ubuntu 26.04 arm64, kernel 7.0) via
+  `scripts/vm-test-linux.sh` and on GitHub's `ubuntu-latest` runner (real
+  `ublk_drv`), not yet on bare-metal Linux.
+* Windows support is scoped to **Vista+**: CLI/NBD/VHD creation work on Vista+,
+  `attach`/`detach` require Windows 7+ (VHD) or Windows 8+ (VHDX). The Windows
+  platform tests run on GitHub's Windows runners; the experimental
+  `windows-vista-x64` and `windows-vista-x86` packages are built with rust9x.
+  No Windows qcow2 images are bundled (only user-supplied ISOs can be used
+  under QEMU TCG on this arm64 Mac).
+
+## Layout
+
+```
+src/
+  block.rs          BlockDevice trait + bounds checking
+  backends.rs       FileBackend, MemoryBackend, BackendSpec, size parser
+  drivers/
+    common.rs       shared validation, XOR, degraded-I/O helpers
+    raid0.rs        striping
+    raid1.rs        N-way mirror
+    raid4.rs        dedicated-parity RAID
+    raid5.rs        distributed-parity RAID
+    raidz.rs        ZFS-style variable-width parity
+    escrow.rs       k-way bit escrow with majority vote
+  nbd.rs            fixed-newstyle NBD server (TCP + Unix socket)
+  vhd.rs            fixed VHD footer writer / parser
+  platform/
+    linux.rs        ublk frontend
+    macos.rs        DiskImages frontend
+    windows.rs      Virtual Disk API frontend
+  main.rs           CLI
+tests/integration.rs      NBD roundtrip, backends, VHD, size parsing
+tests/drivers.rs          memory-backed driver layout, parity, integrity tests
+tests/platform_macos.rs   real DiskImages attach/write/read/detach tests
+tests/platform_linux.rs   real ublk attach/I/O/filesystem tests (root, ignored)
+tests/platform_windows.rs real VHD attach/write/read/detach tests (admin, ignored)
+scripts/vm-test-linux.sh  boots Ubuntu 26.04 under QEMU and runs the Linux suite
+.github/workflows/        CI and release packaging
+```
+
+## License
+
+buse is released under the [MIT License](LICENSE.md).
+
+Copyright (c) 2026 Karthik Kumar Viswanathan.

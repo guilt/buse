@@ -1,0 +1,306 @@
+use buse::backends::{parse_size, BackendSpec, FileBackend, MemoryBackend};
+use buse::block::BlockDevice;
+use buse::nbd::{NbdListener, NbdServer};
+use buse::vhd;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("buse-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct TestClient {
+    stream: TcpStream,
+}
+
+impl TestClient {
+    fn connect(addr: &str, export: &str, use_go: bool) -> Self {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hs = [0u8; 18];
+        s.read_exact(&mut hs).unwrap();
+        assert_eq!(&hs[0..8], b"NBDMAGIC");
+        assert_eq!(&hs[8..16], b"IHAVEOPT");
+        let flags = u16::from_be_bytes(hs[16..18].try_into().unwrap());
+        assert_eq!(flags & 3, 3);
+
+        // Client flags: FIXED_NEWSTYLE | NO_ZEROES.
+        s.write_all(&3u32.to_be_bytes()).unwrap();
+
+        if use_go {
+            let name = export.as_bytes();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            payload.extend_from_slice(name);
+            payload.extend_from_slice(&1u16.to_be_bytes()); // nr_info
+            payload.extend_from_slice(&0u16.to_be_bytes()); // NBD_INFO_EXPORT
+            s.write_all(&0x4948_4156_454f_5054u64.to_be_bytes())
+                .unwrap();
+            s.write_all(&7u32.to_be_bytes()).unwrap(); // NBD_OPT_GO
+            s.write_all(&(payload.len() as u32).to_be_bytes()).unwrap();
+            s.write_all(&payload).unwrap();
+
+            loop {
+                let mut hdr = [0u8; 20];
+                s.read_exact(&mut hdr).unwrap();
+                assert_eq!(
+                    u64::from_be_bytes(hdr[0..8].try_into().unwrap()),
+                    0x0003_e889_0455_65a9
+                );
+                assert_eq!(u32::from_be_bytes(hdr[8..12].try_into().unwrap()), 7);
+                let rep = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
+                let len = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+                let mut data = vec![0u8; len];
+                s.read_exact(&mut data).unwrap();
+                if rep == 3 {
+                    // NBD_REP_INFO: 16-bit info type + type-specific payload.
+                    let info_type = u16::from_be_bytes(data[0..2].try_into().unwrap());
+                    if info_type == 0 {
+                        // NBD_INFO_EXPORT: size (64) + transmission flags (16).
+                        assert_eq!(data.len(), 12);
+                        let size = u64::from_be_bytes(data[2..10].try_into().unwrap());
+                        assert!(size > 0);
+                        let tflags = u16::from_be_bytes(data[10..12].try_into().unwrap());
+                        assert_ne!(tflags & 1, 0, "HAS_FLAGS must be set");
+                    } else if info_type == 3 {
+                        // NBD_INFO_BLOCK_SIZE: min, preferred, max.
+                        assert_eq!(data.len(), 14);
+                    }
+                } else if rep == 1 {
+                    break; // NBD_REP_ACK
+                } else {
+                    panic!("unexpected option reply {rep:#x}");
+                }
+            }
+        } else {
+            // NBD_OPT_EXPORT_NAME: no structured replies, no zero padding
+            // because we negotiated NO_ZEROES.
+            s.write_all(&0x4948_4156_454f_5054u64.to_be_bytes())
+                .unwrap();
+            s.write_all(&1u32.to_be_bytes()).unwrap();
+            s.write_all(&(export.len() as u32).to_be_bytes()).unwrap();
+            s.write_all(export.as_bytes()).unwrap();
+            let mut reply = [0u8; 10];
+            s.read_exact(&mut reply).unwrap();
+            let size = u64::from_be_bytes(reply[0..8].try_into().unwrap());
+            assert!(size > 0);
+            let tflags = u16::from_be_bytes(reply[8..10].try_into().unwrap());
+            assert_ne!(tflags & 1, 0);
+        }
+
+        Self { stream: s }
+    }
+
+    fn send_request(&mut self, flags: u16, cmd: u16, handle: u64, offset: u64, len: u32) {
+        let mut hdr = [0u8; 28];
+        hdr[0..4].copy_from_slice(&0x2560_9513u32.to_be_bytes());
+        hdr[4..6].copy_from_slice(&flags.to_be_bytes());
+        hdr[6..8].copy_from_slice(&cmd.to_be_bytes());
+        hdr[8..16].copy_from_slice(&handle.to_be_bytes());
+        hdr[16..24].copy_from_slice(&offset.to_be_bytes());
+        hdr[24..28].copy_from_slice(&len.to_be_bytes());
+        self.stream.write_all(&hdr).unwrap();
+    }
+
+    fn read_reply(&mut self) -> (u32, u64) {
+        let mut rep = [0u8; 16];
+        self.stream.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            0x6744_6698
+        );
+        let err = u32::from_be_bytes(rep[4..8].try_into().unwrap());
+        let handle = u64::from_be_bytes(rep[8..16].try_into().unwrap());
+        (err, handle)
+    }
+
+    fn write_at(&mut self, handle: u64, offset: u64, data: &[u8]) -> u32 {
+        self.send_request(0, 1, handle, offset, data.len() as u32);
+        self.stream.write_all(data).unwrap();
+        let (err, h) = self.read_reply();
+        assert_eq!(h, handle);
+        err
+    }
+
+    fn read_at(&mut self, handle: u64, offset: u64, len: u32) -> (u32, Vec<u8>) {
+        self.send_request(0, 0, handle, offset, len);
+        let (err, h) = self.read_reply();
+        assert_eq!(h, handle);
+        if err == 0 {
+            let mut buf = vec![0u8; len as usize];
+            self.stream.read_exact(&mut buf).unwrap();
+            (0, buf)
+        } else {
+            (err, Vec::new())
+        }
+    }
+
+    fn flush(&mut self, handle: u64) -> u32 {
+        self.send_request(0, 3, handle, 0, 0);
+        let (err, h) = self.read_reply();
+        assert_eq!(h, handle);
+        err
+    }
+}
+
+fn spawn_server(device: Arc<dyn BlockDevice>, read_only: bool) -> String {
+    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = NbdServer::new(device, "buse", read_only);
+    thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    addr
+}
+
+#[test]
+fn nbd_roundtrip_with_go() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(1024 * 1024, false).unwrap());
+    let addr = spawn_server(dev, false);
+
+    let mut c = TestClient::connect(&addr, "buse", true);
+    assert_eq!(c.write_at(1, 4096, b"hello nbd"), 0);
+    let (err, data) = c.read_at(2, 4096, 9);
+    assert_eq!(err, 0);
+    assert_eq!(&data, b"hello nbd");
+    assert_eq!(c.flush(3), 0);
+
+    // Out-of-bounds read must fail with EINVAL, not crash the connection.
+    let (err, _) = c.read_at(4, 1024 * 1024, 8);
+    assert_eq!(err, 22);
+    // Connection still works.
+    let (err, data) = c.read_at(5, 4096, 9);
+    assert_eq!(err, 0);
+    assert_eq!(&data, b"hello nbd");
+}
+
+#[test]
+fn nbd_roundtrip_with_export_name() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let addr = spawn_server(dev, false);
+
+    let mut c = TestClient::connect(&addr, "buse", false);
+    assert_eq!(c.write_at(10, 512, b"legacy handshake"), 0);
+    let (err, data) = c.read_at(11, 512, 16);
+    assert_eq!(err, 0);
+    assert_eq!(&data, b"legacy handshake");
+}
+
+#[test]
+fn nbd_read_only_rejects_writes() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let addr = spawn_server(dev, true);
+
+    let mut c = TestClient::connect(&addr, "buse", true);
+    assert_eq!(c.write_at(20, 0, b"nope"), 30); // EROFS
+    let (err, data) = c.read_at(21, 0, 4);
+    assert_eq!(err, 0);
+    assert_eq!(&data, &[0, 0, 0, 0]);
+}
+
+#[test]
+fn file_backend_read_write_and_bounds() {
+    let dir = temp_dir("file");
+    let path = dir.join("disk.raw");
+    let dev = FileBackend::create(&path, 1024 * 1024, false).unwrap();
+    assert_eq!(dev.size(), 1024 * 1024);
+
+    dev.write_at(100, b"buse").unwrap();
+    let mut buf = [0u8; 4];
+    dev.read_at(100, &mut buf).unwrap();
+    assert_eq!(&buf, b"buse");
+    dev.flush().unwrap();
+
+    let mut big = [0u8; 8];
+    assert!(dev.read_at(1024 * 1024 - 4, &mut big).is_err());
+
+    let ro = FileBackend::open(&path, true).unwrap();
+    assert!(ro.write_at(0, b"x").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_backend_discard_zeroes() {
+    let dev = MemoryBackend::new(4096, false).unwrap();
+    dev.write_at(0, &[0xAA; 512]).unwrap();
+    dev.discard(0, 512).unwrap();
+    let mut buf = [0xAA; 512];
+    dev.read_at(0, &mut buf).unwrap();
+    assert!(buf.iter().all(|b| *b == 0));
+}
+
+#[test]
+fn backend_spec_and_sizes() {
+    assert_eq!(parse_size("512").unwrap(), 512);
+    assert_eq!(parse_size("4K").unwrap(), 4096);
+    assert_eq!(parse_size("2M").unwrap(), 2 * 1024 * 1024);
+    assert_eq!(parse_size("1G").unwrap(), 1024 * 1024 * 1024);
+    assert_eq!(parse_size("3MiB").unwrap(), 3 * 1024 * 1024);
+    assert!(parse_size("nope").is_err());
+
+    match BackendSpec::parse("mem:64K").unwrap() {
+        BackendSpec::Memory(sz) => assert_eq!(sz, 64 * 1024),
+        _ => panic!("expected memory backend"),
+    }
+    match BackendSpec::parse("file:/tmp/x.raw").unwrap() {
+        BackendSpec::File(p) => assert_eq!(p, PathBuf::from("/tmp/x.raw")),
+        _ => panic!("expected file backend"),
+    }
+    match BackendSpec::parse("/tmp/plain.raw").unwrap() {
+        BackendSpec::File(p) => assert_eq!(p, PathBuf::from("/tmp/plain.raw")),
+        _ => panic!("expected file backend"),
+    }
+}
+
+#[test]
+fn fixed_vhd_footer_and_roundtrip() {
+    let dir = temp_dir("vhd");
+
+    // Empty fixed VHD, size rounded up to a sector.
+    let empty = dir.join("empty.vhd");
+    let disk_size = vhd::create_empty_fixed_vhd(&empty, 1000).unwrap();
+    assert_eq!(disk_size, 1024);
+    let data = std::fs::read(&empty).unwrap();
+    assert_eq!(data.len(), 1024 + 512);
+    let footer: [u8; 512] = data[data.len() - 512..].try_into().unwrap();
+    assert_eq!(vhd::parse_fixed_vhd_footer(&footer).unwrap(), 1024);
+    let mut zeroed = footer;
+    zeroed[64..68].fill(0);
+    let sum: u32 = zeroed.iter().map(|b| *b as u32).sum();
+    let stored = u32::from_be_bytes(footer[64..68].try_into().unwrap());
+    assert_eq!(!sum, stored);
+
+    // Wrap a raw image (non-sector-multiple size -> padded).
+    let raw = dir.join("raw.img");
+    std::fs::write(&raw, vec![0x5A; 1000]).unwrap();
+    let out = dir.join("wrapped.vhd");
+    let disk_size = vhd::create_fixed_vhd_from_raw(&raw, &out).unwrap();
+    assert_eq!(disk_size, 1024);
+    let data = std::fs::read(&out).unwrap();
+    assert_eq!(data.len(), 1024 + 512);
+    assert_eq!(&data[0..1000], &vec![0x5A; 1000][..]);
+    assert_eq!(&data[1000..1024], &vec![0u8; 24][..]);
+    let footer: [u8; 512] = data[data.len() - 512..].try_into().unwrap();
+    assert_eq!(vhd::parse_fixed_vhd_footer(&footer).unwrap(), 1024);
+
+    // In-place wrapping appends the footer to the same file.
+    let inplace = dir.join("inplace.vhd");
+    std::fs::write(&inplace, vec![0x33; 2048]).unwrap();
+    let disk_size = vhd::create_fixed_vhd_from_raw(&inplace, &inplace).unwrap();
+    assert_eq!(disk_size, 2048);
+    let data = std::fs::read(&inplace).unwrap();
+    assert_eq!(data.len(), 2048 + 512);
+    let footer: [u8; 512] = data[data.len() - 512..].try_into().unwrap();
+    assert_eq!(vhd::parse_fixed_vhd_footer(&footer).unwrap(), 2048);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,52 @@
+use crate::error::{Error, Result};
+
+/// Standard sector size in bytes.
+pub const SECTOR_SIZE: u64 = 512;
+
+/// A userspace block device: a fixed-size, randomly addressable byte store.
+///
+/// Implementations must be thread-safe (`Send + Sync`) because the NBD server
+/// may service multiple connections concurrently.
+pub trait BlockDevice: Send + Sync {
+    /// Size of the device in bytes.
+    fn size(&self) -> u64;
+
+    /// Logical block size in bytes (default 512).
+    fn block_size(&self) -> u32 {
+        SECTOR_SIZE as u32
+    }
+
+    /// Whether writes should be rejected.
+    fn read_only(&self) -> bool {
+        false
+    }
+
+    /// Read exactly `buf.len()` bytes starting at `offset`.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
+
+    /// Write all bytes in `buf` starting at `offset`.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()>;
+
+    /// Flush any buffered writes to stable storage.
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Hint that a range is no longer needed. Advisory; may be a no-op.
+    fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Validate that `offset..offset+len` lies within `size`.
+pub fn check_bounds(size: u64, offset: u64, len: u64) -> Result<()> {
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::invalid("offset + length overflows u64"))?;
+    if end > size {
+        return Err(Error::invalid(format!(
+            "range {offset}..{end} exceeds device size {size}"
+        )));
+    }
+    Ok(())
+}

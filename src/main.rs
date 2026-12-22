@@ -1,0 +1,283 @@
+use buse::backends::{parse_size, BackendSpec, FileBackend};
+use buse::{platform, vhd, BlockDevice, NbdListener, NbdServer};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+buse — cross-platform userspace block volumes (ublk / DiskImages / VHD + NBD)
+
+USAGE:
+    buse <command> [options]
+
+COMMANDS:
+    create <path> --size <size> [--vhd]
+        Create a raw sparse image (default) or a fixed VHD (--vhd).
+
+    make-vhd <raw> <out.vhd>
+        Wrap a raw image in a fixed VHD (for Windows attach).
+        Use the same path for <raw> and <out.vhd> to append in place.
+
+    info <backend>
+        Print size and block size of a backend.
+
+    nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
+        Serve a backend over NBD (default listen: 127.0.0.1:10809).
+
+    attach <backend> [--read-only] [--export NAME]
+        Attach a backend as an OS block volume:
+          Linux   -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)
+          macOS   -> DiskImages raw image (/dev/diskN)
+          Windows -> VHD/VHDX via Virtual Disk API (requires Administrator)
+
+    detach <target>
+        Detach a volume:
+          Linux   -> ublk id or /dev/ublkbN
+          macOS   -> /dev/diskN
+          Windows -> path to .vhd/.vhdx
+
+    list
+        List attached volumes using the OS tooling.
+
+BACKENDS:
+    file:<path>     raw image file (plain <path> also works)
+    mem:<size>      in-memory RAM disk (e.g. mem:64M)
+
+DRIVERS (comma-separated members: file:, mem:, or paths):
+    raid0[@CHUNK]:<m>,<m>,...           stripe, no redundancy
+    raid1:<m>,<m>,...                   N-way mirror
+    raid4[@CHUNK]:<m>,<m>,<m>,...       dedicated parity disk
+    raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
+    raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
+    escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
+    (default CHUNK 64K, default SECTOR 4K; e.g. raid5@4K:mem:64K,mem:64K,mem:64K)
+
+SIZES:
+    64M, 1G, 512K, 4096, 10MiB ... (binary multiples: K/M/G/T = 1024^n)
+";
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", bytes, UNITS[i])
+    } else {
+        format!("{:.2} {}", v, UNITS[i])
+    }
+}
+
+fn need_arg(args: &[String], i: &mut usize, flag: &str) -> buse::Result<String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| buse::Error::invalid(format!("missing value for {flag}")))
+}
+
+fn cmd_create(args: &[String]) -> buse::Result<()> {
+    let mut path: Option<String> = None;
+    let mut size: Option<u64> = None;
+    let mut vhd_flag = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--size" => {
+                let v = need_arg(args, &mut i, "--size")?;
+                size = Some(parse_size(&v)?);
+            }
+            "--vhd" => vhd_flag = true,
+            s if s.starts_with("--size=") => {
+                size = Some(parse_size(&s["--size=".len()..])?);
+            }
+            s if s.starts_with('-') => {
+                return Err(buse::Error::invalid(format!("unknown option: {s}")));
+            }
+            s => {
+                if path.is_some() {
+                    return Err(buse::Error::invalid("create takes one path"));
+                }
+                path = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let path = path.ok_or_else(|| buse::Error::invalid("create requires <path>"))?;
+    let size = size.ok_or_else(|| buse::Error::invalid("create requires --size"))?;
+    if vhd_flag {
+        let disk_size = vhd::create_empty_fixed_vhd(&path, size)?;
+        println!(
+            "created fixed VHD {path} (disk {} bytes, {})",
+            disk_size,
+            human_size(disk_size)
+        );
+    } else {
+        let backend = FileBackend::create(&path, size, false)?;
+        println!(
+            "created raw image {} ({} bytes, {})",
+            backend.path().display(),
+            backend.size(),
+            human_size(backend.size())
+        );
+    }
+    Ok(())
+}
+
+fn cmd_make_vhd(args: &[String]) -> buse::Result<()> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(buse::Error::invalid("make-vhd requires <raw> [out.vhd]"));
+    }
+    let raw = &args[0];
+    let out = if args.len() == 2 {
+        args[1].clone()
+    } else {
+        format!("{raw}.vhd")
+    };
+    let disk_size = vhd::create_fixed_vhd_from_raw(raw, &out)?;
+    println!(
+        "created fixed VHD {out} from {raw} (disk {} bytes, {})",
+        disk_size,
+        human_size(disk_size)
+    );
+    Ok(())
+}
+
+fn cmd_info(args: &[String]) -> buse::Result<()> {
+    let spec_str = args
+        .first()
+        .ok_or_else(|| buse::Error::invalid("info requires <backend>"))?;
+    let spec = BackendSpec::parse(spec_str)?;
+    let dev = spec.open(true)?;
+    println!("backend: {spec_str}");
+    println!("size: {} bytes ({})", dev.size(), human_size(dev.size()));
+    println!("block_size: {}", dev.block_size());
+    println!("read_only: {}", dev.read_only());
+    Ok(())
+}
+
+fn cmd_nbd(args: &[String]) -> buse::Result<()> {
+    let mut spec_str: Option<String> = None;
+    let mut listen = "127.0.0.1:10809".to_string();
+    let mut unix_path: Option<String> = None;
+    let mut export = "buse".to_string();
+    let mut read_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" => listen = need_arg(args, &mut i, "--listen")?,
+            "--unix" => unix_path = Some(need_arg(args, &mut i, "--unix")?),
+            "--export" => export = need_arg(args, &mut i, "--export")?,
+            "--read-only" | "--readonly" => read_only = true,
+            s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
+            s if s.starts_with("--unix=") => unix_path = Some(s["--unix=".len()..].to_string()),
+            s if s.starts_with("--export=") => export = s["--export=".len()..].to_string(),
+            s if s.starts_with('-') => {
+                return Err(buse::Error::invalid(format!("unknown option: {s}")));
+            }
+            s => {
+                if spec_str.is_some() {
+                    return Err(buse::Error::invalid("nbd takes one backend"));
+                }
+                spec_str = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("nbd requires <backend>"))?;
+    let spec = BackendSpec::parse(&spec_str)?;
+    let dev = spec.open(read_only)?;
+    let server = NbdServer::new(dev, export.clone(), read_only);
+
+    let listener = if let Some(p) = unix_path {
+        #[cfg(unix)]
+        {
+            NbdListener::unix(&p)?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = p;
+            return Err(buse::Error::unsupported(
+                "Unix sockets are not supported on this platform; use --listen",
+            ));
+        }
+    } else {
+        NbdListener::tcp(&listen)?
+    };
+    let addr = listener.local_addr()?;
+    println!("serving {spec_str} as NBD export '{export}' on {addr}");
+    server.serve(listener)
+}
+
+fn cmd_attach(args: &[String]) -> buse::Result<()> {
+    let mut spec_str: Option<String> = None;
+    let mut read_only = false;
+    let mut export = "buse".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--read-only" | "--readonly" => read_only = true,
+            "--export" => export = need_arg(args, &mut i, "--export")?,
+            s if s.starts_with("--export=") => export = s["--export=".len()..].to_string(),
+            s if s.starts_with('-') => {
+                return Err(buse::Error::invalid(format!("unknown option: {s}")));
+            }
+            s => {
+                if spec_str.is_some() {
+                    return Err(buse::Error::invalid("attach takes one backend"));
+                }
+                spec_str = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("attach requires <backend>"))?;
+    let spec = BackendSpec::parse(&spec_str)?;
+    platform::attach(&spec, read_only, &export)
+}
+
+fn cmd_detach(args: &[String]) -> buse::Result<()> {
+    let target = args
+        .first()
+        .ok_or_else(|| buse::Error::invalid("detach requires <target>"))?;
+    platform::detach(target)
+}
+
+fn cmd_list() -> buse::Result<()> {
+    print!("{}", platform::list()?);
+    Ok(())
+}
+
+fn run(args: &[String]) -> buse::Result<()> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if args[0] == "-V" || args[0] == "--version" {
+        println!("buse {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "create" => cmd_create(&args[1..]),
+        "make-vhd" => cmd_make_vhd(&args[1..]),
+        "info" => cmd_info(&args[1..]),
+        "nbd" => cmd_nbd(&args[1..]),
+        "attach" => cmd_attach(&args[1..]),
+        "detach" => cmd_detach(&args[1..]),
+        "list" | "ls" => cmd_list(),
+        other => Err(buse::Error::invalid(format!(
+            "unknown command '{other}' (try --help)"
+        ))),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("buse: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

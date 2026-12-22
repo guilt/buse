@@ -1,0 +1,246 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned commit of guilt/r9xrsrt branch x86_64-support (PR rust9x/r9xrsrt#1).
+  R9XRSRT_COMMIT: cbc691e8d5865f119934f87e1edcd8f64728a68c
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release --locked
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Core targets: supported by every release.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, platform: linux-amd64, archive: tar.gz, cross: false, rust9x: false, experimental: false }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, platform: linux-arm64, archive: tar.gz, cross: true, rust9x: false, experimental: false }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, platform: darwin-amd64, archive: tar.gz, cross: false, rust9x: false, experimental: false }
+          - { target: aarch64-apple-darwin, os: macos-15, platform: darwin-arm64, archive: tar.gz, cross: false, rust9x: false, experimental: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, platform: windows-amd64, archive: zip, cross: false, rust9x: false, experimental: false }
+
+          # Experimental Linux architectures.
+          - { target: i686-unknown-linux-musl, os: ubuntu-latest, platform: linux-386, archive: tar.gz, cross: true, rust9x: false, experimental: true }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, platform: linux-armv7, archive: tar.gz, cross: true, rust9x: false, experimental: true }
+
+          # Experimental Windows variants.
+          - { target: i686-pc-windows-msvc, os: windows-latest, platform: windows-386, archive: zip, cross: false, rust9x: false, experimental: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, platform: windows-arm64, archive: zip, cross: false, rust9x: false, experimental: true }
+
+          # Legacy Windows (Vista+) via rust9x. Standard Windows packages need
+          # Windows 10+ because Rust 1.78+ targets Windows 10.
+          - { target: x86_64-rust9x-windows-msvc, os: windows-latest, platform: windows-vista-x64, archive: zip, cross: false, rust9x: true, msvc_arch: x64, experimental: true }
+          - { target: i686-rust9x-windows-msvc, os: windows-latest, platform: windows-vista-x86, archive: zip, cross: false, rust9x: true, msvc_arch: x86, experimental: true }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        if: ${{ !matrix.rust9x }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust artifacts
+        if: ${{ !matrix.rust9x }}
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install musl tools
+        if: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install cross
+        if: ${{ matrix.cross }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      # ------------------------------------------------------------ rust9x setup
+      - name: Set up MSVC
+        if: ${{ matrix.rust9x }}
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Install rust9x toolchain
+        if: ${{ matrix.rust9x }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "rust9x-1.100.0-v2"
+          $archive = "$env:RUNNER_TEMP\rust9x.7z"
+          Invoke-WebRequest -Uri "https://github.com/rust9x/rust/releases/download/$ver/$ver-x86_64-pc-windows-msvc.7z" -OutFile $archive
+          7z x $archive "-o$env:RUNNER_TEMP\rust9x" -y | Out-Null
+          $rustc = Get-ChildItem "$env:RUNNER_TEMP\rust9x" -Recurse -Filter rustc.exe | Select-Object -First 1
+          $root = Split-Path (Split-Path $rustc.FullName -Parent) -Parent
+          rustup toolchain link rust9x $root
+          rustup run rust9x rustc --version
+          "RUST9X_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare rust9x std source
+        if: ${{ matrix.rust9x }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/rust9x-src"
+          rm -rf "$SRC"
+          git clone --depth 1 --filter=blob:none --sparse --branch rust9x-1.100.0-v2 https://github.com/rust9x/rust.git "$SRC"
+          cd "$SRC"
+          git sparse-checkout set library
+          rm -rf library/backtrace
+          git clone --depth 1 --branch rust9x-1.100 https://github.com/rust9x/backtrace-rs.git library/backtrace
+
+      - name: Install rust9x std source
+        if: ${{ matrix.rust9x }}
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUST9X_ROOT "lib/rustlib/src/rust"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP/rust9x-src/library" (Join-Path $dest "library")
+
+      - name: Build r9xrsrt
+        if: ${{ matrix.rust9x }}
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP "r9xrsrt"
+          if (-not (Test-Path $src)) {
+            git init $src
+            git -C $src remote add origin https://github.com/guilt/r9xrsrt.git
+            git -C $src fetch --depth 1 origin $env:R9XRSRT_COMMIT
+            git -C $src checkout -q FETCH_HEAD
+          }
+          Push-Location $src
+          $env:RUSTC_WRAPPER = ""
+          cargo +rust9x build --release --target ${{ matrix.target }}
+          Pop-Location
+
+      # ------------------------------------------------------------------ build
+      - name: Build
+        id: build
+        if: ${{ !matrix.rust9x }}
+        shell: bash
+        continue-on-error: ${{ matrix.experimental }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cross build --release --locked --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked --target "${{ matrix.target }}"
+          fi
+
+      - name: Build (rust9x)
+        id: build_r9x
+        if: ${{ matrix.rust9x }}
+        shell: pwsh
+        continue-on-error: ${{ matrix.experimental }}
+        env:
+          RUSTFLAGS: >-
+            -Zunicows=no -Clink-arg=/SUBSYSTEM:CONSOLE,4.0
+            -Clink-arg=/STACK:8388608
+            -Ctarget-feature=+crt-static
+            -Clink-arg=/LIBPATH:${{ runner.temp }}/r9xrsrt/target/${{ matrix.target }}/release
+        run: |
+          $env:RUSTC_WRAPPER = ""
+          cargo +rust9x build --release --locked --target "${{ matrix.target }}" --config .cargo/rust9x.toml --config 'profile.release.panic="abort"'
+
+      # ---------------------------------------------------------------- package
+      - name: Package (unix)
+        if: ${{ matrix.archive == 'tar.gz' && steps.build.outcome == 'success' }}
+        shell: bash
+        continue-on-error: ${{ matrix.experimental }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist pkg
+          cp "target/${{ matrix.target }}/release/buse" pkg/buse
+          cp README.md LICENSE.md pkg/
+          tar -czf "dist/buse-${{ matrix.platform }}.tar.gz" -C pkg buse README.md LICENSE.md
+          ls -lh "dist/buse-${{ matrix.platform }}.tar.gz"
+
+      - name: Package (windows)
+        if: ${{ matrix.archive == 'zip' && (steps.build.outcome == 'success' || steps.build_r9x.outcome == 'success') }}
+        shell: pwsh
+        continue-on-error: ${{ matrix.experimental }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $pkg = "pkg"
+          Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/buse.exe" "$pkg/buse.exe"
+          Copy-Item README.md, LICENSE.md $pkg
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/buse-${{ matrix.platform }}.zip" -Force
+          Get-Item "dist/buse-${{ matrix.platform }}.zip" | Format-List Name, Length
+
+      - name: Upload artifact
+        if: ${{ (steps.build.outcome == 'success' || steps.build_r9x.outcome == 'success') && matrix.archive != '' }}
+        continue-on-error: ${{ matrix.experimental }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: buse-${{ matrix.platform }}
+          path: dist/buse-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: buse-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum buse-* > checksums.txt
+          cat checksums.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/buse-*
+            dist/checksums.txt
+          generate_release_notes: true

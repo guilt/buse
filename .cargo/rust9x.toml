@@ -1,0 +1,5 @@
+# rust9x build configuration: rebuild std and compiler-builtins from the
+# rust9x source tree so the legacy Windows target links cleanly.
+[unstable]
+build-std = ["std", "panic_abort"]
+build-std-features = ["compiler-builtins-mem"]
