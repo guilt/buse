@@ -259,29 +259,50 @@ The Windows suite requires an **Administrator** shell and Windows 7 /
 Server 2008 R2 or later with `virtdisk.dll` (VHDX tests need Windows 8 /
 Server 2012+). On Vista the attach tests skip themselves and the dedicated
 test checks that `buse attach` / `detach` report a clean "requires Windows 7"
-error. CI runs the suite on `windows-latest`; locally run it from an elevated
-prompt on real Windows:
+error. CI runs the suite on `windows-2022`, `windows-2025`, and
+`windows-11-arm`; locally run it from an elevated prompt on real Windows:
 
 ```powershell
 cargo test --test platform_windows -- --ignored --test-threads=1
 ```
 
-`BUSE_BIN` can point the tests at a prebuilt `buse.exe`.
+`BUSE_BIN` can point the tests at a prebuilt `buse.exe`. For legacy Windows
+where a modern Rust test harness cannot run, `scripts/windows-legacy-smoke.ps1`
+takes a `buse.exe` path and exercises `--version`, `info`, VHD creation,
+attach/write/read/detach, `list`, and read-only attach using only PowerShell.
 
 ### CI / CD
 
 * [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `rustfmt`,
-  `clippy -D warnings`, and the test suites on Linux, macOS, and Windows,
-  including the elevated Windows `virtdisk` platform tests (real VHD
-  attach/detach on `windows-latest`), an experimental Linux `ublk` job that
-  builds `ublksrv` and runs `tests/platform_linux.rs` as root, and a
-  `windows-legacy` job that builds both rust9x targets (Vista+ x64 and x86) and
-  runs the Windows platform tests against those legacy binaries.
+  `clippy -D warnings`, and the test suites across **all standard
+  GitHub-hosted runner images** (free for public repositories):
+  * Linux: `ubuntu-22.04` (kernel 5.15), `ubuntu-24.04` (6.8), `ubuntu-26.04`
+    (7.0), each on x64 and arm64, plus `ubuntu-slim`.
+  * macOS: `macos-15` and `macos-26` (arm64 and Intel) plus `xcode-27`
+    (macOS 27 arm64); the DiskImages platform tests run on every macOS image.
+  * Windows: `windows-2022` (Server 2022), `windows-2025` (Server 2025), and
+    `windows-11-arm` (Windows 11 Arm64), with the elevated `virtdisk` platform
+    tests on all three.
+  * Linux `ublk`: real `ublk_drv` tests on `ubuntu-24.04` and `ubuntu-26.04`
+    (x64 and arm64), building `ublksrv` and running `tests/platform_linux.rs`
+    as root. Ubuntu 22.04 (kernel 5.15, pre-ublk) runs the generic suite.
+  * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
+    x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
+    against them, and runs `scripts/windows-legacy-smoke.ps1`.
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) builds
   release packages for Linux (amd64/arm64, plus experimental 386/armv7), macOS
   (Intel/Apple Silicon), Windows (amd64, plus experimental 386/arm64 and the
   rust9x-built Vista+ x64/x86 packages), writes `checksums.txt`, and publishes
   them to a GitHub Release when a `v*.*.*` tag is pushed.
+* [`appveyor.yml`](appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
+  the oldest free hosted Windows image available, via AppVeyor's open-source
+  plan (`image: Visual Studio 2015`). It downloads the latest
+  `buse-windows-vista-x64.zip` / `x86.zip` release assets and runs
+  `scripts/windows-legacy-smoke.ps1` on both. AppVeyor requires a one-time
+  project setup at <https://ci.appveyor.com> (sign in with GitHub and add
+  `guilt/buse`); no hosted CI service offers free Windows Vista/7/8/XP client
+  runners. AppVeyor's BYOC agent supports self-hosted Windows 7 SP1 x64 and
+  Windows 8.1 x64 hosts if you want to test those directly.
 
 ## Credits
 
@@ -321,7 +342,8 @@ stands on the shoulders of these projects and specifications:
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
-  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and `cross-rs/cross`.
+  `softprops/action-gh-release`, `ilammy/msvc-dev-cmd`, and `cross-rs/cross`;
+  **AppVeyor** for the Windows Server 2012 R2 legacy smoke-test configuration.
 
 ## Limitations / roadmap
 
@@ -369,6 +391,9 @@ tests/platform_macos.rs   real DiskImages attach/write/read/detach tests
 tests/platform_linux.rs   real ublk attach/I/O/filesystem tests (root, ignored)
 tests/platform_windows.rs real VHD attach/write/read/detach tests (admin, ignored)
 scripts/vm-test-linux.sh  boots Ubuntu 26.04 under QEMU and runs the Linux suite
+scripts/windows-legacy-smoke.ps1  PowerShell smoke test for legacy Windows builds
+appveyor.yml              AppVeyor config for Windows Server 2012 R2 (NT 6.3)
+.cargo/rust9x.toml        rust9x build-std configuration
 .github/workflows/        CI and release packaging
 ```
 
