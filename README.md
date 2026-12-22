@@ -177,7 +177,8 @@ rust9x toolchain (see [Build](#build)).
 
 `buse::drivers` contains software RAID-style `BlockDevice` implementations
 that compose other `BlockDevice`s. Members are `file:`, `mem:`, or bare file
-paths; nested driver specs are not accepted on the CLI.
+paths; a driver can also be a member of another driver by wrapping it in
+parentheses, so arbitrary deep topologies compose without special cases.
 
 | Driver | Spec | Layout | Capacity |
 |---|---|---|---|
@@ -218,6 +219,37 @@ buse attach 'raidz@4K:file:a.img,file:b.img,file:c.img'
 buse attach 'escrow:file:a.img,file:b.img,file:c.img'
 ```
 
+### Nested topologies
+
+Wrap a composed driver in parentheses when it is a member of another driver.
+Flat legacy specs keep working unchanged.
+
+```sh
+# RAID-0 across two RAID-1 pairs (4 disks total, 2x capacity, each stripe mirrored)
+buse info 'raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)'
+
+# RAID-5 over three mirrors: any one whole mirror (or one disk per mirror) can fail
+buse nbd 'raid5@4K:(raid1:mem:1M,mem:1M),(raid1:mem:1M,mem:1M),(raid1:mem:1M,mem:1M)' \
+  --listen 127.0.0.1:10809 --export nested
+
+# Three levels: RAID-0 of [RAID-5 over mirrors] and [RAID-0 of files]
+buse info 'raid0@4K:(raid5@4K:(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K)),(raid0@4K:mem:32K,mem:32K)'
+```
+
+Grammar and rules:
+
+* A driver spec is `kind[@param]:member,member,...`.
+* A member is either a leaf (`file:`, `mem:`, or a bare path) or a parenthesized
+  spec: `(kind[@param]:...)`. Unparenthesized nested drivers are rejected with
+  a hint to add parentheses.
+* Quoted paths (`"..."` or `'...'`, with `\\` and `\"` escapes) allow commas,
+  parentheses, and spaces in file names; e.g. `raid1:"/tmp/disk, 1.img","/tmp/disk 2.img"`.
+* Nesting is limited to 32 levels (`MAX_TOPOLOGY_DEPTH`); `BackendSpec`
+  implements `Display` and round-trips through the parser in canonical form.
+* Every layer implements `BlockDevice`, so future layers (encryption,
+  bit-split/erasure, remote members) slot into the same grammar and the same
+  `buse info` / `nbd` / `attach` commands.
+
 On Linux (`ublk`) any driver spec can be attached directly. On macOS and
 Windows, `attach` requires a single file image, so serve driver or `mem:`
 backends over NBD instead (`buse nbd <spec>`).
@@ -226,8 +258,8 @@ backends over NBD instead (`buse nbd <spec>`).
 
 | Suite | What it covers | How to run |
 |---|---|---|
-| `tests/drivers.rs` (18) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs — all RAM-backed | `cargo test --test drivers` |
-| `tests/integration.rs` (7) | NBD protocol round trips, backends, VHD footer, size parsing | `cargo test --test integration` |
+| `tests/drivers.rs` (21) | driver layouts, parity, capacity, degraded I/O, escrow voting, CLI specs, nested topology parsing/Display and composed RAID-0-over-RAID-1 / RAID-5-over-mirrors — all RAM-backed | `cargo test --test drivers` |
+| `tests/integration.rs` (8) | NBD protocol round trips, backends, VHD footer, size parsing, nested topology CLI `info` | `cargo test --test integration` |
 | `tests/platform_macos.rs` (4) | real `diskutil image attach`: `/dev/rdiskN` write/read lands in the image, detach, read-only attach rejects writes, bad targets | `cargo test` on macOS (runs automatically, no root) |
 | `tests/platform_linux.rs` (4, `#[ignore]`) | real ublk: `/dev/ublkbN` I/O and capacity, RAID-5 + escrow + RAID-Z, read-only, `detach` by node/id, ext4 `mkfs`/`mount`/remount | `scripts/vm-test-linux.sh`, or on a Linux host as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (5, `#[ignore]`) | real `virtdisk.dll` on Windows 7+: VHD attach/write/read/detach, backing-file check, read-only attach, `make-vhd`, bad backends; on Vista: clean "unsupported" error and skipped attach tests | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |

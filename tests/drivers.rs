@@ -933,3 +933,199 @@ fn driver_backend_specs_parse_open_and_run() {
         other => panic!("expected file spec, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------- Nested topologies
+
+fn read_device(dev: &dyn BlockDevice, offset: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    dev.read_at(offset, &mut buf).unwrap();
+    buf
+}
+
+fn parse_roundtrip(spec: &str) -> BackendSpec {
+    let parsed = BackendSpec::parse(spec).unwrap_or_else(|e| panic!("parse {spec}: {e}"));
+    let printed = parsed.to_string();
+    let reparsed =
+        BackendSpec::parse(&printed).unwrap_or_else(|e| panic!("reparse {printed}: {e}"));
+    assert_eq!(
+        parsed, reparsed,
+        "roundtrip mismatch for {spec} (printed {printed})"
+    );
+    reparsed
+}
+
+#[test]
+fn nested_specs_parse_display_and_errors() {
+    let s = "raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)";
+    let parsed = parse_roundtrip(s);
+    assert_eq!(parsed.to_string(), s);
+    match &parsed {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.kind, DriverKind::Raid0);
+            assert_eq!(d.members.len(), 2);
+            for m in &d.members {
+                match m {
+                    BackendSpec::Driver(inner) => {
+                        assert_eq!(inner.kind, DriverKind::Raid1);
+                        assert_eq!(inner.members.len(), 2);
+                        assert!(inner
+                            .members
+                            .iter()
+                            .all(|x| matches!(x, BackendSpec::Memory(65536))));
+                    }
+                    other => panic!("expected nested raid1, got {other:?}"),
+                }
+            }
+        }
+        other => panic!("expected driver, got {other:?}"),
+    }
+
+    // Whitespace is tolerated and normalizes away.
+    let spaced = " raid0 : ( raid1 : mem:64K , mem:64K ) , ( raid1 : mem:64K , mem:64K ) ";
+    assert_eq!(parse_roundtrip(spaced), parsed);
+
+    // Deep nesting (raid0 -> raid5 -> raid1) parses, opens and passes I/O.
+    let deep = "raid0@4K:(raid5@4K:(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K)),(raid0@4K:mem:32K,mem:32K)";
+    let deep_parsed = parse_roundtrip(deep);
+    assert_eq!(deep_parsed.to_string(), deep);
+    let dev = deep_parsed.open(false).unwrap();
+    assert_eq!(dev.size(), 64 * 1024);
+    exercise(&*dev, 0xF10);
+
+    // Quoted paths with commas/parentheses/whitespace and Windows-style paths.
+    let quoted = r#"raid1:"/tmp/disk, one (a).img",'/tmp/disk two.img'"#;
+    match parse_roundtrip(quoted) {
+        BackendSpec::Driver(d) => {
+            assert_eq!(
+                d.members[0],
+                BackendSpec::File("/tmp/disk, one (a).img".into())
+            );
+            assert_eq!(d.members[1], BackendSpec::File("/tmp/disk two.img".into()));
+        }
+        other => panic!("expected driver, got {other:?}"),
+    }
+    let win = r"raid1:file:C:\disks\a.img,file:C:\disks\b.img";
+    match parse_roundtrip(win) {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.members[0], BackendSpec::File(r"C:\disks\a.img".into()));
+            assert_eq!(d.members[1], BackendSpec::File(r"C:\disks\b.img".into()));
+        }
+        other => panic!("expected driver, got {other:?}"),
+    }
+
+    // Error cases.
+    for bad in [
+        "raid1:()",
+        "raid1:(mem:64K",
+        "raid1:mem:64K)",
+        "raid1:(mem:64K),",
+        "raid1:(mem:64K),,mem:64K",
+        "raid1:",
+        "raid0@4K:raid1:mem:16K,mem:16K,raid1:mem:16K,mem:16K",
+        "raid1:\"unterminated",
+        "raid0@4K:(mem:64K),(mem:64K",
+        "raid1:mem:0",
+    ] {
+        assert!(
+            BackendSpec::parse(bad).is_err(),
+            "expected parse error for {bad:?}"
+        );
+    }
+    let err =
+        BackendSpec::parse("raid0@4K:raid1:mem:16K,mem:16K,raid1:mem:16K,mem:16K").unwrap_err();
+    assert!(
+        err.to_string().contains("parenthesized"),
+        "unexpected error: {err}"
+    );
+
+    // Depth limit: a 40-level nested chain must fail cleanly.
+    let mut too_deep = String::from("raid1:mem:4K,mem:4K");
+    for _ in 0..40 {
+        too_deep = format!("raid1:({too_deep}),mem:4K");
+    }
+    let err = BackendSpec::parse(&too_deep).unwrap_err();
+    assert!(
+        err.to_string().contains("too deep"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn nested_raid0_of_raid1_pairs() {
+    // Build directly from known memory members so the physical placement of
+    // each mirrored stripe can be checked.
+    let pair0 = mems(2, 64 * 1024);
+    let pair1 = mems(2, 64 * 1024);
+    let mirror0 = Arc::new(Raid1::new(devs(&pair0)).unwrap()) as Arc<dyn BlockDevice>;
+    let mirror1 = Arc::new(Raid1::new(devs(&pair1)).unwrap()) as Arc<dyn BlockDevice>;
+    let dev = Raid0::with_chunk(vec![mirror0, mirror1], 4096).unwrap();
+    assert_eq!(dev.size(), 2 * 64 * 1024);
+
+    let chunk0 = pattern(0x1100, 4096);
+    let chunk1 = pattern(0x1101, 4096);
+    dev.write_at(0, &chunk0).unwrap();
+    dev.write_at(4096, &chunk1).unwrap();
+    for m in &pair0 {
+        assert_eq!(read_chunk(m, 0, 4096), chunk0);
+        assert_eq!(read_chunk(m, 4096, 4096), vec![0u8; 4096]);
+    }
+    for m in &pair1 {
+        assert_eq!(read_chunk(m, 0, 4096), chunk1);
+    }
+
+    exercise(&dev, 0x1110);
+    cross_boundary(&dev, 4096);
+    assert_bounds(&dev);
+
+    // The same topology through the spec parser (separate memory members).
+    let spec =
+        BackendSpec::parse("raid0@4K:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)").unwrap();
+    let parsed = spec.open(false).unwrap();
+    assert_eq!(parsed.size(), 128 * 1024);
+    exercise(&*parsed, 0x1111);
+}
+
+#[test]
+fn nested_raid5_over_mirrors_preserves_parity() {
+    let chunk = 4096usize;
+    let pairs: Vec<(Vec<Arc<MemoryBackend>>, Arc<Raid1>)> = (0..3)
+        .map(|_| {
+            let raw = mems(2, 32 * 1024);
+            let mirror = Arc::new(Raid1::new(devs(&raw)).unwrap());
+            (raw, mirror)
+        })
+        .collect();
+    let members: Vec<Arc<dyn BlockDevice>> = pairs
+        .iter()
+        .map(|(_, m)| m.clone() as Arc<dyn BlockDevice>)
+        .collect();
+    let dev = Raid5::with_chunk(members, chunk).unwrap();
+    assert_eq!(dev.size(), 2 * 32 * 1024);
+
+    exercise(&dev, 0x1120);
+    cross_boundary(&dev, chunk);
+
+    // Every mirror pair holds identical bytes.
+    for (raw, _) in &pairs {
+        assert_eq!(
+            read_chunk(&raw[0], 0, 32 * 1024),
+            read_chunk(&raw[1], 0, 32 * 1024)
+        );
+    }
+    // RAID-5 parity over the logical mirror devices.
+    let stripes = 32 * 1024 / chunk as u64;
+    for s in 0..stripes {
+        let off = s * chunk as u64;
+        let p = (s as usize) % 3;
+        let mut parity = vec![0u8; chunk];
+        for j in 0..2 {
+            let d = (p + 1 + j) % 3;
+            xor_into(&mut parity, &read_device(&*pairs[d].1, off, chunk));
+        }
+        assert_eq!(
+            read_device(&*pairs[p].1, off, chunk),
+            parity,
+            "nested raid5 parity mismatch at stripe {s}"
+        );
+    }
+}

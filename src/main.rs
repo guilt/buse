@@ -41,14 +41,16 @@ BACKENDS:
     file:<path>     raw image file (plain <path> also works)
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
 
-DRIVERS (comma-separated members: file:, mem:, or paths):
+DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
+topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
     raid0[@CHUNK]:<m>,<m>,...           stripe, no redundancy
     raid1:<m>,<m>,...                   N-way mirror
     raid4[@CHUNK]:<m>,<m>,<m>,...       dedicated parity disk
     raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
     raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
     escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
-    (default CHUNK 64K, default SECTOR 4K; e.g. raid5@4K:mem:64K,mem:64K,mem:64K)
+    (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
+     quote paths containing commas, parentheses or spaces)
 
 SIZES:
     64M, 1G, 512K, 4096, 10MiB ... (binary multiples: K/M/G/T = 1024^n)

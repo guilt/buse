@@ -1,6 +1,7 @@
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::drivers::{Escrow, Raid0, Raid1, Raid4, Raid5, RaidZ};
 use crate::error::{Error, Result};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -275,7 +276,10 @@ impl DriverKind {
 }
 
 /// A composed driver backend: `<kind>[@<size>]:<member>,<member>,...`
-#[derive(Debug, Clone)]
+///
+/// A member may itself be a parenthesized driver spec, so topologies can be
+/// nested arbitrarily (up to [`MAX_TOPOLOGY_DEPTH`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriverSpec {
     pub kind: DriverKind,
     /// Chunk size for raid0/raid4/raid5, or sector size for raidz.
@@ -285,83 +289,29 @@ pub struct DriverSpec {
 
 /// A backend description parsed from the CLI: `file:<path>`, `mem:<size>`,
 /// `raid5[@chunk]:<m>,<m>,...` driver specs, or a bare filesystem path.
-#[derive(Debug, Clone)]
+///
+/// Nested driver specs are written in parentheses, for example a RAID-0 array
+/// of RAID-1 pairs:
+///
+/// ```text
+/// raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)
+/// ```
+///
+/// Paths containing commas, parentheses or whitespace can be double- or
+/// single-quoted (`raid1:"/tmp/disk,1.img","/tmp/disk 2.img"`).
+#[derive(Debug, Clone, PartialEq)]
 pub enum BackendSpec {
     File(PathBuf),
     Memory(u64),
     Driver(DriverSpec),
 }
 
+/// Maximum nesting depth of composed driver specs.
+pub const MAX_TOPOLOGY_DEPTH: usize = 32;
+
 impl BackendSpec {
     pub fn parse(spec: &str) -> Result<Self> {
-        if let Some(rest) = spec.strip_prefix("file:") {
-            if rest.is_empty() {
-                return Err(Error::invalid("empty path after 'file:'"));
-            }
-            return Ok(BackendSpec::File(PathBuf::from(rest)));
-        }
-        if let Some(rest) = spec.strip_prefix("mem:") {
-            let size = parse_size(rest)?;
-            if size == 0 {
-                return Err(Error::invalid("memory backend size must be > 0"));
-            }
-            return Ok(BackendSpec::Memory(size));
-        }
-        if let Some(colon) = spec.find(':') {
-            let head = &spec[..colon];
-            let rest = &spec[colon + 1..];
-            let (name, param_str) = match head.split_once('@') {
-                Some((n, p)) => (n, Some(p)),
-                None => (head, None),
-            };
-            if let Some(kind) = DriverKind::parse(name) {
-                if rest.is_empty() {
-                    return Err(Error::invalid(format!(
-                        "{}: missing member devices",
-                        kind.name()
-                    )));
-                }
-                if param_str.is_some() && matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
-                    return Err(Error::invalid(format!(
-                        "{}: does not accept an @size parameter",
-                        kind.name()
-                    )));
-                }
-                let param = match param_str {
-                    Some(p) => {
-                        let bytes = parse_size(p)?;
-                        Some(usize::try_from(bytes).map_err(|_| {
-                            Error::invalid(format!("{}: @size parameter is too large", kind.name()))
-                        })?)
-                    }
-                    None => None,
-                };
-                let mut members = Vec::new();
-                for part in rest.split(',') {
-                    let part = part.trim();
-                    if part.is_empty() {
-                        return Err(Error::invalid(format!(
-                            "{}: empty member in device list",
-                            kind.name()
-                        )));
-                    }
-                    let member = BackendSpec::parse(part)?;
-                    if matches!(member, BackendSpec::Driver(_)) {
-                        return Err(Error::invalid(format!(
-                            "{}: nested driver specs are not supported in the CLI syntax",
-                            kind.name()
-                        )));
-                    }
-                    members.push(member);
-                }
-                return Ok(BackendSpec::Driver(DriverSpec {
-                    kind,
-                    param,
-                    members,
-                }));
-            }
-        }
-        Ok(BackendSpec::File(PathBuf::from(spec)))
+        SpecParser::new(spec).parse_top()
     }
 
     /// Open the backend as a `BlockDevice`.
@@ -405,6 +355,401 @@ impl BackendSpec {
         match self {
             BackendSpec::File(p) => Some(p),
             BackendSpec::Memory(_) | BackendSpec::Driver(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for BackendSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendSpec::File(path) => write!(f, "{}", format_path(path)),
+            BackendSpec::Memory(size) => write!(f, "mem:{}", format_size(*size)),
+            BackendSpec::Driver(d) => write!(f, "{d}"),
+        }
+    }
+}
+
+impl fmt::Display for DriverSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind.name())?;
+        if let Some(param) = self.param {
+            write!(f, "@{}", format_size(param as u64))?;
+        }
+        write!(f, ":")?;
+        for (i, member) in self.members.iter().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            match member {
+                BackendSpec::Driver(_) => write!(f, "({member})")?,
+                _ => write!(f, "{member}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [
+        (1 << 40, "T"),
+        (1 << 30, "G"),
+        (1 << 20, "M"),
+        (1 << 10, "K"),
+    ];
+    for (unit, suffix) in UNITS {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{}{}", bytes / unit, suffix);
+        }
+    }
+    bytes.to_string()
+}
+
+fn format_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let head = s.split(':').next().unwrap_or("");
+    let (name, _) = split_driver_head(head);
+    let needs_quotes = s.is_empty()
+        || s.chars()
+            .any(|c| matches!(c, ',' | '(' | ')' | '"' | '\'') || c.is_whitespace())
+        || s.starts_with("file:")
+        || s.starts_with("mem:")
+        || DriverKind::parse(name).is_some();
+    if !needs_quotes {
+        return s.into_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn split_driver_head(head: &str) -> (&str, Option<&str>) {
+    match head.split_once('@') {
+        Some((name, param)) => (name.trim(), Some(param.trim())),
+        None => (head.trim(), None),
+    }
+}
+
+/// Recursive-descent parser for backend specs.
+///
+/// Grammar:
+/// ```text
+/// spec   := "(" spec ")" | "file:" path | "mem:" size | driver | path
+/// driver := name ["@" size] ":" member ("," member)*
+/// member := "(" spec ")" | leaf
+/// leaf   := "file:" path | "mem:" size | quoted-path | path
+/// ```
+///
+/// A driver member that is itself a driver must be parenthesized, which makes
+/// the comma/colon grammar unambiguous at every depth.
+struct SpecParser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> SpecParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.bump();
+        }
+    }
+
+    fn parse_top(mut self) -> Result<BackendSpec> {
+        self.skip_ws();
+        if self.peek().is_none() {
+            return Err(Error::invalid("empty backend spec"));
+        }
+        let spec = self.parse_spec(0)?;
+        self.skip_ws();
+        if let Some(c) = self.peek() {
+            return Err(Error::invalid(format!(
+                "unexpected '{c}' at byte {} of backend spec",
+                self.pos
+            )));
+        }
+        Ok(spec)
+    }
+
+    fn parse_spec(&mut self, depth: usize) -> Result<BackendSpec> {
+        if depth > MAX_TOPOLOGY_DEPTH {
+            return Err(Error::invalid(format!(
+                "backend topology nesting is too deep (maximum {MAX_TOPOLOGY_DEPTH})"
+            )));
+        }
+        self.skip_ws();
+        match self.peek() {
+            None => Err(Error::invalid("empty backend spec")),
+            Some('(') => {
+                self.bump();
+                let spec = self.parse_spec(depth + 1)?;
+                self.skip_ws();
+                if self.bump() != Some(')') {
+                    return Err(Error::invalid("missing closing ')' in backend spec"));
+                }
+                Ok(spec)
+            }
+            Some('"') | Some('\'') => {
+                let path = self.parse_quoted()?;
+                if path.is_empty() {
+                    return Err(Error::invalid("empty quoted path in backend spec"));
+                }
+                Ok(BackendSpec::File(PathBuf::from(path)))
+            }
+            Some(_) => self.parse_unquoted(depth),
+        }
+    }
+
+    fn parse_unquoted(&mut self, depth: usize) -> Result<BackendSpec> {
+        if self.rest().starts_with("file:") {
+            return self.parse_file_leaf();
+        }
+        if self.rest().starts_with("mem:") {
+            return self.parse_mem_leaf();
+        }
+        if let Some(colon) = self.find_colon() {
+            let head = self.input[self.pos..colon].trim();
+            let (name, param_str) = split_driver_head(head);
+            if let Some(kind) = DriverKind::parse(name) {
+                self.pos = colon + 1;
+                return self.parse_driver(kind, param_str, depth);
+            }
+        }
+        let path = self.read_leaf_text();
+        if path.is_empty() {
+            return Err(Error::invalid("empty backend spec"));
+        }
+        Ok(BackendSpec::File(PathBuf::from(path)))
+    }
+
+    fn parse_driver(
+        &mut self,
+        kind: DriverKind,
+        param_str: Option<&str>,
+        depth: usize,
+    ) -> Result<BackendSpec> {
+        if param_str.is_some() && matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
+            return Err(Error::invalid(format!(
+                "{}: does not accept an @size parameter",
+                kind.name()
+            )));
+        }
+        let param = match param_str {
+            Some(p) => {
+                if p.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "{}: empty @size parameter",
+                        kind.name()
+                    )));
+                }
+                let bytes = parse_size(p)?;
+                Some(usize::try_from(bytes).map_err(|_| {
+                    Error::invalid(format!("{}: @size parameter is too large", kind.name()))
+                })?)
+            }
+            None => None,
+        };
+        let members = self.parse_members(kind, depth)?;
+        Ok(BackendSpec::Driver(DriverSpec {
+            kind,
+            param,
+            members,
+        }))
+    }
+
+    fn parse_members(&mut self, kind: DriverKind, depth: usize) -> Result<Vec<BackendSpec>> {
+        let mut members = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                None | Some(')') => {
+                    if members.is_empty() {
+                        return Err(Error::invalid(format!(
+                            "{}: missing member devices",
+                            kind.name()
+                        )));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            let member = self.parse_member(kind, depth)?;
+            members.push(member);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                    self.skip_ws();
+                    if matches!(self.peek(), None | Some(')')) {
+                        return Err(Error::invalid(format!(
+                            "{}: empty member in device list",
+                            kind.name()
+                        )));
+                    }
+                }
+                Some(')') | None => {}
+                Some(c) => {
+                    return Err(Error::invalid(format!(
+                        "{}: expected ',' or ')' in member list, found '{c}'",
+                        kind.name()
+                    )));
+                }
+            }
+        }
+        Ok(members)
+    }
+
+    fn parse_member(&mut self, kind: DriverKind, depth: usize) -> Result<BackendSpec> {
+        self.skip_ws();
+        match self.peek() {
+            None => Err(Error::invalid(format!(
+                "{}: empty member in device list",
+                kind.name()
+            ))),
+            Some('(') => {
+                self.bump();
+                let member = self.parse_spec(depth + 1)?;
+                self.skip_ws();
+                if self.bump() != Some(')') {
+                    return Err(Error::invalid("missing closing ')' in nested backend spec"));
+                }
+                Ok(member)
+            }
+            Some('"') | Some('\'') => {
+                let path = self.parse_quoted()?;
+                if path.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "{}: empty member in device list",
+                        kind.name()
+                    )));
+                }
+                Ok(BackendSpec::File(PathBuf::from(path)))
+            }
+            Some(_) => {
+                if self.rest().starts_with("file:") {
+                    return self.parse_file_leaf();
+                }
+                if self.rest().starts_with("mem:") {
+                    return self.parse_mem_leaf();
+                }
+                if let Some(colon) = self.find_colon() {
+                    let head = self.input[self.pos..colon].trim();
+                    let (name, _) = split_driver_head(head);
+                    if DriverKind::parse(name).is_some() {
+                        return Err(Error::invalid(format!(
+                            "{}: nested driver spec '{name}' must be parenthesized, e.g. ({name}:...)",
+                            kind.name()
+                        )));
+                    }
+                }
+                let path = self.read_leaf_text();
+                if path.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "{}: empty member in device list",
+                        kind.name()
+                    )));
+                }
+                Ok(BackendSpec::File(PathBuf::from(path)))
+            }
+        }
+    }
+
+    fn parse_file_leaf(&mut self) -> Result<BackendSpec> {
+        self.pos += "file:".len();
+        self.skip_ws();
+        if matches!(self.peek(), Some('"') | Some('\'')) {
+            let path = self.parse_quoted()?;
+            if path.is_empty() {
+                return Err(Error::invalid("empty path after 'file:'"));
+            }
+            return Ok(BackendSpec::File(PathBuf::from(path)));
+        }
+        let path = self.read_leaf_text();
+        if path.is_empty() {
+            return Err(Error::invalid("empty path after 'file:'"));
+        }
+        Ok(BackendSpec::File(PathBuf::from(path)))
+    }
+
+    fn parse_mem_leaf(&mut self) -> Result<BackendSpec> {
+        self.pos += "mem:".len();
+        let size_str = self.read_leaf_text();
+        if size_str.is_empty() {
+            return Err(Error::invalid("empty size after 'mem:'"));
+        }
+        let size = parse_size(size_str)?;
+        if size == 0 {
+            return Err(Error::invalid("memory backend size must be > 0"));
+        }
+        Ok(BackendSpec::Memory(size))
+    }
+
+    /// Find the first `:` before a `,` or `)` at the current level.
+    fn find_colon(&self) -> Option<usize> {
+        let mut scan = self.pos;
+        while let Some(c) = self.input[scan..].chars().next() {
+            if c == ',' || c == ')' {
+                return None;
+            }
+            if c == ':' {
+                return Some(scan);
+            }
+            scan += c.len_utf8();
+        }
+        None
+    }
+
+    /// Read a leaf token up to the next `,` or `)`, trimming whitespace.
+    fn read_leaf_text(&mut self) -> &'a str {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c == ',' || c == ')' {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        self.input[start..self.pos].trim()
+    }
+
+    fn parse_quoted(&mut self) -> Result<String> {
+        let quote = self
+            .bump()
+            .ok_or_else(|| Error::invalid("unterminated quoted path"))?;
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                None => return Err(Error::invalid("unterminated quoted path")),
+                Some(c) if c == quote => return Ok(out),
+                Some('\\') => match self.bump() {
+                    None => return Err(Error::invalid("unterminated escape in quoted path")),
+                    Some(escaped) => out.push(escaped),
+                },
+                Some(c) => out.push(c),
+            }
         }
     }
 }

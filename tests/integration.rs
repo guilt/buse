@@ -262,6 +262,40 @@ fn backend_spec_and_sizes() {
 }
 
 #[test]
+fn nested_topology_cli_info() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args([
+            "info",
+            "raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("size: 131072 bytes"), "{stdout}");
+    assert!(stdout.contains("read_only: true"), "{stdout}");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args([
+            "info",
+            "raid0@4K:(raid5@4K:(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K),(raid1:mem:16K,mem:16K)),(raid0@4K:mem:32K,mem:32K)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("size: 65536 bytes"), "{stdout}");
+}
+
+#[test]
 fn fixed_vhd_footer_and_roundtrip() {
     let dir = temp_dir("vhd");
 
