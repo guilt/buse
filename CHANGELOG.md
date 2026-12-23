@@ -6,6 +6,25 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- Windows iSCSI attach frontend behind the optional `iscsi` feature: any
+  `BlockDevice` spec (RAID, md, encrypted volumes, composed drivers, raw
+  images, `mem:`) can be attached as a real `\\.\PhysicalDriveN` using a
+  detached local `buse __iscsi-serve` helper and Windows' built-in iSCSI
+  Initiator, while VHD/VHDX files keep using the Virtual Disk API. `detach`
+  accepts the backend spec, iSCSI target IQN, or physical drive path. Vendored
+  `iscsi-target` 1.0.0 with Windows initiator compatibility fixes. The
+  standard release packages include the `iscsi` feature; attach requires an
+  Administrator prompt and the `MSiSCSI` iSCSI Initiator service, and reports
+  a clear error when that service is unavailable.
+
+### Fixed
+- Windows iSCSI attach explicitly sets the disk's read-only state for both
+  read-write and read-only attachments, clearing a stale per-disk read-only
+  flag left by an earlier read-only attach on the same disk number.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
@@ -28,7 +47,7 @@ All notable changes to `buse` are documented here. The format follows
   command/option tables: simplified `README.md`, streamlined
   `docs/USER_GUIDE.md` with updated architecture and frontend diagrams, and
   moved detailed capability limits, driver internals, CI notes, and credits
-  into `develop.md`.
+  into `docs/DEVELOP.md`.
 
 ## [0.3.0] - 2026-12-22
 
@@ -42,7 +61,7 @@ All notable changes to `buse` are documented here. The format follows
   GitHub workflow.
 - Generated CLI reference at `docs/CLI.md` via `scripts/gen-docs.sh` and
   `make docs`; `make docs-check` verifies committed output.
-- User guide (`docs/USER_GUIDE.md`), contributor guide (`develop.md`),
+- User guide (`docs/USER_GUIDE.md`), contributor guide (`docs/DEVELOP.md`),
   `Makefile` targets for build/test/lint/docs/fuzzing, and `CHANGELOG.md`.
 - Integration test covering `--version`, `--help`, `create`, `make-vhd` and
   `info` CLI flows.
@@ -98,7 +117,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/guilt/buse/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/guilt/buse/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/guilt/buse/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/guilt/buse/compare/v0.2.0...v0.2.1

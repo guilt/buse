@@ -5,7 +5,8 @@
 //!
 //! * Linux  — `ublk` (via `ublk add -t nbd ...`)
 //! * macOS  — DiskImages / `diskutil image attach` (raw/sparse image file)
-//! * Windows — Virtual Disk API (`virtdisk.dll`: VHD/VHDX attach)
+//! * Windows — Virtual Disk API (`virtdisk.dll`: VHD/VHDX attach) and,
+//!   with the optional `iscsi` feature, a local iSCSI target for any backend
 
 pub mod backends;
 pub mod block;
@@ -13,6 +14,8 @@ pub mod ciphers;
 pub mod drivers;
 pub mod error;
 pub mod formats;
+#[cfg(feature = "iscsi")]
+pub mod iscsi;
 pub mod keys;
 pub mod nbd;
 pub mod platform;

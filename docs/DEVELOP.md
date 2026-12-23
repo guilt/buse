@@ -2,15 +2,15 @@
 
 Contributor and maintainer guide: local workflow, architecture, supported
 capabilities and limits, testing, fuzzing, CI/CD, release process, and credits.
-For user-facing usage see the [README](README.md) and
-[user guide](docs/USER_GUIDE.md).
+For user-facing usage see the [README](../README.md) and
+[user guide](USER_GUIDE.md).
 
 ## Quick commands
 
 ```sh
-make build          # release binary with crypto feature
+make build          # release binary with crypto + iscsi features
 make test           # default feature tests
-make test-all       # tests with all features (crypto)
+make test-all       # tests with all features (crypto + iscsi)
 make check          # fmt-check + clippy + test + test-all + docs-check
 make docs           # regenerate docs/CLI.md from the binary
 make docs-check     # verify docs/CLI.md is current
@@ -25,6 +25,7 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --features crypto
+cargo test --release --locked --features iscsi
 ```
 
 ## Architecture
@@ -103,7 +104,9 @@ flowchart TB
 | `src/volumes/` | partition-table parsers (GPT, MBR, APM), `SliceDevice`, md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault unlock adapters (`unlock.rs`, `crypto` feature) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK) and format auto-detection |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
-| `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk frontends |
+| `src/iscsi.rs` | portable iSCSI target adapter (`iscsi` feature) exposing a `BlockDevice` as a SCSI disk |
+| `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk + iSCSI frontends |
+| `vendor/iscsi-target/` | vendored `iscsi-target` 1.0.0 with Windows initiator fixes (`BUSE-PATCHES.md`) |
 | `src/main.rs` | CLI command dispatch and built-in usage |
 | `tests/` | unit-style driver/parser tests and CLI integration tests |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
@@ -123,7 +126,7 @@ is not implemented yet.
 | Area | Implemented and tested | Not implemented / explicitly rejected |
 |---|---|---|
 | Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
-| OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files | live non-file backends on macOS/Windows; direct `libublksrv` integration; filesystems/mounting helpers |
+| OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | live non-file backends on macOS; direct `libublksrv` integration; filesystems/mounting helpers |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf native volume formats, PQC key slots, threshold shares, cascades, VeraCrypt |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
 | md / encrypted volumes | **md** 0.90 and 1.x metadata for linear, RAID-0/1/4/5/6 with parity updates and full member assembly; **LUKS1/LUKS2** (AES-XTS/CBC, PBKDF2/Argon2), **BitLocker** (password/recovery password, AES-CBC/XTS), **CoreStorage/FileVault 2** (passphrase/recovery key, AES-XTS) read/write unlock with safe-write fallback (`crypto` feature for encrypted formats) | degraded md assembly, md RAID-10/reshape/journal/cluster; LUKS integrity/re-encryption; BitLocker TPM/startup-key/clear-key and Elephant diffuser; APFS-native encryption and VeraCrypt; fixtures for every vendor edge case |
@@ -137,7 +140,7 @@ is not implemented yet.
 |---|---|---|
 | Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | Tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach. |
 | macOS | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | Tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel`, and `xcode-27` CI images (`tests/platform_macos.rs`). Produces a local `/dev/diskN` device. |
-| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). Platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`. |
+| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX. **iSCSI** (`iscsi` feature): detached `buse __iscsi-serve` helper + built-in `MSiSCSI` Initiator for any other backend | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). iSCSI attach needs an Administrator prompt and the `MSiSCSI` service; state lives in `%ProgramData%\buse\iscsi`. VHD platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`; iSCSI tests pass on `windows-2022`/`windows-2025` and skip when `MSiSCSI` is unavailable (the `windows-11-arm` image). |
 | Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients. |
 
 ### Driver layouts and capacity
@@ -262,7 +265,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 
 ## Documentation
 
-- Hand-written: `README.md`, `docs/USER_GUIDE.md`, `develop.md`, `CHANGELOG.md`.
+- Hand-written: `README.md`, `docs/USER_GUIDE.md`, `docs/DEVELOP.md`, `CHANGELOG.md`.
 - Generated: `docs/CLI.md` from `buse --help` and `buse ciphers` via
   `scripts/gen-docs.sh`. Do not hand-edit `docs/CLI.md`; run `make docs`.
 - `make docs-check` (also in CI lint) fails if generated docs are stale.
@@ -285,7 +288,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
 | `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount | `scripts/vm-test-linux.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
-| `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error | elevated PowerShell: `cargo test --test platform_windows -- --ignored --test-threads=1` |
+| `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error; with `--features iscsi`: `mem:` round-trip, read-only, and RAID1-over-two-VHDs persistence/mirroring | elevated PowerShell: `cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1` |
 
 Platform tests require their native environment (Linux `ublk` + root, Windows
 Administrator + `virtdisk.dll`). CI runs them on the corresponding runners.
@@ -315,13 +318,19 @@ themselves. On a real Linux machine the only extra requirements are root,
 
 The Windows suite requires an **Administrator** shell and Windows 7 /
 Server 2008 R2 or later with `virtdisk.dll` (VHDX tests need Windows 8 /
-Server 2012+). On Vista the attach tests skip themselves and the dedicated
-test checks that `buse attach` / `detach` report a clean "requires Windows 7"
-error. CI runs the suite on `windows-2022`, `windows-2025`, and
-`windows-11-arm`; locally run it from an elevated prompt on real Windows:
+Server 2012+). The iSCSI tests are gated on `--features iscsi`, need the
+`MSiSCSI` service, and skip themselves when the service is not installed (as
+on the Windows 11 Arm64 runner image); they cover `mem:` read/write
+round-trips, read-only attach, and a RAID1-over-two-VHDs test that formats
+FAT32, edits a file, re-attaches, and verifies persistence and that both
+members stay mirrored. On Vista the
+attach tests skip themselves and the dedicated test checks that `buse attach` /
+`detach` report a clean "requires Windows 7" error. CI runs the suite on
+`windows-2022`, `windows-2025`, and `windows-11-arm`; locally run it from an
+elevated prompt on real Windows:
 
 ```powershell
-cargo test --test platform_windows -- --ignored --test-threads=1
+cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1
 ```
 
 `BUSE_BIN` can point the tests at a prebuilt `buse.exe`. For legacy Windows
@@ -331,7 +340,7 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
 
 ## CI / CD
 
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `rustfmt`,
+- [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs `rustfmt`,
   `clippy -D warnings`, `make docs-check`, and the test suites across all
   standard GitHub-hosted runner images:
   * Linux: `ubuntu-22.04` (kernel 5.15), `ubuntu-24.04` (6.8), `ubuntu-26.04`
@@ -339,24 +348,26 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * macOS: `macos-15` and `macos-26` (arm64 and Intel) plus `xcode-27`
     (macOS 27 arm64); the DiskImages platform tests run on every macOS image.
   * Windows: `windows-2022`, `windows-2025`, and `windows-11-arm`, with the
-    elevated `virtdisk` platform tests on all three.
+    elevated platform tests (`--features iscsi`; iSCSI cases skip when
+    `MSiSCSI` is unavailable).
   * Linux `ublk`: real `ublk_drv` tests on `ubuntu-24.04` and `ubuntu-26.04`
     (x64 and arm64), building `ublksrv` and running `tests/platform_linux.rs`
     as root. Ubuntu 22.04 (kernel 5.15, pre-ublk) runs the generic suite.
   * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
     x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
     against them, and runs `scripts/windows-legacy-smoke.ps1`.
-  * Crypto: `tests/keys.rs` runs everywhere; a `crypto` job runs
-    `cargo test --release --locked --features crypto` on Ubuntu, macOS, and
-    Windows, and the lint job runs clippy/tests with all features.
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) builds
-  release packages (with `--features crypto` for the standard
+  * Crypto / iSCSI: `tests/keys.rs` runs everywhere; a `crypto` job runs
+    `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
+    and Windows, and the lint job runs clippy/tests with all features plus
+    separate `crypto` and `iscsi` feature test runs.
+- [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds
+  release packages (with `--features crypto,iscsi` for the standard
   Linux/macOS/Windows targets) for Linux (amd64/arm64, plus experimental
   386/armv7), macOS (Intel/Apple Silicon), Windows (amd64, plus experimental
   386/arm64 and the rust9x-built Vista+ x64/x86 packages), writes
   `checksums.txt`, and publishes them to a GitHub Release when a `v*.*.*` tag
   is pushed.
-- [`appveyor.yml`](appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
+- [`appveyor.yml`](../appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
   the oldest free hosted Windows image available, via AppVeyor's open-source
   plan (`image: Visual Studio 2015`). It downloads the latest
   `buse-windows-vista-x64.zip` / `x86.zip` release assets and runs
@@ -374,7 +385,7 @@ Rust 1.78+ targets Windows 10+ by default. The `windows-vista-x64` and
 [guilt/rust9x](https://github.com/guilt/rust9x)) using its
 `x86_64-rust9x-windows-msvc` / `i686-rust9x-windows-msvc` targets and the
 [r9xrsrt](https://github.com/rust9x/r9xrsrt) runtime, with `-Zbuild-std`
-configured in [`.cargo/rust9x.toml`](.cargo/rust9x.toml). The x86_64 support
+configured in [`.cargo/rust9x.toml`](../.cargo/rust9x.toml). The x86_64 support
 in r9xrsrt (`__chkstk` stack probe and `IMAGE_TLS_DIRECTORY64`) lives in
 [guilt/r9xrsrt `x86_64-support`](https://github.com/guilt/r9xrsrt/tree/x86_64-support)
 and is proposed upstream as
@@ -388,8 +399,9 @@ has no `virtdisk.dll`) and reports a clean "requires Windows 7+" error on
 | Windows version | CLI / VHD creation / NBD | `attach` / `detach` | `list` |
 |---|---|---|---|
 | Vista / Server 2008 | works | not available (no `virtdisk.dll`; clean unsupported error) | `wmic` fallback |
-| 7 / Server 2008 R2 | works | VHD only (VHDX is rejected by the OS) | `wmic` fallback |
-| 8 / Server 2012+ | works | VHD and VHDX | PowerShell `Get-Disk` |
+| 7 / Server 2008 R2 | works | VHD only (VHDX is rejected by the OS); legacy builds only (standard packages target Windows 10+) | `wmic` fallback |
+| 8 / Server 2012+ | works | VHD and VHDX; legacy builds only (standard packages target Windows 10+) | PowerShell `Get-Disk` |
+| 10 / 11 / Server 2016+ | works | VHD/VHDX via Virtual Disk API; any backend via iSCSI (`iscsi` feature + `MSiSCSI`, included in standard packages) | PowerShell `Get-Disk` |
 
 Cross-target `cargo check` works for `x86_64-unknown-linux-gnu`,
 `x86_64-pc-windows-gnu`, and `i686-pc-windows-gnu`. With `mingw-w64` installed,
@@ -407,8 +419,8 @@ the x86_64 Windows binary and tests also link
    squash/amend if needed, then ensure the tag points at the green commit.
 6. Verify the GitHub Release assets and `checksums.txt`.
 
-Note: rust9x Windows packages intentionally omit the `crypto` feature; keep
-the default core build free of external crate dependencies.
+Note: rust9x Windows packages intentionally omit the `crypto` and `iscsi`
+features; keep the default core build free of external crate dependencies.
 
 ## Credits
 
@@ -429,9 +441,13 @@ specifications:
   implementation of the fixed-newstyle/simple-reply wire protocol.
 * **Apple DiskImages** — `diskutil image attach` and `hdiutil` provide the
   macOS `/dev/diskN` frontend.
-* **Microsoft Virtual Disk API** (`virtdisk.dll`) and the **VHD/VHDX image
-  format specification** — used for Windows attach/detach; VHD/VHDX are
-  trademarks of Microsoft.
+* **Microsoft Virtual Disk API** (`virtdisk.dll`), the **Windows iSCSI
+  Initiator** (`MSiSCSI`), and the **VHD/VHDX image format specification** —
+  used for Windows attach/detach; VHD/VHDX are trademarks of Microsoft.
+* **[iscsi-target](https://github.com/lawless-m/iscsi-crate)** by Matt Lawless
+  (MIT OR Apache-2.0) — pure-Rust iSCSI target library vendored under
+  `vendor/iscsi-target/` with Windows-initiator compatibility fixes for the
+  optional `iscsi` feature.
 * **rust9x** ([docs](https://github.com/rust9x/docs),
   [guilt/rust9x](https://github.com/guilt/rust9x)) and the **r9xrsrt**
   runtime — the legacy Windows Rust target and runtime used to build the

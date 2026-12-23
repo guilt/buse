@@ -1,6 +1,6 @@
 [package]
 name = "buse"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "buse — a cross-platform userspace block device framework (ublk / DiskImages / VHD + NBD)"
 license = "MIT"
@@ -17,6 +17,9 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Expose arbitrary backends as real Windows disks via a local iSCSI target
+# and the built-in Windows iSCSI Initiator.
+iscsi = ["dep:iscsi-target", "dep:log"]
 # Modular encryption layer: key sources + cipher registry + AES-XTS/ChaCha20
 # (audited RustCrypto crates) and additional RustCrypto block ciphers.
 # Only `aes` and `chacha20` are independently audited / constant-time upstream.
@@ -62,3 +65,10 @@ atlas-fs-core = { version = "=26.1.1-a", optional = true }
 atlas-luks = { version = "=26.1.1-a", optional = true }
 atlas-bitlocker = { version = "=26.1.1-a", optional = true }
 atlas-corestorage = { version = "=26.1.1-a", optional = true }
+iscsi-target = { version = "1.0.0", optional = true }
+log = { version = "0.4", optional = true }
+
+# Vendored iscsi-target with Windows initiator fixes; see
+# vendor/iscsi-target/BUSE-PATCHES.md.
+[patch.crates-io]
+iscsi-target = { path = "vendor/iscsi-target" }

@@ -1,4 +1,6 @@
-//! Windows block frontend: Virtual Disk API (`virtdisk.dll`).
+//! Windows block frontend: Virtual Disk API (`virtdisk.dll`) for VHD/VHDX,
+//! plus the `iscsi` module for arbitrary backends when built with
+//! `--features iscsi`.
 //!
 //! Attaches VHD/VHDX image files as Windows disks. `buse create --vhd` or
 //! `buse make-vhd` can produce fixed VHD files from raw images. Attaching
@@ -230,29 +232,55 @@ fn open_virtual_disk(path: &Path, access: u32) -> Result<Handle> {
     Ok(handle)
 }
 
-pub fn attach(spec: &BackendSpec, read_only: bool) -> Result<()> {
-    let path = spec.file_path().ok_or_else(|| {
-        Error::unsupported(
-            "Windows attach requires a VHD/VHDX file; create one with \
-             `buse create disk.vhd --size <size> --vhd` or `buse make-vhd`",
-        )
-    })?;
-    if !path.exists() {
-        return Err(Error::invalid(format!(
-            "image does not exist: {}",
-            path.display()
-        )));
-    }
+fn is_vhd_path(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if ext != "vhd" && ext != "vhdx" {
+    ext == "vhd" || ext == "vhdx"
+}
+
+pub fn attach(spec: &BackendSpec, read_only: bool) -> Result<()> {
+    if let Some(path) = spec.file_path() {
+        if is_vhd_path(path) {
+            return attach_vhd(path, read_only);
+        }
+        #[cfg(not(feature = "iscsi"))]
+        {
+            if !path.exists() {
+                return Err(Error::invalid(format!(
+                    "image does not exist: {}",
+                    path.display()
+                )));
+            }
+            return Err(Error::invalid(format!(
+                "Windows attach needs a .vhd or .vhdx image, got '{}'; \
+                 run `buse make-vhd {} <out.vhd>` first, or rebuild with \
+                 `--features iscsi` to attach arbitrary backends",
+                path.display(),
+                path.display()
+            )));
+        }
+    }
+    #[cfg(feature = "iscsi")]
+    {
+        crate::platform::windows_iscsi::attach(spec, read_only)
+    }
+    #[cfg(not(feature = "iscsi"))]
+    {
+        Err(Error::unsupported(
+            "Windows attach requires a VHD/VHDX file; create one with \
+             `buse create disk.vhd --size <size> --vhd` or `buse make-vhd` \
+             (or rebuild with `--features iscsi` to attach arbitrary backends)",
+        ))
+    }
+}
+
+fn attach_vhd(path: &Path, read_only: bool) -> Result<()> {
+    if !path.exists() {
         return Err(Error::invalid(format!(
-            "Windows attach needs a .vhd or .vhdx image, got '{}'; \
-             run `buse make-vhd {} <out.vhd>` first",
-            path.display(),
+            "image does not exist: {}",
             path.display()
         )));
     }
@@ -309,6 +337,16 @@ pub fn attach(spec: &BackendSpec, read_only: bool) -> Result<()> {
 }
 
 pub fn detach(target: &str) -> Result<()> {
+    #[cfg(feature = "iscsi")]
+    {
+        if crate::platform::windows_iscsi::try_detach(target)? {
+            return Ok(());
+        }
+    }
+    detach_vhd(target)
+}
+
+fn detach_vhd(target: &str) -> Result<()> {
     let lib = virtdisk()?;
     let path = Path::new(target);
     let handle = open_virtual_disk(path, VIRTUAL_DISK_ACCESS_ALL)?;

@@ -5,7 +5,7 @@ serve them over NBD, attach them as OS block devices, compose RAID or
 encrypted layers, and find quick fixes when something does not work.
 
 - [CLI reference](CLI.md) — generated `--help` and cipher registry output
-- [Developing](../develop.md) — architecture, tests, CI, release process
+- [Developing](DEVELOP.md) — architecture, tests, CI, release process
 - [Project overview](../README.md)
 
 ## Contents
@@ -27,11 +27,11 @@ Download a package from [Releases](https://github.com/guilt/buse/releases), or
 build locally:
 
 ```sh
-make build                 # release binary with crypto feature
+make build                 # release binary with crypto + iscsi features
 ./target/release/buse --version
 ```
 
-To build without the optional encryption feature:
+To build the zero-dependency core (no `crypto` or `iscsi` features):
 
 ```sh
 cargo build --release --locked
@@ -60,9 +60,9 @@ sudo buse attach disk.raw
 buse attach disk.raw
 
 # Windows: run from an Administrator prompt
-buse create disk.vhd --size 64M --vhd
-buse attach disk.vhd
-buse detach disk.vhd
+buse create disk.raw --size 64M
+buse attach disk.raw
+buse detach disk.raw
 ```
 
 A RAM disk works without creating any files:
@@ -93,7 +93,7 @@ flowchart LR
     DEV --> NBD["buse nbd<br/>TCP or Unix socket"]
     DEV --> LINUX["Linux attach<br/>ublk → /dev/ublkbN"]
     DEV --> MAC["macOS attach<br/>DiskImages → /dev/diskN"]
-    DEV --> WIN["Windows attach<br/>Virtual Disk API → PhysicalDriveN"]
+    DEV --> WIN["Windows attach<br/>Virtual Disk API / iSCSI → PhysicalDriveN"]
 ```
 
 Common composition examples:
@@ -175,8 +175,11 @@ Attaches a backend as an OS block device:
   (`/dev/ublkbN`). Runs in the foreground; Ctrl-C detaches.
 - **macOS:** attaches a raw/sparse image file with DiskImages and prints
   `/dev/diskN`.
-- **Windows:** attaches a VHD/VHDX file with the Virtual Disk API and prints
-  `\\.\PhysicalDriveN`.
+- **Windows:** attaches a `.vhd`/`.vhdx` file with the Virtual Disk API, or
+  any other backend (RAID, md, encrypted volumes, raw images, `mem:`,
+  composed drivers) through the built-in iSCSI Initiator (`iscsi` feature);
+  prints `\\.\PhysicalDriveN`. Requires Administrator, plus `MSiSCSI` for
+  the iSCSI path.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -195,7 +198,7 @@ Detaches an attached volume. Targets depend on the platform:
 |---|---|
 | Linux | `ublk` device id or `/dev/ublkbN` |
 | macOS | `/dev/diskN` |
-| Windows | Path to the `.vhd` or `.vhdx` file |
+| Windows | `.vhd`/`.vhdx` path, backend spec (e.g. `mem:64M` or a RAID spec), iSCSI target IQN, or `\\.\PhysicalDriveN` |
 
 ### `list`
 
@@ -500,18 +503,38 @@ on a raw/sparse image file; use NBD for memory or remote backends.
 
 ### Windows
 
-Run from an Administrator prompt.
+Run from an Administrator prompt. Standard release packages include the
+`iscsi` and `crypto` features.
 
 ```powershell
-buse create disk.vhd --size 64M --vhd     # fixed VHD
-# or wrap an existing raw image:
-buse make-vhd disk.raw disk.vhd           # same path appends footer in place
-buse attach disk.vhd                      # -> \\.\PhysicalDriveN
-buse detach disk.vhd
+buse create disk.raw --size 64M
+buse attach disk.raw                      # -> \\.\PhysicalDriveN
+buse detach disk.raw
 ```
 
-Existing `.vhdx` images are also accepted by `attach`/`detach`. VHD works on
-Windows 7+; VHDX needs Windows 8+.
+How `attach` maps a backend:
+
+| Backend spec | Mechanism |
+|---|---|
+| A single `.vhd` or `.vhdx` file path | Native Virtual Disk API (`virtdisk.dll`); VHD needs Windows 7+, VHDX needs Windows 8+ |
+| Any other spec (raw, `mem:`, RAID, md, encrypted, composed, ...) | Local iSCSI target + built-in Windows iSCSI Initiator (`iscsi` feature; needs the `MSiSCSI` service) |
+
+The same composed specs work too:
+
+```powershell
+buse attach mem:64M
+buse attach 'raid1:(vhd:disk-a.vhd),(vhd:disk-b.vhd)'   # RAID1 over two VHDs
+buse attach --read-only 'md:file:d1.img,file:d2.img,file:d3.img'
+buse detach mem:64M                                     # by backend spec
+buse detach \\.\PhysicalDrive4                        # by physical drive
+buse detach iqn.2026-12.guilt.buse:...                  # by target IQN
+```
+
+For non-VHD specs, `attach` starts a detached `buse __iscsi-serve` helper on
+a random loopback port, connects the iSCSI session, waits for the disk, and
+records it under `%ProgramData%\buse\iscsi`. `detach` disconnects, removes
+the portal, stops the helper, and deletes the state file. No kernel driver is
+needed. Set `BUSE_ISCSI_LOG=1` to write debug logs there.
 
 ### NBD
 
@@ -532,7 +555,8 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 | Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member device; degraded md assembly is not supported. |
 | Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault secrets must be UTF-8. |
-| `attach` rejects a driver spec or `mem:` backend on macOS/Windows | Those platforms attach image files; serve the backend with `buse nbd` instead. |
+| `attach` rejects a driver spec or `mem:` backend on macOS | macOS attaches image files; serve the backend with `buse nbd` instead. |
+| Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
 | Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |
 
@@ -540,5 +564,5 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 
 - [CLI reference](CLI.md) — generated `buse --help` and `buse ciphers` output
 - [Project overview](../README.md) — overview, quick start, install, and command summary
-- [Developing](../develop.md) — architecture, detailed limits, tests, fuzzing, CI, and release process
+- [Developing](DEVELOP.md) — architecture, detailed limits, tests, fuzzing, CI, and release process
 - [Changelog](../CHANGELOG.md) — release history

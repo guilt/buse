@@ -11,7 +11,7 @@ of them over NBD.
 
 [User guide](docs/USER_GUIDE.md) ·
 [CLI reference](docs/CLI.md) ·
-[Developing](develop.md) ·
+[Developing](docs/DEVELOP.md) ·
 [Changelog](CHANGELOG.md)
 
 ## Quick start
@@ -42,11 +42,13 @@ buse detach /dev/disk4
 ```
 
 ```powershell
-# Windows (Administrator prompt)
-buse create disk.vhd --size 64M --vhd
-buse attach disk.vhd             # prints \\.\PhysicalDriveN
-buse detach disk.vhd
+# Windows (Administrator prompt; prints \\.\PhysicalDriveN)
+buse create disk.raw --size 64M
+buse attach disk.raw
+buse detach disk.raw
 ```
+
+Standard packages include the `iscsi` feature, so any backend works; `.vhd`/`.vhdx` files use the native Virtual Disk API instead.
 
 No image file is required for inspection or NBD — try a RAM disk:
 
@@ -72,7 +74,7 @@ flowchart TB
     DEV["any backend spec"] --> NBD["buse nbd<br/>TCP or Unix socket"]
     DEV --> LINUX["buse attach on Linux<br/>ublk → /dev/ublkbN"]
     DEV --> MAC["buse attach on macOS<br/>DiskImages → /dev/diskN"]
-    DEV --> WIN["buse attach on Windows<br/>Virtual Disk API → PhysicalDriveN"]
+    DEV --> WIN["buse attach on Windows<br/>Virtual Disk API / iSCSI → PhysicalDriveN"]
 ```
 
 ## Platform support
@@ -81,7 +83,7 @@ flowchart TB
 |---|---|---|
 | Linux | `ublk` via `buse`'s in-process NBD server | Any backend works live, including `mem:` and RAID. Runs in the foreground; Ctrl-C or `buse detach` detaches. |
 | macOS | DiskImages (`diskutil image attach`, `hdiutil` fallback) | Attaches a raw/sparse image file and prints a `/dev/diskN` device. |
-| Windows | Virtual Disk API (`virtdisk.dll`) | Attaches VHD/VHDX files. Run from an Administrator prompt. VHD needs Windows 7+; VHDX needs Windows 8+. |
+| Windows | Virtual Disk API (`virtdisk.dll`) for VHD/VHDX; local iSCSI target + built-in Initiator for any other backend | Run from an Administrator prompt. VHD needs Windows 7+; VHDX needs Windows 8+. Any backend works with the `iscsi` feature (included in standard release packages) and the `MSiSCSI` service. |
 | Any | NBD server | Serve any backend over TCP or a Unix socket for VMs and other NBD clients. |
 
 ## Commands and options
@@ -225,13 +227,14 @@ tar -xzf buse-darwin-arm64.tar.gz
 Build from source:
 
 ```sh
-cargo build --release                  # core (no external dependencies)
-cargo build --release --features crypto  # adds encryption
+cargo build --release                          # core (no external dependencies)
+cargo build --release --features crypto        # adds encryption
+cargo build --release --features crypto,iscsi  # standard build (adds Windows iSCSI attach)
 ./target/release/buse --help
 ```
 
 Convenience targets: `make build`, `make test`, `make check`, `make docs`, and
-`make fuzz-smoke`. See [develop.md](develop.md) for the full workflow.
+`make fuzz-smoke`. See [docs/DEVELOP.md](docs/DEVELOP.md) for the full workflow.
 
 ## Documentation
 
@@ -239,7 +242,7 @@ Convenience targets: `make build`, `make test`, `make check`, `make docs`, and
 |---|---|
 | [User guide](docs/USER_GUIDE.md) | Quick start, command/option reference, backend grammar, recipes, platform setup, troubleshooting |
 | [CLI reference](docs/CLI.md) | Generated `buse --help` and `buse ciphers` output |
-| [Developing](develop.md) | Architecture, repository layout, supported capabilities and limits, tests, fuzzing, CI, release process, credits |
+| [Developing](docs/DEVELOP.md) | Architecture, repository layout, supported capabilities and limits, tests, fuzzing, CI, release process, credits |
 | [Changelog](CHANGELOG.md) | Release history |
 
 ## License

@@ -7,7 +7,7 @@ all: build
 help:
 	@printf '%s\n' \
 		'Targets:' \
-		'  build             cargo build --release --locked --features crypto' \
+		'  build             cargo build --release --locked --features crypto,iscsi' \
 		'  test              cargo test --locked' \
 		'  test-all          cargo test --locked --all-features' \
 		'  test-integration  cargo test --locked --test integration' \
@@ -22,7 +22,7 @@ help:
 		'  clean             cargo clean'
 
 build:
-	$(CARGO) build --release --locked --features crypto
+	$(CARGO) build --release --locked --features crypto,iscsi
 
 test:
 	$(CARGO) test --locked

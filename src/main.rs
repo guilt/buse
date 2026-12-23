@@ -28,13 +28,15 @@ COMMANDS:
         Attach a backend as an OS block volume:
           Linux   -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)
           macOS   -> DiskImages raw image (/dev/diskN)
-          Windows -> VHD/VHDX via Virtual Disk API (requires Administrator)
+          Windows -> VHD/VHDX via Virtual Disk API, or any backend via
+                     iSCSI (--features iscsi; Administrator + MSiSCSI)
 
     detach <target>
         Detach a volume:
           Linux   -> ublk id or /dev/ublkbN
           macOS   -> /dev/diskN
-          Windows -> path to .vhd/.vhdx
+          Windows -> .vhd/.vhdx path, backend spec, iSCSI target IQN, or
+                     \\\\.\\PhysicalDriveN
 
     list
         List attached volumes using the OS tooling.
@@ -274,6 +276,45 @@ fn cmd_detach(args: &[String]) -> buse::Result<()> {
     platform::detach(target)
 }
 
+#[cfg(feature = "iscsi")]
+fn cmd_iscsi_serve(args: &[String]) -> buse::Result<()> {
+    let mut spec_str: Option<String> = None;
+    let mut bind = String::from("127.0.0.1:3260");
+    let mut target_name: Option<String> = None;
+    let mut log_file: Option<String> = None;
+    let mut read_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spec" => {
+                spec_str = Some(need_arg(args, &mut i, "--spec")?);
+            }
+            "--bind" => bind = need_arg(args, &mut i, "--bind")?,
+            "--target" => target_name = Some(need_arg(args, &mut i, "--target")?),
+            "--log-file" => log_file = Some(need_arg(args, &mut i, "--log-file")?),
+            "--read-only" => read_only = true,
+            other => {
+                return Err(buse::Error::invalid(format!(
+                    "__iscsi-serve: unknown argument '{other}'"
+                )))
+            }
+        }
+        i += 1;
+    }
+    let spec_str =
+        spec_str.ok_or_else(|| buse::Error::invalid("__iscsi-serve requires --spec <backend>"))?;
+    let target_name =
+        target_name.ok_or_else(|| buse::Error::invalid("__iscsi-serve requires --target <iqn>"))?;
+    let spec = buse::backends::BackendSpec::parse(&spec_str)?;
+    let dev = spec.open(read_only)?;
+    buse::iscsi::serve_with_log(
+        dev,
+        &bind,
+        &target_name,
+        log_file.as_deref().map(std::path::Path::new),
+    )
+}
+
 fn cmd_list() -> buse::Result<()> {
     print!("{}", platform::list()?);
     Ok(())
@@ -354,6 +395,8 @@ fn run(args: &[String]) -> buse::Result<()> {
         "nbd" => cmd_nbd(&args[1..]),
         "attach" => cmd_attach(&args[1..]),
         "detach" => cmd_detach(&args[1..]),
+        #[cfg(feature = "iscsi")]
+        "__iscsi-serve" => cmd_iscsi_serve(&args[1..]),
         "list" | "ls" => cmd_list(),
         "ciphers" => cmd_ciphers(),
         "parts" => cmd_parts(&args[1..]),

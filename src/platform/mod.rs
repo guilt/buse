@@ -7,12 +7,15 @@ pub mod linux;
 pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(all(target_os = "windows", feature = "iscsi"))]
+pub mod windows_iscsi;
 
 /// Attach `spec` as an OS block volume.
 ///
 /// * Linux   — starts an in-process NBD server and creates a ublk device.
 /// * macOS   — attaches a raw image via DiskImages (`diskutil image attach`).
-/// * Windows — attaches a VHD/VHDX via the Virtual Disk API (`virtdisk.dll`).
+/// * Windows — attaches a VHD/VHDX via the Virtual Disk API (`virtdisk.dll`),
+///   or any backend through a local iSCSI target when built with `--features iscsi`.
 pub fn attach(spec: &BackendSpec, read_only: bool, export: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {

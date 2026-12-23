@@ -49,6 +49,9 @@ jobs:
       - name: Test (crypto feature)
         run: cargo test --release --locked --features crypto
 
+      - name: Test (iscsi feature)
+        run: cargo test --release --locked --features iscsi
+
   # Every standard GitHub-hosted runner image (free for public repositories).
   # This covers old Ubuntu kernels (22.04 = 5.15, 24.04 = 6.8), the latest
   # Ubuntu 26.04, arm64 Linux, old/new Intel and Apple Silicon macOS, and
@@ -89,7 +92,7 @@ jobs:
         run: cargo test --release --locked
 
   crypto:
-    name: Crypto feature tests (${{ matrix.os }})
+    name: Crypto + iSCSI feature tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -105,8 +108,8 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Test (encryption layer + key specs)
-        run: cargo test --release --locked --features crypto
+      - name: Test (encryption layer + key specs + iSCSI target)
+        run: cargo test --release --locked --features crypto,iscsi
 
   windows-platform:
     name: Windows virtdisk platform tests (${{ matrix.os }})
@@ -125,8 +128,8 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Test (real VHD attach/detach)
-        run: cargo test --release --locked --test platform_windows -- --ignored --test-threads=1 --nocapture
+      - name: Test (real VHD and iSCSI attach/detach)
+        run: cargo test --release --locked --features iscsi --test platform_windows -- --ignored --test-threads=1 --nocapture
 
   windows-legacy:
     name: Windows Vista+ (rust9x ${{ matrix.target }} on ${{ matrix.os }})
