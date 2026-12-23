@@ -3,7 +3,9 @@
 //!
 //! This is the portable transport used by `buse`: any backend can be served
 //! over TCP or a Unix socket, and attached with Linux's `ublk` NBD target,
-//! `nbd-client`, or any NBD client.
+//! `nbd-client`, or any NBD client. On macOS 14+, Apple Virtualization.framework's
+//! `VZNetworkBlockDeviceStorageDeviceAttachment` can consume an export as a
+//! guest VM virtio-blk disk.
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};

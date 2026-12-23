@@ -12,11 +12,21 @@ All notable changes to `buse` are documented here. The format follows
   partially encrypted volumes (writes transform the encrypted area and leave
   the plaintext tail raw); native system fixtures for each KDF and a partial
   system fixture.
+- VeraCrypt system-encrypted volumes: detects the boot-area header at 0x7c00,
+  supports PBKDF2 SHA-512/SHA-256-boot/BLAKE2s-boot/Whirlpool/Streebog and the
+  existing XTS ciphers/cascades, and permits writes to system/partial data
+  areas that do not overlap the header.
+- VeraCrypt hidden-volume write protection via `protect="<hidden key-spec>"`:
+  rejects writes overlapping the hidden volume's data range while allowing
+  other outer-volume writes.
 - LUKS2 non-AES CBC cipher agility (Serpent, Twofish, Camellia, ARIA, SM4,
   Kuznyechik and Cast6 with plain/ESSIV IVs) including native
   `luks2-serpent-cbc.img`.
-- Linux md active reshape between RAID levels (e.g. RAID0 -> RAID1) and
-  degraded reads during an active reshape.
+- Linux md active reshape: arrays with `reshaping` metadata and `new_offset`
+  map sectors with the new geometry/offsets before `reshape_position` and the
+  old geometry/offsets after it (and the reverse for backwards reshapes),
+  keeping the old capacity until completion, including level changes and
+  degraded reads mid-reshape. Native RAID5 3->4 reshaping fixtures included.
 - qcow2 read-only internal snapshot selection via `qcow2@<name-or-id>:<image>`
   (header snapshot table lookup, active-vs-snapshot L1 tables, committed
   fixture).
@@ -27,12 +37,6 @@ All notable changes to `buse` are documented here. The format follows
   map virtual blocks to pool data chunks, including sparse holes and shared
   copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures are
   covered. Thin and snapshot LVs are read-only.
-- Linux md active reshape: arrays with `reshaping` metadata and
-  `new_offset` map sectors with the new geometry/offsets before
-  `reshape_position` and the old geometry/offsets after it (and the reverse
-  for backwards reshapes), keeping the old capacity until completion,
-  including level changes and degraded reads mid-reshape. Native RAID5 3->4
-  reshaping fixtures included.
 - LUKS2 authenticated encryption (dm-integrity): `hmac(sha1|sha256|sha512)`
   detached tags and `aead` AES-GCM with per-sector random IVs, including tag
   verification on reads, tag regeneration on writes, and the dm-integrity
@@ -43,14 +47,19 @@ All notable changes to `buse` are documented here. The format follows
   active segment, and continues to open volumes after completed re-encryption.
 - LUKS2 XTS cipher agility for Serpent, Twofish, Camellia, ARIA, SM4,
   Kuznyechik and Cast6 (plus existing AES-XTS/AES-CBC and GCM).
-- VeraCrypt system-encrypted volumes: detects the boot-area header at 0x7c00,
-  uses the SHA-256 boot or SHA-512 PBKDF2 KDF, exposes the encrypted area
-  read-only, and supports the existing XTS ciphers/cascades and PIM.
-- VeraCrypt hidden-volume write protection via `protect="<hidden key-spec>"`:
-  rejects writes overlapping the hidden volume's data range while allowing
-  other outer-volume writes; partially encrypted volumes are read-only.
-- Native fixtures for all of the above (LUKS2 integrity/re-encryption/serpent,
-  LVM thin/snapshot PVs, md active reshape, VeraCrypt system volume).
+- Native fixtures for all of the above (LUKS2 integrity/re-encryption/serpent/
+  Serpent-CBC, LVM thin/snapshot PVs, md active reshape, VeraCrypt system,
+  partial and extended-KDF volumes).
+
+### Documentation
+- Documented Apple Virtualization.framework guest NBD storage
+  (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+), which consumes
+  `buse nbd` exports as virtio-blk disks inside VMs, and clarified that it is
+  guest-only while macOS host attach remains DiskImages on a raw/sparse file.
+- Clarified frontend boundaries: no buse Windows service is required for
+  on-demand iSCSI attach (detached helper plus built-in `MSiSCSI`), direct
+  `libublksrv` integration is optional rather than a functional gap, and
+  Linux live attach already uses the `ublk` CLI plus buse's NBD server.
 
 ## [0.10.0] - 2026-12-23
 

@@ -82,9 +82,9 @@ flowchart TB
 | Platform | Attach mechanism | Good to know |
 |---|---|---|
 | Linux | `ublk` via `buse`'s in-process NBD server | Any backend works live, including `mem:` and RAID. Runs in the foreground; Ctrl-C or `buse detach` detaches. |
-| macOS | DiskImages (`diskutil image attach`, `hdiutil` fallback) | Attaches a raw/sparse image file and prints a `/dev/diskN` device. |
+| macOS | DiskImages (`diskutil image attach`, `hdiutil` fallback) | Host attach supports only a single raw/sparse image file and prints a `/dev/diskN` device. For VMs, `buse nbd` can back a guest virtio-blk disk through Apple Virtualization.framework's `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+). |
 | Windows | Virtual Disk API (`virtdisk.dll`) for VHD/VHDX; local iSCSI target + built-in Initiator for any other backend | Run from an Administrator prompt. VHD needs Windows 7+; VHDX needs Windows 8+. Any backend works with the `iscsi` feature (included in standard release packages) and the `MSiSCSI` service. |
-| Any | NBD server | Serve any backend over TCP or a Unix socket for VMs and other NBD clients. |
+| Any | NBD server | Serve any backend over TCP or a Unix socket for VMs (including Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment`) and other NBD clients. |
 
 ## Commands and options
 
