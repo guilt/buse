@@ -83,7 +83,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         unlock VeraCrypt standard/hidden/system
                                         volume (crypto feature; opts: pim=,
                                         hidden=,kdf=,backup=,protect=,keyfile=;
-                                        PBKDF2/Argon2id, cascades; system read-only)
+                                        PBKDF2-SHA/Blake2s/Whirlpool/Streebog,
+                                        Argon2id, cascades; system/partial writable)
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
     apm@N:(<disk>)                       slice Apple Partition Map entry N
@@ -94,7 +95,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         thin/snapshot LV (thin/snapshot read-only)
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
-    qcow2:<image> / vmdk:<image>         qcow2 / VMware sparse image wrappers
+    qcow2[@snapshot]:<image>             qcow2 image wrapper (snapshot = read-only)
+    vmdk:<image>                         VMware sparse image wrapper
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 

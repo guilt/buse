@@ -122,7 +122,7 @@ command and option.
 | `file:<path>` or a bare path | Raw image file |
 | `mem:<size>` | In-memory RAM disk, e.g. `mem:64M` |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX disk image |
-| `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
+| `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 (optionally a read-only internal snapshot) / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
 | `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs read-only) |
@@ -161,10 +161,10 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 
 | Format | Support |
 |---|---|
-| VHD | Fixed, dynamic and differencing read/write; dynamic allocates 2 MiB blocks |
+| VHD | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku`/`MacX` parent locators); dynamic allocates 2 MiB blocks |
 | VHDX | Dynamic and differencing read/write, including state-7 partial blocks |
-| qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots, external data files, and read-only backing-file chains |
-| VMDK | Monolithic/hosted sparse v1, flat/split descriptors, stream-optimized (read-only), and differencing read/write |
+| qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots and read-only snapshot selection (`qcow2@<name-or-id>:`), external data files, and read-only backing-file chains |
+| VMDK | Monolithic/hosted sparse v1, flat/split/VMFS descriptors, stream-optimized (read-only), and differencing read/write |
 | Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1/RAID5/RAID6 LVs, and arbitrary `slice` |
 
 ## Encryption

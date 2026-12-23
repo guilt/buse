@@ -46,6 +46,9 @@ crypto = [
     "dep:sha2",
     "dep:pbkdf2",
     "dep:argon2",
+    "dep:blake2",
+    "dep:whirlpool",
+    "dep:streebog",
 ]
 
 [dependencies]
@@ -71,6 +74,9 @@ atlas-corestorage = { version = "=26.1.1-a", optional = true }
 sha2 = { version = "0.11", optional = true, default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13", optional = true, default-features = false, features = ["hmac"] }
 argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc"] }
+blake2 = { version = "0.11", optional = true, features = ["zeroize"] }
+whirlpool = { version = "0.11", optional = true, features = ["zeroize"] }
+streebog = { version = "0.11", optional = true, features = ["zeroize"] }
 iscsi-target = { version = "1.0.0", optional = true }
 log = { version = "0.4", optional = true }
 

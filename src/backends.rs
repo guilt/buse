@@ -613,9 +613,10 @@ impl BackendSpec {
                     DriverKind::Vhdx => {
                         Arc::new(formats::VhdxBackend::open(single_member(d.kind, members)?)?)
                     }
-                    DriverKind::Qcow2 => Arc::new(formats::Qcow2Backend::open(single_member(
-                        d.kind, members,
-                    )?)?),
+                    DriverKind::Qcow2 => Arc::new(formats::Qcow2Backend::open_selected(
+                        single_member(d.kind, members)?,
+                        d.selector.as_deref(),
+                    )?),
                     DriverKind::Vmdk => {
                         Arc::new(formats::VmdkBackend::open(single_member(d.kind, members)?)?)
                     }
@@ -1047,6 +1048,16 @@ impl<'a> SpecParser<'a> {
                     let (offset, len) = parse_slice_range(raw)?;
                     Some(format!("{}+{}", format_size(offset), format_size(len)))
                 }
+                DriverKind::Qcow2 => match param_str {
+                    Some(raw) => {
+                        let snapshot = raw.trim();
+                        if snapshot.is_empty() {
+                            return Err(Error::invalid("qcow2: empty snapshot selector"));
+                        }
+                        Some(snapshot.to_string())
+                    }
+                    None => None,
+                },
                 _ => {
                     if param_str.is_some() {
                         return Err(Error::invalid(format!(

@@ -338,6 +338,7 @@ fn volume_driver_grammar_roundtrip_and_open() {
         "vhd:disk.vhd",
         "vhdx:(file:disk.vhdx)",
         "qcow2:disk.qcow2",
+        "qcow2@1:disk.qcow2",
         "vmdk:(file:disk.vmdk)",
     ] {
         let parsed = BackendSpec::parse(s).unwrap_or_else(|e| panic!("parse {s}: {e}"));
@@ -366,7 +367,7 @@ fn volume_driver_grammar_roundtrip_and_open() {
         "lvm@vg0/lv0:",
         "slice@4K:mem:64K",
         "slice@4K+0:mem:64K",
-        "qcow2@1:disk.qcow2",
+        "qcow2@:disk.qcow2",
         "qcow2:disk1,disk2",
     ] {
         assert!(BackendSpec::parse(bad).is_err(), "expected error for {bad}");

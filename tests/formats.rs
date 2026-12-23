@@ -411,6 +411,33 @@ fn qcow2_refcount_orders() {
 }
 
 #[test]
+fn vmdk_vmfs_extent() {
+    if !qemu_img() {
+        eprintln!("skipping vmdk vmfs-extent test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vmdk-vmfs");
+    let path = dir.join("vmfs.vmdk");
+    assert!(qemu_create(
+        &path,
+        "vmdk",
+        "4M",
+        &["subformat=monolithicFlat"]
+    ));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let patched = text.replace(" FLAT ", " VMFS ");
+    assert_ne!(patched, text, "descriptor had no FLAT extent");
+    std::fs::write(&path, patched).unwrap();
+    let dev = BackendSpec::parse(&format!("vmdk:{}", path.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(dev.size(), 4 * 1024 * 1024);
+    exercise(&*dev, dev.size());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn vmdk_descriptor_extents_flat_and_split() {
     if !qemu_img() {
         eprintln!("skipping vmdk descriptor tests: qemu-img not installed");
@@ -555,6 +582,21 @@ fn vhd_checksum(bytes: &[u8], skip_at: usize, skip_len: usize) -> u32 {
 }
 
 fn build_differencing_vhd(parent: &Path, child: &Path, size: u64) {
+    let path_bytes: Vec<u8> = "parent.vhd"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    build_differencing_vhd_locator(parent, child, size, b"W2ru", &path_bytes, true);
+}
+
+fn build_differencing_vhd_locator(
+    parent: &Path,
+    child: &Path,
+    size: u64,
+    platform: &[u8; 4],
+    payload: &[u8],
+    include_parent_name: bool,
+) {
     let parent_bytes = std::fs::read(parent).unwrap();
     let parent_footer = &parent_bytes[parent_bytes.len() - 512..];
     let mut buf = vec![0u8; 4096];
@@ -569,14 +611,15 @@ fn build_differencing_vhd(parent: &Path, child: &Path, size: u64) {
     hdr[32..36].copy_from_slice(&(2 * 1024 * 1024u32).to_be_bytes());
     hdr[40..56].copy_from_slice(&parent_footer[68..84]);
     hdr[56..60].copy_from_slice(&parent_footer[24..28]);
-    for (i, u) in "parent.vhd".encode_utf16().enumerate() {
-        hdr[64 + i * 2..66 + i * 2].copy_from_slice(&u.to_be_bytes());
+    if include_parent_name {
+        for (i, u) in "parent.vhd".encode_utf16().enumerate() {
+            hdr[64 + i * 2..66 + i * 2].copy_from_slice(&u.to_be_bytes());
+        }
     }
-    let path_units: Vec<u16> = "parent.vhd".encode_utf16().collect();
-    let path_bytes: Vec<u8> = path_units.iter().flat_map(|u| u.to_be_bytes()).collect();
-    hdr[576..580].copy_from_slice(b"W2ru");
-    hdr[580..584].copy_from_slice(&1u32.to_be_bytes());
-    hdr[584..588].copy_from_slice(&(path_bytes.len() as u32).to_be_bytes());
+    hdr[576..580].copy_from_slice(platform);
+    let data_space = payload.len().div_ceil(512).max(1);
+    hdr[580..584].copy_from_slice(&(data_space as u32).to_be_bytes());
+    hdr[584..588].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     hdr[592..600].copy_from_slice(&2048u64.to_be_bytes());
     let hdr_crc = vhd_checksum(hdr, 36, 4);
     hdr[36..40].copy_from_slice(&hdr_crc.to_be_bytes());
@@ -584,7 +627,7 @@ fn build_differencing_vhd(parent: &Path, child: &Path, size: u64) {
     for i in 0..blocks as usize {
         buf[1536 + i * 4..1540 + i * 4].copy_from_slice(&u32::MAX.to_be_bytes());
     }
-    buf[2048..2048 + path_bytes.len()].copy_from_slice(&path_bytes);
+    buf[2048..2048 + payload.len()].copy_from_slice(payload);
     // Footer at end and copy at start.
     let mut footer = vec![0u8; 512];
     footer[0..8].copy_from_slice(b"conectix");
@@ -603,6 +646,53 @@ fn build_differencing_vhd(parent: &Path, child: &Path, size: u64) {
     buf[0..512].copy_from_slice(&footer);
     buf[3584..4096].copy_from_slice(&footer);
     std::fs::write(child, &buf).unwrap();
+}
+
+#[test]
+fn vhd_macx_parent_locator() {
+    if !qemu_img() {
+        eprintln!("skipping vhd differencing test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vhd-macx");
+    let parent = dir.join("parent one.vhd");
+    assert!(qemu_create(&parent, "vpc", "4M", &["subformat=dynamic"]));
+    let parent_abs = parent.canonicalize().unwrap();
+    let parent_dev = BackendSpec::parse(&format!("vhd:{}", parent_abs.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let parent_size = parent_dev.size();
+    let base = pattern(0x4d41_4358, 4096);
+    parent_dev.write_at(0, &base).unwrap();
+    parent_dev.flush().unwrap();
+    drop(parent_dev);
+    let child = dir.join("child.vhd");
+    let url = format!(
+        "file://{}",
+        parent_abs
+            .to_str()
+            .unwrap()
+            .replace('%', "%25")
+            .replace(' ', "%20")
+    );
+    build_differencing_vhd_locator(
+        &parent_abs,
+        &child,
+        parent_size,
+        b"MacX",
+        url.as_bytes(),
+        false,
+    );
+    let dev = BackendSpec::parse(&format!("vhd:{}", child.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    assert_eq!(dev.size(), parent_size);
+    let mut got = vec![0u8; base.len()];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, base, "MacX parent locator was not resolved");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -662,6 +752,42 @@ fn vhd_differencing_parent_chain() {
     assert_eq!(persisted, patch);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qcow2_internal_snapshot_selection() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qcow2-snapshot.qcow2");
+    let size = 256 * 1024usize;
+    let base: Vec<u8> = (0..size)
+        .map(|i| ((i * 37 + (i >> 8) * 11 + 0x5a) & 0xff) as u8)
+        .collect();
+
+    // The active image was overwritten after creating snapshot "s1" (id 1).
+    for spec in [
+        format!("qcow2:{}", fixture.display()),
+        format!("qcow2@s1:{}", fixture.display()),
+        format!("qcow2@1:{}", fixture.display()),
+    ] {
+        let parsed = BackendSpec::parse(&spec).unwrap();
+        assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+        let dev = parsed.open(false).unwrap();
+        assert_eq!(dev.size(), size as u64);
+        let mut got = vec![0u8; size];
+        dev.read_at(0, &mut got).unwrap();
+        if spec.starts_with("qcow2@") {
+            assert!(dev.read_only(), "{spec}");
+            assert_eq!(got, base, "{spec}");
+            assert!(matches!(dev.write_at(0, b"x"), Err(buse::Error::ReadOnly)));
+        } else {
+            assert!(!dev.read_only());
+            assert!(got.iter().all(|&b| b == 0xEE), "active image overwritten");
+        }
+    }
+
+    let missing = BackendSpec::parse(&format!("qcow2@nope:{}", fixture.display()))
+        .unwrap()
+        .open(true);
+    assert!(missing.is_err());
 }
 
 #[test]

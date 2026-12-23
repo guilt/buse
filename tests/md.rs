@@ -699,6 +699,95 @@ fn md_native_active_reshape_fixture() {
 }
 
 #[test]
+fn md_native_active_reshape_degraded_reads() {
+    // Drop one member mid-reshape: the new 4-disk geometry before
+    // reshape_position and old 3-disk geometry after it can both reconstruct.
+    let members: Vec<Arc<dyn BlockDevice>> = (1..4)
+        .map(|i| fixture(&format!("reshape5-{i}.img")) as Arc<dyn BlockDevice>)
+        .collect();
+    let md = MdDevice::assemble(members).unwrap();
+    assert_eq!(md.size(), 6 * 1024 * 1024);
+    let block: Vec<u8> = (0..(1usize << 20))
+        .map(|i| ((i * 73 + (i >> 9) * 13 + 0x5a) & 0xff) as u8)
+        .collect();
+    let mut expected = vec![0u8; 6 * 1024 * 1024];
+    for dst in expected.chunks_mut(1 << 20) {
+        dst.copy_from_slice(&block);
+    }
+    let mut got = vec![0u8; expected.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn md_active_reshape_level_change() {
+    // Old 2-disk RAID0 after reshape_position, new 2-disk RAID1 before it.
+    // The new offset keeps the regions physically separate during reshape.
+    let mut members = Vec::new();
+    for role in 0..2usize {
+        let m = make_member(Meta::V12, role, role as u16, 0, 0, 2, 4, 16);
+        let mut buf = vec![0u8; m.size() as usize];
+        m.read_at(0, &mut buf).unwrap();
+        let sb = &mut buf[4096..8192];
+        let feature_map = (1u32 << 2) | (1u32 << 6); // RESHAPE_ACTIVE | NEW_OFFSET
+        sb[8..12].copy_from_slice(&feature_map.to_le_bytes());
+        sb[100..104].copy_from_slice(&1u32.to_le_bytes()); // new_level = RAID1
+        sb[104..112].copy_from_slice(&8u64.to_le_bytes()); // reshape_position
+        sb[112..116].copy_from_slice(&0u32.to_le_bytes()); // delta_disks = 0
+        sb[116..120].copy_from_slice(&0u32.to_le_bytes()); // new_layout
+        sb[120..124].copy_from_slice(&4u32.to_le_bytes()); // new_chunk = 4 sectors
+        sb[124..128].copy_from_slice(&16u32.to_le_bytes()); // new_offset = 16 sectors
+        checksum_v1(sb, 2);
+        m.write_at(0, &buf).unwrap();
+        members.push(m);
+    }
+    let old_data = 16u64 * 512;
+    let new_data = 32u64 * 512;
+    let expected = pattern(0xAC, 32 * 512);
+    for sector in 0..32u64 {
+        let expect = &expected[sector as usize * 512..(sector as usize + 1) * 512];
+        if sector < 8 {
+            // New RAID1 geometry mirrors every logical sector directly.
+            for member in &members {
+                member.write_at(new_data + sector * 512, expect).unwrap();
+            }
+        } else {
+            // Old RAID0 geometry: 4-sector chunks striped over both members.
+            let within = sector % 4;
+            let chunk = sector / 4;
+            let role = (chunk % 2) as usize;
+            let member_sector = (chunk / 2) * 4 + within;
+            members[role]
+                .write_at(old_data + member_sector * 512, expect)
+                .unwrap();
+        }
+    }
+    let devs: Vec<Arc<dyn BlockDevice>> = members
+        .into_iter()
+        .map(|m| Arc::new(m) as Arc<dyn BlockDevice>)
+        .collect();
+    let md = MdDevice::assemble(devs).unwrap();
+    assert_eq!(md.size(), 32 * 512);
+    let mut got = vec![0u8; expected.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+
+    // A write before the reshape position updates both new mirrors; a write
+    // after it updates the old striped member.
+    let patch = pattern(0xC3, 512);
+    md.write_at(0, &patch).unwrap();
+    let mut got = vec![0u8; 512];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let tail_off = 20 * 512;
+    let tail_patch = pattern(0x7E, 512);
+    md.write_at(tail_off, &tail_patch).unwrap();
+    let mut got = vec![0u8; 512];
+    md.read_at(tail_off, &mut got).unwrap();
+    assert_eq!(got, tail_patch);
+}
+
+#[test]
 fn md_rejects_invalid_metadata_and_grammar() {
     // Grammar and canonical Display.
     let parsed = BackendSpec::parse("md:mem:64K,mem:64K").unwrap();

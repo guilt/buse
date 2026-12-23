@@ -175,11 +175,6 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
         ));
     }
     let reshape = if reshape_active && reshape_position != MAX_SECTOR {
-        if new_level != level {
-            return Err(Error::unsupported(format!(
-                "md: reshape from RAID level {level} to {new_level} is not supported"
-            )));
-        }
         let old_disks_i64 = i64::try_from(raid_disks)
             .ok()
             .and_then(|n| n.checked_sub(i64::from(delta_disks)))
@@ -244,7 +239,9 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
         }
         role
     };
-    validate_level(level, raid_disks, chunk_sectors, layout)?;
+    if reshape.is_none() {
+        validate_level(level, raid_disks, chunk_sectors, layout)?;
+    }
 
     let data_size = le_u64(&buf[136..144]);
     let component_sectors = if level <= 0 {

@@ -7,6 +7,22 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VeraCrypt extended KDFs (`kdf=blake2s|whirlpool|streebog|auto`, with
+  BLAKE2s boot-schedule iterations on system volumes) and writable system and
+  partially encrypted volumes (writes transform the encrypted area and leave
+  the plaintext tail raw); native system fixtures for each KDF and a partial
+  system fixture.
+- LUKS2 non-AES CBC cipher agility (Serpent, Twofish, Camellia, ARIA, SM4,
+  Kuznyechik and Cast6 with plain/ESSIV IVs) including native
+  `luks2-serpent-cbc.img`.
+- Linux md active reshape between RAID levels (e.g. RAID0 -> RAID1) and
+  degraded reads during an active reshape.
+- qcow2 read-only internal snapshot selection via `qcow2@<name-or-id>:<image>`
+  (header snapshot table lookup, active-vs-snapshot L1 tables, committed
+  fixture).
+- VHD `MacX` parent locator support (UTF-8 RFC 2396 `file:` URLs with
+  percent-decoding) and VMDK `VMFS` extent descriptors (same flat semantics as
+  `FLAT` extents).
 - LVM2 thin pools and snapshots: dm-thin metadata B-trees (CRC32C-verified)
   map virtual blocks to pool data chunks, including sparse holes and shared
   copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures are
@@ -14,8 +30,9 @@ All notable changes to `buse` are documented here. The format follows
 - Linux md active reshape: arrays with `reshaping` metadata and
   `new_offset` map sectors with the new geometry/offsets before
   `reshape_position` and the old geometry/offsets after it (and the reverse
-  for backwards reshapes), keeping the old capacity until completion. Native
-  RAID5 3->4 reshaping fixtures included.
+  for backwards reshapes), keeping the old capacity until completion,
+  including level changes and degraded reads mid-reshape. Native RAID5 3->4
+  reshaping fixtures included.
 - LUKS2 authenticated encryption (dm-integrity): `hmac(sha1|sha256|sha512)`
   detached tags and `aead` AES-GCM with per-sector random IVs, including tag
   verification on reads, tag regeneration on writes, and the dm-integrity

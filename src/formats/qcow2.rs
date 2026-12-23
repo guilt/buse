@@ -10,7 +10,7 @@
 use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
-use crate::volumes::{be_u32, be_u64};
+use crate::volumes::{be_u16, be_u32, be_u64};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -68,7 +68,22 @@ impl Qcow2Backend {
         Self::open_depth(inner, 0)
     }
 
+    /// Open a qcow2 image, optionally exposing an internal snapshot selected by
+    /// its name (or numeric string id). Selecting a snapshot yields a read-only
+    /// view of the snapshot's L1 table.
+    pub fn open_selected(inner: Arc<dyn BlockDevice>, snapshot: Option<&str>) -> Result<Self> {
+        Self::open_inner(inner, 0, snapshot)
+    }
+
     pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
+        Self::open_inner(inner, depth, None)
+    }
+
+    fn open_inner(
+        inner: Arc<dyn BlockDevice>,
+        depth: usize,
+        snapshot: Option<&str>,
+    ) -> Result<Self> {
         if inner.size() < 72 {
             return Err(Error::invalid("qcow2: image is too small for a header"));
         }
@@ -144,8 +159,8 @@ impl Qcow2Backend {
                 "qcow2: internal encryption is not supported (use an enc@... wrapper)",
             ));
         }
-        let l1_size = be_u32(&header[36..40]) as usize;
-        let l1_table_offset = be_u64(&header[40..48]);
+        let mut l1_size = be_u32(&header[36..40]) as usize;
+        let mut l1_table_offset = be_u64(&header[40..48]);
         let refcount_table_offset = be_u64(&header[48..56]);
         let refcount_table_clusters = be_u32(&header[56..60]) as u64;
         let nb_snapshots = be_u32(&header[60..64]);
@@ -173,6 +188,68 @@ impl Qcow2Backend {
         }
         if (nb_snapshots == 0) != (snapshots_offset == 0) {
             return Err(Error::invalid("qcow2: inconsistent snapshot table fields"));
+        }
+        let mut selected_snapshot = false;
+        if let Some(wanted) = snapshot {
+            if nb_snapshots == 0 {
+                return Err(Error::invalid(format!(
+                    "qcow2: snapshot '{wanted}' requested but the image has no internal snapshots"
+                )));
+            }
+            let mut entry_offset = snapshots_offset;
+            let mut found: Option<(u64, usize)> = None;
+            for _ in 0..nb_snapshots {
+                let header_end = entry_offset
+                    .checked_add(40)
+                    .ok_or_else(|| Error::invalid("qcow2: snapshot table entry overflows"))?;
+                if header_end > inner.size() {
+                    return Err(Error::invalid("qcow2: snapshot table extends beyond image"));
+                }
+                let mut raw = [0u8; 40];
+                inner.read_at(entry_offset, &mut raw)?;
+                let snap_l1_offset = be_u64(&raw[0..8]);
+                let snap_l1_size = be_u32(&raw[8..12]) as usize;
+                let id_size = be_u16(&raw[12..14]) as usize;
+                let name_size = be_u16(&raw[14..16]) as usize;
+                let extra_size = be_u32(&raw[36..40]) as usize;
+                let strings_len = id_size
+                    .checked_add(name_size)
+                    .ok_or_else(|| Error::invalid("qcow2: snapshot strings overflow"))?;
+                let data_len = 40usize
+                    .checked_add(extra_size)
+                    .and_then(|n| n.checked_add(strings_len))
+                    .ok_or_else(|| Error::invalid("qcow2: snapshot table entry overflows"))?;
+                let padded = (data_len as u64)
+                    .checked_add(7)
+                    .map(|n| n & !7)
+                    .ok_or_else(|| Error::invalid("qcow2: snapshot table entry overflows"))?;
+                let next = entry_offset
+                    .checked_add(padded)
+                    .ok_or_else(|| Error::invalid("qcow2: snapshot table entry overflows"))?;
+                if next > inner.size() {
+                    return Err(Error::invalid("qcow2: snapshot table extends beyond image"));
+                }
+                let mut strings = vec![0u8; extra_size + strings_len];
+                if !strings.is_empty() {
+                    inner.read_at(entry_offset + 40, &mut strings)?;
+                }
+                let id = String::from_utf8(strings[extra_size..extra_size + id_size].to_vec())
+                    .map_err(|_| Error::invalid("qcow2: snapshot id is not UTF-8"))?;
+                let name = String::from_utf8(
+                    strings[extra_size + id_size..extra_size + id_size + name_size].to_vec(),
+                )
+                .map_err(|_| Error::invalid("qcow2: snapshot name is not UTF-8"))?;
+                if name == wanted || id == wanted {
+                    found = Some((snap_l1_offset, snap_l1_size));
+                    break;
+                }
+                entry_offset = next;
+            }
+            let (snap_l1_offset, snap_l1_size) = found
+                .ok_or_else(|| Error::invalid(format!("qcow2: snapshot '{wanted}' not found")))?;
+            l1_table_offset = snap_l1_offset;
+            l1_size = snap_l1_size;
+            selected_snapshot = true;
         }
         // Parse header extensions (notably the external data file name).
         let mut data_file_name: Option<String> = None;
@@ -318,7 +395,7 @@ impl Qcow2Backend {
                 "qcow2: virtual size exceeds L1 table coverage",
             ));
         }
-        let read_only = inner.read_only();
+        let read_only = inner.read_only() || selected_snapshot;
         Ok(Self {
             inner,
             backing,

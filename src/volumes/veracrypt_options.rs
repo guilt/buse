@@ -23,9 +23,15 @@ pub enum VeraCryptKdf {
     /// PBKDF2-HMAC-SHA512 and PBKDF2-HMAC-SHA256.
     #[default]
     Pbkdf2,
+    /// PBKDF2-HMAC-BLAKE2s (boot iteration schedule on system volumes).
+    Blake2s,
+    /// PBKDF2-HMAC-Whirlpool.
+    Whirlpool,
+    /// PBKDF2-HMAC-Streebog (boot iteration schedule on system volumes).
+    Streebog,
     /// Argon2id.
     Argon2,
-    /// Try PBKDF2 first, then Argon2id.
+    /// Try the supported PBKDF2 PRFs, then Argon2id.
     Auto,
 }
 
@@ -105,11 +111,14 @@ impl VeraCryptOptions {
                     seen_kdf = true;
                     options.kdf = match value.to_ascii_lowercase().as_str() {
                         "pbkdf2" | "sha2" => VeraCryptKdf::Pbkdf2,
+                        "blake2s" | "blake2" => VeraCryptKdf::Blake2s,
+                        "whirlpool" => VeraCryptKdf::Whirlpool,
+                        "streebog" => VeraCryptKdf::Streebog,
                         "argon2" | "argon2id" => VeraCryptKdf::Argon2,
                         "auto" => VeraCryptKdf::Auto,
                         other => {
                             return Err(Error::invalid(format!(
-                                "veracrypt: invalid kdf '{other}' (use pbkdf2, argon2 or auto)"
+                                "veracrypt: invalid kdf '{other}' (use pbkdf2, blake2s, whirlpool, streebog, argon2 or auto)"
                             )))
                         }
                     };
@@ -177,6 +186,9 @@ impl VeraCryptOptions {
                 "kdf={}",
                 match self.kdf {
                     VeraCryptKdf::Pbkdf2 => "pbkdf2",
+                    VeraCryptKdf::Blake2s => "blake2s",
+                    VeraCryptKdf::Whirlpool => "whirlpool",
+                    VeraCryptKdf::Streebog => "streebog",
                     VeraCryptKdf::Argon2 => "argon2",
                     VeraCryptKdf::Auto => "auto",
                 }

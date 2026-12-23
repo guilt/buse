@@ -278,13 +278,13 @@ Rules:
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
 | `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs are read-only |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
-| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry |
+| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes |
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2 SHA-512/SHA-256 (and SHA-256 boot for system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are read-only; `truecrypt` alias |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are writable; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
-| `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below |
+| `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below; `@snapshot` selects an internal snapshot by name or id (read-only) |
 
 Notes:
 
@@ -350,10 +350,10 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 
 | Format | Supported | Rejected / not implemented |
 |---|---|---|
-| VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, parent-name fallback); dynamic allocates 2 MiB blocks | Non-Windows parent locator platforms |
+| VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, parent-name fallback); dynamic allocates 2 MiB blocks | Mac OS alias (`Max `) parent locators |
 | VHDX (`vhdx:`) | Dynamic and differencing read/write for BAT states 0/2/3/6, plus state-7 partial blocks via chunk sector bitmaps | Log replay |
-| qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, external data files, read-only backing-file chains (relative paths, depth 8) | Internal AES encryption, snapshot selection; backing chain and external data files require file-backed images |
-| VMDK (`vmdk:`) | Monolithic/hosted sparse v1, descriptors with FLAT/ZERO/SPARSE extents (monolithicFlat, twoGbMaxExtentFlat, twoGbMaxExtentSparse), stream-optimized compressed (read-only), and differencing parent chains read/write | SESPARSE and VMFS extents |
+| qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, read-only internal snapshot selection (`qcow2@<name-or-id>:<image>`), external data files, read-only backing-file chains (relative paths, depth 8) | Internal AES encryption; backing chain and external data files require file-backed images |
+| VMDK (`vmdk:`) | Monolithic/hosted sparse v1, descriptors with FLAT/VMFS/ZERO/SPARSE extents (monolithicFlat, twoGbMaxExtentFlat, twoGbMaxExtentSparse), stream-optimized compressed (read-only), and differencing parent chains read/write | SESPARSE extents |
 
 CLI image creation supports raw sparse files and fixed VHD. Existing
 qcow2/VMDK/VHDX/dynamic VHD images can be opened and written through their
@@ -488,9 +488,10 @@ buse info 'veracrypt@pim=1:"utf8:system password":(file:system-disk.img)'
 VeraCrypt options use `;` between fields, e.g.
 `veracrypt@pim=123;kdf=auto;hidden=auto;keyfile=/a;keyfile="/b c":...`.
 Quote keyfile paths containing spaces, `:`, `;` or quotes (Windows paths such
-as `keyfile="C:\\keys\\key.bin"`). `kdf=` defaults to `pbkdf2`; use
-`kdf=argon2` for Argon2id volumes or `kdf=auto` to try both PBKDF2 and
-Argon2id.
+as `keyfile="C:\\keys\\key.bin"`). `kdf=` defaults to `pbkdf2` (SHA-512 /
+SHA-256); use `kdf=blake2s`, `kdf=whirlpool` or `kdf=streebog` for those
+PBKDF2 PRFs, `kdf=argon2` for Argon2id volumes, or `kdf=auto` to try the
+supported PBKDF2 PRFs and Argon2id.
 
 Notes:
 
@@ -501,7 +502,8 @@ Notes:
   their metadata/state does not permit safe writes.
 - LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC or
   AES-GCM tags on read and regenerate tags on write; corrupt tags fail with an
-  authentication error. LUKS2 metadata with backup segments from an initialized
+  authentication error. LUKS2 cipher agility includes XTS and CBC modes for
+  Serpent, Twofish, Camellia, ARIA, SM4, Kuznyechik and Cast6. LUKS2 metadata with backup segments from an initialized
   online re-encryption (`online-reencrypt*` requirements) is accepted for the
   active segment; in-progress hotzone/multi-key segments are rejected until
   re-encryption completes or the format is resumed with cryptsetup.
@@ -512,18 +514,21 @@ Notes:
   volume metadata rather than an outer CoreStorage container and is out of
   scope (see the filesystem scope note above).
 - VeraCrypt support covers standard, hidden and system-encrypted volumes:
-  primary and `backup=` headers, PBKDF2-HMAC-SHA512/SHA256 (and the system
-  SHA-256 boot KDF) or Argon2id, PIM 0–65535, keyfiles, the 256-bit XTS
-  ciphers AES, Serpent, Twofish, Camellia and Kuznyechik plus all of
-  VeraCrypt's cipher cascades (for example AES-Twofish-Serpent), and
-  partially encrypted volumes read-only. A system-encrypted image is detected
-  by its header at offset 0x7c00 (the last sector of the 63-sector boot area)
-  and is always exposed read-only; encrypted data begins at the header's
-  encrypted-area start. Hidden-volume write protection is enabled with
-  `protect="<hidden key-spec>"` on an outer standard volume: writes overlapping
-  the hidden volume's data range are rejected while other outer-volume writes
-  remain allowed. `system=` is detected automatically; system volumes have no
-  hidden/backup headers.
+  primary and `backup=` headers, PBKDF2-HMAC-SHA512, SHA-256 (boot schedule
+  for system volumes), BLAKE2s (boot schedule on system volumes), Whirlpool and
+  Streebog, or Argon2id, PIM 0–65535, keyfiles, the 256-bit XTS ciphers AES,
+  Serpent, Twofish, Camellia and Kuznyechik plus all of VeraCrypt's cipher
+  cascades (for example AES-Twofish-Serpent), and partially encrypted volumes
+  (the encrypted prefix is transformed; the plaintext tail is read/written
+  raw). A system-encrypted image is detected by its header at offset 0x7c00
+  (the last sector of the 63-sector boot area); encrypted data begins at the
+  header's encrypted-area start and system/partial volumes can be written
+  (when the data area does not overlap the header). Hidden-volume write
+  protection is enabled with `protect="<hidden key-spec>"` on an outer standard
+  volume: writes overlapping the hidden volume's data range are rejected while
+  other outer-volume writes remain allowed. `system=` is detected
+  automatically; system volumes have no hidden/backup headers (hidden system
+  volumes are not supported).
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
 
@@ -642,7 +647,7 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
-| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system-encrypted images use the boot header at 0x7c00 and are read-only (SHA-256 boot/SHA-512 PBKDF2). For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
+| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system-encrypted images use the boot header at 0x7c00 with PBKDF2 SHA-256/Blake2s boot schedules, SHA-512, Whirlpool or Streebog. qcow2 snapshots are addressed with `qcow2@<name-or-id>:` and are read-only. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | macOS attaches image files; serve the backend with `buse nbd` instead. |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |

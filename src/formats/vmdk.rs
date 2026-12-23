@@ -6,15 +6,15 @@
 //!
 //! * monolithic sparse / hosted sparse extents with a grain directory and
 //!   grain tables (the default produced by `qemu-img create -f vmdk`),
-//! * text descriptors (`# Disk DescriptorFile`) with `FLAT`, `ZERO` and
-//!   `SPARSE` extents (monolithicFlat, twoGbMaxExtentFlat,
+//! * text descriptors (`# Disk DescriptorFile`) with `FLAT`/`VMFS`, `ZERO`
+//!   and `SPARSE` extents (monolithicFlat, twoGbMaxExtentFlat,
 //!   twoGbMaxExtentSparse),
 //! * stream-optimized deflate-compressed sparse images (read-only; marker and
 //!   footer-based grain directories),
 //! * differencing disks with `parentFileNameHint` (unallocated grains read
 //!   from the parent and are seeded from it on write).
 //!
-//! SESPARSE and VMFS extents are rejected with a clear error.
+//! SESPARSE extents are rejected with a clear error.
 
 use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
@@ -246,28 +246,30 @@ impl VmdkBackend {
             let etype = tokens[2].to_ascii_uppercase();
             let kind = match etype.as_str() {
                 "ZERO" => ExtentKind::Zero,
-                "FLAT" => {
-                    let name = tokens
-                        .get(3)
-                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent has no file name"))?;
+                "FLAT" | "VMFS" => {
+                    let name = tokens.get(3).ok_or_else(|| {
+                        Error::invalid(format!("VMDK: {etype} extent has no file name"))
+                    })?;
                     let file_sector = tokens
                         .get(4)
                         .map(|s| s.parse::<u64>())
                         .transpose()
-                        .map_err(|_| Error::invalid("VMDK: invalid FLAT extent offset"))?
+                        .map_err(|_| {
+                            Error::invalid(format!("VMDK: invalid {etype} extent offset"))
+                        })?
                         .unwrap_or(0);
                     let file_path = resolve_extent(base_dir, name);
                     let dev: Arc<dyn BlockDevice> =
                         Arc::new(FileBackend::open(&file_path, inner.read_only())?);
-                    let offset = file_sector
-                        .checked_mul(SECTOR_SIZE)
-                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent offset overflows"))?;
-                    let end = offset
-                        .checked_add(len)
-                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent range overflows"))?;
+                    let offset = file_sector.checked_mul(SECTOR_SIZE).ok_or_else(|| {
+                        Error::invalid(format!("VMDK: {etype} extent offset overflows"))
+                    })?;
+                    let end = offset.checked_add(len).ok_or_else(|| {
+                        Error::invalid(format!("VMDK: {etype} extent range overflows"))
+                    })?;
                     if end > dev.size() {
                         return Err(Error::invalid(format!(
-                            "VMDK: FLAT extent {} exceeds file size",
+                            "VMDK: {etype} extent {} exceeds file size",
                             file_path.display()
                         )));
                     }

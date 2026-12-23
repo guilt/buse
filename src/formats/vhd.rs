@@ -262,6 +262,64 @@ fn normalize_vhd_path(raw: &str) -> String {
     converted
 }
 
+fn percent_decode_url_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let hi = hex(bytes[i + 1])?;
+            let lo = hex(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Decode a `MacX` parent locator: a UTF-8 file URL conforming to RFC 2396,
+/// for example `file:///Users/me/disks/parent%20disk.vhd`.
+fn decode_macx_locator(raw: &[u8]) -> Option<String> {
+    let mut end = raw.len();
+    while end > 0 && raw[end - 1] == 0 {
+        end -= 1;
+    }
+    let text = std::str::from_utf8(&raw[..end]).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = text.strip_prefix("file://") {
+        let (authority, path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash..]),
+            None => (rest, ""),
+        };
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        path
+    } else if let Some(rest) = text.strip_prefix("file:") {
+        rest
+    } else {
+        text
+    };
+    if path.is_empty() {
+        return None;
+    }
+    percent_decode_url_path(path)
+}
+
 fn resolve_parent_path(header: &[u8], inner: &dyn BlockDevice) -> Result<PathBuf> {
     let image_path = inner.path().ok_or_else(|| {
         Error::unsupported(
@@ -294,6 +352,12 @@ fn resolve_parent_path(header: &[u8], inner: &dyn BlockDevice) -> Result<PathBuf
         }
         let mut raw = vec![0u8; data_len];
         inner.read_at(data_offset, &mut raw)?;
+        if code == b"MacX" {
+            if let Some(path) = decode_macx_locator(&raw) {
+                absolute.push(normalize_vhd_path(&path));
+            }
+            continue;
+        }
         let text = normalize_vhd_path(&decode_utf16(&raw, false));
         if text.is_empty() {
             continue;

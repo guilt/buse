@@ -7,6 +7,7 @@
 #![cfg(feature = "crypto")]
 
 use buse::backends::{BackendSpec, DriverKind, MemoryBackend};
+use buse::BlockDevice;
 use std::sync::Arc;
 
 fn fixture(name: &str) -> Arc<MemoryBackend> {
@@ -164,38 +165,40 @@ fn luks2_integrity_hmac_gcm_read_write_and_tamper() {
 }
 
 #[test]
-fn luks2_serpent_xts_cipher_agility() {
+fn luks2_serpent_xts_and_cbc_cipher_agility() {
     let pat = integrity_pattern();
     let size = 3_145_728u64;
-    let name = "luks2-serpent.img";
-    let parsed = BackendSpec::parse(&fixture_spec("luks", "utf8:luks-TEST", name)).unwrap();
-    let ro = parsed.open(true).unwrap();
-    assert_eq!(ro.size(), size);
-    let mut start = vec![0u8; pat.len()];
-    ro.read_at(0, &mut start).unwrap();
-    assert_eq!(start, pat);
-    let mut end = vec![0u8; pat.len()];
-    ro.read_at(size - 65536, &mut end).unwrap();
-    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
-    assert_eq!(end, inverted);
+    for name in ["luks2-serpent.img", "luks2-serpent-cbc.img"] {
+        let parsed = BackendSpec::parse(&fixture_spec("luks", "utf8:luks-TEST", name)).unwrap();
+        let ro = parsed.open(true).unwrap();
+        assert_eq!(ro.size(), size, "{name}");
+        let mut start = vec![0u8; pat.len()];
+        ro.read_at(0, &mut start).unwrap();
+        assert_eq!(start, pat, "{name} start");
+        let mut end = vec![0u8; pat.len()];
+        ro.read_at(size - 65536, &mut end).unwrap();
+        let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+        assert_eq!(end, inverted, "{name} end");
 
-    let member = fixture(name);
-    let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
-    let patch = b"serpent-xts write";
-    rw.write_at(4321, patch).unwrap();
-    let mut got = vec![0u8; patch.len()];
-    rw.read_at(4321, &mut got).unwrap();
-    assert_eq!(got, patch);
-    let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
-    let mut again = vec![0u8; patch.len()];
-    reopened.read_at(4321, &mut again).unwrap();
-    assert_eq!(again, patch);
-    assert!(
-        BackendSpec::parse(&fixture_spec("luks", "utf8:wrong", name))
-            .unwrap()
-            .open(true)
-            .is_err()
-    );
+        let member = fixture(name);
+        let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+        let patch = b"cipher agility write";
+        rw.write_at(4321, patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        rw.read_at(4321, &mut got).unwrap();
+        assert_eq!(got, patch, "{name} write");
+        let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+        let mut again = vec![0u8; patch.len()];
+        reopened.read_at(4321, &mut again).unwrap();
+        assert_eq!(again, patch, "{name} reopened");
+        assert!(
+            BackendSpec::parse(&fixture_spec("luks", "utf8:wrong", name))
+                .unwrap()
+                .open(true)
+                .is_err(),
+            "{name} wrong password"
+        );
+    }
 }
 
 #[test]
@@ -471,35 +474,153 @@ fn veracrypt_unlock_read_write_and_wrong_password() {
     assert!(wrong.is_err(), "wrong VeraCrypt password must fail");
 }
 
+fn veracrypt_system_pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            let mut y = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            y ^= y >> 30;
+            y = y.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            y ^= y >> 27;
+            y = y.wrapping_mul(0x94d0_49bb_1331_11eb);
+            y ^= y >> 31;
+            (y >> 56) as u8
+        })
+        .collect()
+}
+
 #[test]
-fn veracrypt_system_encrypted_volume_is_read_only() {
+fn veracrypt_system_extended_kdfs() {
+    let expected = veracrypt_system_pattern(64 * 1024);
+    for (name, password, kdf) in [
+        ("veracrypt-system-blake2.img", "blake2-TEST", "blake2s"),
+        (
+            "veracrypt-system-whirlpool.img",
+            "whirlpool-TEST",
+            "whirlpool",
+        ),
+        ("veracrypt-system-streebog.img", "streebog-TEST", "streebog"),
+    ] {
+        let spec = format!(
+            "veracrypt@kdf={kdf};pim=1:\"utf8:{password}\":(file:{})",
+            veracrypt_fixture(name)
+        );
+        let parsed = BackendSpec::parse(&spec).unwrap();
+        assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+        let dev = parsed.open(true).unwrap();
+        assert_eq!(dev.size(), expected.len() as u64, "{name}");
+        let mut got = vec![0u8; expected.len()];
+        dev.read_at(0, &mut got).unwrap();
+        assert_eq!(got, expected, "{name}");
+
+        // Auto tries the remaining PBKDF2 PRFs (boot schedule on system volumes).
+        let auto = format!(
+            "veracrypt@kdf=auto;pim=1:\"utf8:{password}\":(file:{})",
+            veracrypt_fixture(name)
+        );
+        let dev = BackendSpec::parse(&auto).unwrap().open(true).unwrap();
+        let mut got = vec![0u8; expected.len()];
+        dev.read_at(0, &mut got).unwrap();
+        assert_eq!(got, expected, "{name} auto");
+    }
+}
+
+#[test]
+fn veracrypt_system_partial_volume_read_write() {
+    let expected = veracrypt_system_pattern(64 * 1024);
+    let spec = format!(
+        "veracrypt@pim=1:\"utf8:partial-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-system-partial.img")
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert!(ro.read_only());
+    assert_eq!(ro.size(), expected.len() as u64);
+    let mut got = vec![0u8; expected.len()];
+    ro.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+
+    let member = fixture("veracrypt-system-partial.img");
+    let options = buse::volumes::VeraCryptOptions::parse("pim=1").unwrap();
+    let rw = buse::volumes::open_veracrypt_with_options(
+        member.clone(),
+        b"partial-TEST",
+        false,
+        &options,
+    )
+    .unwrap();
+    assert!(!rw.read_only());
+    let prefix = b"encrypted prefix write";
+    let tail = b"plaintext tail write";
+    rw.write_at(1234, prefix).unwrap();
+    rw.write_at(40 * 1024, tail).unwrap();
+    let mut buf = vec![0u8; prefix.len()];
+    rw.read_at(1234, &mut buf).unwrap();
+    assert_eq!(buf, prefix);
+    let mut buf = vec![0u8; tail.len()];
+    rw.read_at(40 * 1024, &mut buf).unwrap();
+    assert_eq!(buf, tail);
+    // The unencrypted tail of a partially encrypted volume is written raw.
+    let mut raw = vec![0u8; tail.len()];
+    member.read_at(1024 * 1024 + 40 * 1024, &mut raw).unwrap();
+    assert_eq!(raw, tail);
+
+    let reopened =
+        buse::volumes::open_veracrypt_with_options(member, b"partial-TEST", true, &options)
+            .unwrap();
+    let mut buf = vec![0u8; prefix.len()];
+    reopened.read_at(1234, &mut buf).unwrap();
+    assert_eq!(buf, prefix);
+    let mut buf = vec![0u8; tail.len()];
+    reopened.read_at(40 * 1024, &mut buf).unwrap();
+    assert_eq!(buf, tail);
+}
+
+#[test]
+fn veracrypt_system_encrypted_volume_read_only_and_write() {
     let spec = format!(
         "veracrypt@pim=1:\"utf8:system-TEST\":(file:{})",
         veracrypt_fixture("veracrypt-system.img")
     );
     let parsed = BackendSpec::parse(&spec).unwrap();
     assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
-    // System volumes are exposed read-only (also when opened non-read-only).
-    for ro in [true, false] {
-        let dev = parsed.open(ro).unwrap();
-        assert!(dev.read_only());
-        assert_eq!(dev.size(), 64 * 1024);
-        let mut got = vec![0u8; dev.size() as usize];
-        dev.read_at(0, &mut got).unwrap();
-        let expected: Vec<u8> = (0..got.len())
-            .map(|i| {
-                let mut y = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
-                y ^= y >> 30;
-                y = y.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                y ^= y >> 27;
-                y = y.wrapping_mul(0x94d0_49bb_1331_11eb);
-                y ^= y >> 31;
-                (y >> 56) as u8
-            })
-            .collect();
-        assert_eq!(got, expected);
-        assert!(dev.write_at(0, b"x").is_err());
-    }
+    let expected: Vec<u8> = (0..64 * 1024)
+        .map(|i| {
+            let mut y = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            y ^= y >> 30;
+            y = y.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            y ^= y >> 27;
+            y = y.wrapping_mul(0x94d0_49bb_1331_11eb);
+            y ^= y >> 31;
+            (y >> 56) as u8
+        })
+        .collect();
+    // Read-only open is enforced; a writable open updates the encrypted
+    // system data area through the boot-sector KDF and sector offset.
+    let ro = parsed.open(true).unwrap();
+    assert!(ro.read_only());
+    assert_eq!(ro.size(), 64 * 1024);
+    let mut got = vec![0u8; ro.size() as usize];
+    ro.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    assert!(ro.write_at(0, b"x").is_err());
+
+    let member = fixture("veracrypt-system.img");
+    let options = buse::volumes::VeraCryptOptions::parse("pim=1").unwrap();
+    let rw =
+        buse::volumes::open_veracrypt_with_options(member.clone(), b"system-TEST", false, &options)
+            .unwrap();
+    assert!(!rw.read_only());
+    let patch = b"system volume write";
+    rw.write_at(1234, patch).unwrap();
+    let mut readback = vec![0u8; patch.len()];
+    rw.read_at(1234, &mut readback).unwrap();
+    assert_eq!(readback, patch);
+    let reopened =
+        buse::volumes::open_veracrypt_with_options(member, b"system-TEST", true, &options).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(1234, &mut again).unwrap();
+    assert_eq!(again, patch);
+
     let wrong = BackendSpec::parse(&format!(
         "veracrypt@pim=1:\"utf8:wrong\":(file:{})",
         veracrypt_fixture("veracrypt-system.img")

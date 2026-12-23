@@ -370,21 +370,103 @@ enum Kdf {
     Sha256,
     /// VeraCrypt's pre-boot SHA-256 KDF uses a different iteration formula.
     Sha256Boot,
+    Blake2s,
+    Blake2sBoot,
+    Whirlpool,
+    Streebog,
     Argon2,
 }
 
 fn kdf_order(mode: VeraCryptKdf, system: bool) -> &'static [Kdf] {
     if system {
         match mode {
-            VeraCryptKdf::Pbkdf2 | VeraCryptKdf::Auto => &[Kdf::Sha512, Kdf::Sha256Boot],
+            VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256Boot],
+            VeraCryptKdf::Blake2s => &[Kdf::Blake2sBoot],
+            VeraCryptKdf::Whirlpool => &[Kdf::Whirlpool],
+            VeraCryptKdf::Streebog => &[Kdf::Streebog],
             VeraCryptKdf::Argon2 => &[Kdf::Argon2],
+            VeraCryptKdf::Auto => &[
+                Kdf::Sha512,
+                Kdf::Sha256Boot,
+                Kdf::Blake2sBoot,
+                Kdf::Whirlpool,
+                Kdf::Streebog,
+            ],
         }
     } else {
         match mode {
             VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256],
+            VeraCryptKdf::Blake2s => &[Kdf::Blake2s],
+            VeraCryptKdf::Whirlpool => &[Kdf::Whirlpool],
+            VeraCryptKdf::Streebog => &[Kdf::Streebog],
             VeraCryptKdf::Argon2 => &[Kdf::Argon2],
-            VeraCryptKdf::Auto => &[Kdf::Sha512, Kdf::Sha256, Kdf::Argon2],
+            VeraCryptKdf::Auto => &[
+                Kdf::Sha512,
+                Kdf::Sha256,
+                Kdf::Blake2s,
+                Kdf::Whirlpool,
+                Kdf::Streebog,
+                Kdf::Argon2,
+            ],
         }
+    }
+}
+
+fn boot_iterations(pim: u32) -> Result<u32> {
+    if pim == 0 {
+        Ok(200_000)
+    } else {
+        pim.checked_mul(2048)
+            .ok_or_else(|| Error::invalid("veracrypt: PIM is too large"))
+    }
+}
+
+fn pbkdf2_blake2s(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    use blake2::{Blake2s256, Digest};
+    const BLOCK: usize = 64;
+    fn mac(ipad: &[u8; BLOCK], opad: &[u8; BLOCK], data: &[u8]) -> [u8; 32] {
+        let mut inner = Blake2s256::new();
+        inner.update(ipad);
+        inner.update(data);
+        let digest = inner.finalize();
+        let mut outer = Blake2s256::new();
+        outer.update(opad);
+        outer.update(digest);
+        outer.finalize().into()
+    }
+    let mut key = [0u8; BLOCK];
+    if password.len() > BLOCK {
+        let digest = Blake2s256::digest(password);
+        key[..32].copy_from_slice(&digest);
+    } else {
+        key[..password.len()].copy_from_slice(password);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut salted = Vec::with_capacity(salt.len() + 4);
+    salted.extend_from_slice(salt);
+    salted.extend_from_slice(&0u32.to_be_bytes());
+    let mut block = 1u32;
+    let mut done = 0usize;
+    while done < out.len() {
+        let last = salted.len();
+        salted[last - 4..].copy_from_slice(&block.to_be_bytes());
+        let mut u = mac(&ipad, &opad, &salted);
+        let mut t = u;
+        for _ in 1..iterations.max(1) {
+            u = mac(&ipad, &opad, &u);
+            for i in 0..32 {
+                t[i] ^= u[i];
+            }
+        }
+        let take = (out.len() - done).min(32);
+        out[done..done + take].copy_from_slice(&t[..take]);
+        done += take;
+        block = block.wrapping_add(1);
     }
 }
 
@@ -405,13 +487,19 @@ fn derive_header_key(
             pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
         }
         Kdf::Sha256Boot => {
-            let iterations = if pim == 0 {
-                200_000u32
-            } else {
-                pim.checked_mul(2048)
-                    .ok_or_else(|| Error::invalid("veracrypt: PIM is too large"))?
-            };
-            pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
+            pbkdf2_hmac::<Sha256>(password, salt, boot_iterations(pim)?, out);
+        }
+        Kdf::Blake2s => {
+            pbkdf2_blake2s(password, salt, pbkdf2_iterations(pim)?, out);
+        }
+        Kdf::Blake2sBoot => {
+            pbkdf2_blake2s(password, salt, boot_iterations(pim)?, out);
+        }
+        Kdf::Whirlpool => {
+            pbkdf2_hmac::<whirlpool::Whirlpool>(password, salt, pbkdf2_iterations(pim)?, out);
+        }
+        Kdf::Streebog => {
+            pbkdf2_hmac::<streebog::Streebog512>(password, salt, pbkdf2_iterations(pim)?, out);
         }
         Kdf::Argon2 => {
             let (time_cost, memory_cost) = argon2_params(pim);
@@ -650,6 +738,9 @@ fn parse_header(
         "veracrypt: wrong password/keyfiles/PIM or unsupported header (kdf={}, hidden={}, pim={})",
         match options.kdf {
             VeraCryptKdf::Pbkdf2 => "pbkdf2",
+            VeraCryptKdf::Blake2s => "blake2s",
+            VeraCryptKdf::Whirlpool => "whirlpool",
+            VeraCryptKdf::Streebog => "streebog",
             VeraCryptKdf::Argon2 => "argon2",
             VeraCryptKdf::Auto => "auto",
         },
@@ -697,17 +788,19 @@ impl VeraCryptVolume {
     }
 
     fn write_unit(&self, unit: u64, buf: &mut [u8; 512]) -> Result<()> {
-        let index = self
-            .base_unit
-            .checked_add(unit)
-            .ok_or_else(|| Error::invalid("veracrypt: sector index overflows"))?;
-        self.cipher.encrypt_sector(buf, index);
+        let relative = unit
+            .checked_mul(512)
+            .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?;
+        if relative < self.encrypted_len {
+            let index = self
+                .base_unit
+                .checked_add(unit)
+                .ok_or_else(|| Error::invalid("veracrypt: sector index overflows"))?;
+            self.cipher.encrypt_sector(buf, index);
+        }
         let off = self
             .data_offset
-            .checked_add(
-                unit.checked_mul(512)
-                    .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?,
-            )
+            .checked_add(relative)
             .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?;
         self.inner.write_at(off, buf)
     }
@@ -844,7 +937,8 @@ pub(crate) fn open_with_options(
         None
     };
     let cipher = build_algorithm_cipher(header.algorithm, &header.data_key)?;
-    let read_only = read_only || member.read_only() || header.system || header.partial;
+    let header_overlap = header.partial && !header.system && header.data_offset < HEADER_GROUP_SIZE;
+    let read_only = read_only || member.read_only() || header_overlap;
     let base_unit = header.data_offset / 512;
     Ok(Arc::new(VeraCryptVolume {
         inner: member,
@@ -863,6 +957,21 @@ pub(crate) fn open_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blake2s_pbkdf2_matches_hmac_vector() {
+        let mut out = [0u8; 32];
+        pbkdf2_blake2s(b"password", b"salt", 1, &mut out);
+        assert_eq!(
+            out.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "ed939d6f351dddb69f591aa693d75eccaab7c8f587384d8ed882d42fe8076474"
+        );
+        pbkdf2_blake2s(b"password", b"salt", 2, &mut out);
+        assert_eq!(
+            out.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "7b88e65e6e95a118bc995f681a391cbd7b46e0cf9750a81100f613add62d84be"
+        );
+    }
 
     #[test]
     fn keyfile_pool_matches_veracrypt_crc_rotation() {

@@ -55,6 +55,11 @@ enum Mode {
     Xts(Xts, Iv),
     /// Another 128-bit block cipher in XTS mode (LUKS2 cipher agility).
     XtsDynamic(Box<dyn DynamicXts>, Iv),
+    /// Another 128-bit block cipher in CBC mode (plain/plain64 or ESSIV-SHA256).
+    CbcDynamic {
+        key: Box<dyn DynamicBlock>,
+        iv: DynamicCbcIv,
+    },
     /// AES-CBC with the IV from the number alone.
     CbcPlain(AesKey, Iv),
     /// AES-CBC with the IV encrypted under a hash of the key.
@@ -134,6 +139,75 @@ fn parse_dynamic_xts(cipher: &str, key: &[u8]) -> Result<Option<Box<dyn DynamicX
     Ok(xts)
 }
 
+trait DynamicBlock: Send + Sync {
+    fn encrypt_block(&self, block: &mut [u8; 16]);
+    fn decrypt_block(&self, block: &mut [u8; 16]);
+}
+
+struct BlockCipherImpl<C> {
+    cipher: C,
+}
+
+impl<C> DynamicBlock for BlockCipherImpl<C>
+where
+    C: cipher::BlockSizeUser<BlockSize = cipher::consts::U16>
+        + cipher::block::BlockCipherEncrypt
+        + cipher::block::BlockCipherDecrypt
+        + Send
+        + Sync,
+{
+    fn encrypt_block(&self, block: &mut [u8; 16]) {
+        match <&mut cipher::Block<C>>::try_from(block) {
+            Ok(b) => cipher::block::BlockCipherEncrypt::encrypt_block(&self.cipher, b),
+            Err(_) => {}
+        }
+    }
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        match <&mut cipher::Block<C>>::try_from(block) {
+            Ok(b) => cipher::block::BlockCipherDecrypt::decrypt_block(&self.cipher, b),
+            Err(_) => {}
+        }
+    }
+}
+
+fn make_dynamic_block<C>(key: &[u8]) -> Option<Box<dyn DynamicBlock>>
+where
+    C: cipher::KeyInit
+        + cipher::BlockSizeUser<BlockSize = cipher::consts::U16>
+        + cipher::block::BlockCipherEncrypt
+        + cipher::block::BlockCipherDecrypt
+        + Send
+        + Sync
+        + 'static,
+{
+    Some(Box::new(BlockCipherImpl {
+        cipher: C::new_from_slice(key).ok()?,
+    }))
+}
+
+fn parse_dynamic_block(cipher: &str, key: &[u8]) -> Result<Option<Box<dyn DynamicBlock>>> {
+    let block = match (cipher, key.len()) {
+        ("serpent", 16 | 24 | 32) => make_dynamic_block::<serpent::Serpent>(key),
+        ("twofish", 16 | 24 | 32) => make_dynamic_block::<twofish::Twofish>(key),
+        ("camellia", 16) => make_dynamic_block::<camellia::Camellia128>(key),
+        ("camellia", 24) => make_dynamic_block::<camellia::Camellia192>(key),
+        ("camellia", 32) => make_dynamic_block::<camellia::Camellia256>(key),
+        ("aria", 16) => make_dynamic_block::<aria::Aria128>(key),
+        ("aria", 24) => make_dynamic_block::<aria::Aria192>(key),
+        ("aria", 32) => make_dynamic_block::<aria::Aria256>(key),
+        ("sm4", 16) => make_dynamic_block::<sm4::Sm4>(key),
+        ("kuznyechik", 32) => make_dynamic_block::<kuznyechik::Kuznyechik>(key),
+        ("cast6", 16 | 24 | 32) => make_dynamic_block::<cast6::Cast6>(key),
+        _ => None,
+    };
+    Ok(block)
+}
+
+enum DynamicCbcIv {
+    Plain(Iv),
+    Essiv(Box<dyn DynamicBlock>),
+}
+
 impl SectorCipher {
     /// The cipher `spec` names (`aes-xts-plain64`, `aes-cbc-essiv:sha256`,
     /// ...) keyed with `key`. Another cipher, mode, IV or key size is
@@ -155,6 +229,20 @@ impl SectorCipher {
                         kind,
                     )));
                 }
+            }
+            if mode == "cbc" {
+                let key_cipher = parse_dynamic_block(cipher, key)?.ok_or_else(unsupported)?;
+                let iv = if let Some(kind) = iv_kind {
+                    DynamicCbcIv::Plain(kind)
+                } else if iv == "essiv:sha256" {
+                    let digest = Sha256::digest(key);
+                    DynamicCbcIv::Essiv(
+                        parse_dynamic_block(cipher, &digest)?.ok_or_else(unsupported)?,
+                    )
+                } else {
+                    return Err(unsupported());
+                };
+                return Ok(Self(Mode::CbcDynamic { key: key_cipher, iv }));
             }
             return Err(unsupported());
         }
@@ -205,6 +293,16 @@ impl SectorCipher {
         match &self.0 {
             Mode::Xts(xts, iv) => xts.decrypt_sector(iv.apply(number), data),
             Mode::XtsDynamic(xts, iv) => xts.decrypt(tweak_of(iv.apply(number)), data),
+            Mode::CbcDynamic { key, iv } => {
+                let mut block = tweak_of(match iv {
+                    DynamicCbcIv::Plain(kind) => kind.apply(number),
+                    DynamicCbcIv::Essiv(_) => number,
+                });
+                if let DynamicCbcIv::Essiv(cipher) = iv {
+                    cipher.encrypt_block(&mut block);
+                }
+                cbc_dynamic_decrypt(key.as_ref(), block, data);
+            }
             Mode::CbcPlain(key, iv) => {
                 cbc_decrypt(key, tweak_of(iv.apply(number)), data);
             }
@@ -235,6 +333,16 @@ impl SectorCipher {
         match &self.0 {
             Mode::Xts(xts, iv) => xts.encrypt_with_tweak(tweak_of(iv.apply(number)), data),
             Mode::XtsDynamic(xts, iv) => xts.encrypt(tweak_of(iv.apply(number)), data),
+            Mode::CbcDynamic { key, iv } => {
+                let mut block = tweak_of(match iv {
+                    DynamicCbcIv::Plain(kind) => kind.apply(number),
+                    DynamicCbcIv::Essiv(_) => number,
+                });
+                if let DynamicCbcIv::Essiv(cipher) = iv {
+                    cipher.encrypt_block(&mut block);
+                }
+                cbc_dynamic_encrypt(key.as_ref(), block, data);
+            }
             Mode::CbcPlain(key, iv) => cbc_encrypt(key, tweak_of(iv.apply(number)), data),
             Mode::CbcEssiv { key, iv } => {
                 let mut block = tweak_of(number);
@@ -355,6 +463,30 @@ impl Iv {
             Self::Plain64 => number,
             Self::Plain32 => number & 0xFFFF_FFFF,
         }
+    }
+}
+
+fn cbc_dynamic_decrypt(key: &dyn DynamicBlock, iv: [u8; 16], data: &mut [u8]) {
+    let mut previous = iv;
+    for block in data.as_chunks_mut::<16>().0.iter_mut() {
+        let mut cipher_block = [0u8; 16];
+        cipher_block.copy_from_slice(block);
+        key.decrypt_block(block);
+        for (b, p) in block.iter_mut().zip(&previous) {
+            *b ^= *p;
+        }
+        previous = cipher_block;
+    }
+}
+
+fn cbc_dynamic_encrypt(key: &dyn DynamicBlock, iv: [u8; 16], data: &mut [u8]) {
+    let mut previous = iv;
+    for block in data.as_chunks_mut::<16>().0.iter_mut() {
+        for (b, p) in block.iter_mut().zip(&previous) {
+            *b ^= *p;
+        }
+        key.encrypt_block(block);
+        previous.copy_from_slice(block);
     }
 }
 
