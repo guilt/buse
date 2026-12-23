@@ -29,6 +29,10 @@ COMMANDS:
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
         Serve a backend over NBD (default listen: 127.0.0.1:10809).
 
+    iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only]
+        Serve a backend over iSCSI (iscsi feature; default listen:
+        127.0.0.1:3260, default target: iqn.2026-12.guilt.buse:disk).
+
     attach <backend> [--read-only] [--export NAME]
         Attach a backend as an OS block volume:
           Linux   -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)

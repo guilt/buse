@@ -316,7 +316,7 @@ fn cli_help_version_create_make_vhd_and_info() {
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
     for needle in [
-        "create", "info", "nbd", "attach", "ciphers", "parts", "gpt@N",
+        "create", "info", "nbd", "iscsi", "attach", "ciphers", "parts", "gpt@N",
     ] {
         assert!(help.contains(needle), "help missing {needle}: {help}");
     }
@@ -367,6 +367,67 @@ fn cli_help_version_create_make_vhd_and_info() {
     assert!(info.contains("size: 4096 bytes"), "{info}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "iscsi")]
+struct ChildGuard(std::process::Child);
+
+#[cfg(feature = "iscsi")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(feature = "iscsi")]
+#[test]
+fn cli_iscsi_serves_backend_read_write() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let target = "iqn.2026-12.guilt.buse:disk";
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args(["iscsi", "mem:1M", "--listen", &addr])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(&addr).is_ok() {
+            break;
+        }
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = guard.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("buse iscsi exited early ({status}): {stderr}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "buse iscsi did not listen on {addr}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut client = iscsi_target::IscsiClient::connect(&addr).unwrap();
+    client
+        .login("iqn.2026-12.guilt.buse:cli-test", target)
+        .unwrap();
+    let data: Vec<u8> = (0..1024).map(|i| (i * 37 + 0x5a) as u8).collect();
+    let response = client.send_write(2, &data).unwrap();
+    assert_eq!(response.version_or_reserved & 0xff, 0, "WRITE(10) failed");
+    let (response, read) = client.send_read(2, 2).unwrap();
+    assert_eq!(response.version_or_reserved & 0xff, 0, "READ(10) failed");
+    assert_eq!(read, data);
 }
 
 #[test]

@@ -94,6 +94,7 @@ flowchart TB
 | `buse make-vhd <raw> [out.vhd]` | Wrap a raw image in a fixed VHD for Windows attach. |
 | `buse info <backend>` | Show size, block size, and read-only state. |
 | `buse nbd <backend> [options]` | Serve a backend over NBD. |
+| `buse iscsi <backend> [options]` | Serve a backend over iSCSI (`iscsi` feature). |
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
 | `buse list` | List attached volumes using OS tooling. |

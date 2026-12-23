@@ -163,6 +163,31 @@ Serves any backend over NBD.
 | `--export NAME` | `buse` | NBD export name. |
 | `--read-only`, `--readonly` | off | Reject writes and advertise the export read-only. |
 
+### `iscsi`
+
+```text
+buse iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only]
+```
+
+Serves any backend as an iSCSI target (`iscsi` feature). One LUN (LUN 0) is
+exposed with 512-byte blocks. The target is meant for loopback or trusted
+networks: there is no CHAP or ACL configuration.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--listen ADDR` (alias `--bind`) | `127.0.0.1:3260` | TCP listen address. |
+| `--target IQN` | `iqn.2026-12.guilt.buse:disk` | iSCSI target IQN. |
+| `--log-file PATH` | — | Append debug logs to a file (`BUSE_ISCSI_LOG=1` enables debug logging, to stderr when `--log-file` is omitted). |
+| `--read-only`, `--readonly` | off | Reject writes and expose a read-only LUN. |
+
+```sh
+buse iscsi 'raid1:(file:a.img),(file:b.img)' \
+  --listen 127.0.0.1:3260 --target iqn.2026-12.guilt.buse:disk
+```
+
+The internal `buse __iscsi-serve` helper used by Windows `attach` shares the
+same target implementation.
+
 ### `attach`
 
 ```text
@@ -668,6 +693,21 @@ Apple Virtualization.framework guest storage via
 `VZNetworkBlockDeviceStorageDeviceAttachment` (`nbd://127.0.0.1:10809/array`
 with matching export name, macOS 14+). Apple's attachment is a guest-VM block
 device only; it does not create a host `/dev/diskN`.
+
+### iSCSI
+
+With the `iscsi` feature, `buse iscsi <backend>` serves any backend as an
+iSCSI target over TCP (`--listen`, default `127.0.0.1:3260`; `--target`,
+default `iqn.2026-12.guilt.buse:disk`; `--log-file`; `--read-only`):
+
+```sh
+buse iscsi 'raid1:(file:a.img),(file:b.img)' \
+  --listen 127.0.0.1:3260 --target iqn.2026-12.guilt.buse:disk
+```
+
+It exposes a single 512-byte-block LUN (LUN 0) with no CHAP/ACL configuration,
+intended for loopback or trusted networks. Windows `buse attach` uses the
+internal `__iscsi-serve` helper with the same target implementation.
 
 ## 8. Troubleshooting
 

@@ -51,6 +51,11 @@ All notable changes to `buse` are documented here. The format follows
   Serpent-CBC, LVM thin/snapshot PVs, md active reshape, VeraCrypt system,
   partial and extended-KDF volumes).
 
+- Public `buse iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH]
+  [--read-only]` command (requires the `iscsi` feature), exposing any backend
+  as an iSCSI target like `buse nbd`. The internal `__iscsi-serve` helper used
+  by Windows attach remains available.
+
 ### Documentation
 - Documented Apple Virtualization.framework guest NBD storage
   (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+), which consumes

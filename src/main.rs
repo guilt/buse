@@ -24,6 +24,10 @@ COMMANDS:
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
         Serve a backend over NBD (default listen: 127.0.0.1:10809).
 
+    iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only]
+        Serve a backend over iSCSI (iscsi feature; default listen:
+        127.0.0.1:3260, default target: iqn.2026-12.guilt.buse:disk).
+
     attach <backend> [--read-only] [--export NAME]
         Attach a backend as an OS block volume:
           Linux   -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)
@@ -294,39 +298,61 @@ fn cmd_detach(args: &[String]) -> buse::Result<()> {
 }
 
 #[cfg(feature = "iscsi")]
-fn cmd_iscsi_serve(args: &[String]) -> buse::Result<()> {
+fn cmd_iscsi(args: &[String], internal: bool) -> buse::Result<()> {
+    let command = if internal { "__iscsi-serve" } else { "iscsi" };
     let mut spec_str: Option<String> = None;
-    let mut bind = String::from("127.0.0.1:3260");
-    let mut target_name: Option<String> = None;
+    let mut listen = String::from("127.0.0.1:3260");
+    let mut target_name = String::from("iqn.2026-12.guilt.buse:disk");
     let mut log_file: Option<String> = None;
     let mut read_only = false;
+    let set_spec = |value: String, spec_str: &mut Option<String>| -> buse::Result<()> {
+        if spec_str.replace(value).is_some() {
+            return Err(buse::Error::invalid(format!(
+                "{command}: takes exactly one backend"
+            )));
+        }
+        Ok(())
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--spec" => {
-                spec_str = Some(need_arg(args, &mut i, "--spec")?);
+                let value = need_arg(args, &mut i, "--spec")?;
+                set_spec(value, &mut spec_str)?;
             }
-            "--bind" => bind = need_arg(args, &mut i, "--bind")?,
-            "--target" => target_name = Some(need_arg(args, &mut i, "--target")?),
+            "--listen" => listen = need_arg(args, &mut i, "--listen")?,
+            "--bind" => listen = need_arg(args, &mut i, "--bind")?,
+            "--target" => target_name = need_arg(args, &mut i, "--target")?,
             "--log-file" => log_file = Some(need_arg(args, &mut i, "--log-file")?),
-            "--read-only" => read_only = true,
-            other => {
-                return Err(buse::Error::invalid(format!(
-                    "__iscsi-serve: unknown argument '{other}'"
-                )))
+            "--read-only" | "--readonly" => read_only = true,
+            s if s.starts_with("--spec=") => {
+                set_spec(s["--spec=".len()..].to_string(), &mut spec_str)?;
             }
+            s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
+            s if s.starts_with("--bind=") => listen = s["--bind=".len()..].to_string(),
+            s if s.starts_with("--target=") => target_name = s["--target=".len()..].to_string(),
+            s if s.starts_with("--log-file=") => {
+                log_file = Some(s["--log-file=".len()..].to_string());
+            }
+            s if s.starts_with('-') => {
+                return Err(buse::Error::invalid(format!(
+                    "{command}: unknown option '{s}'"
+                )));
+            }
+            s => set_spec(s.to_string(), &mut spec_str)?,
         }
         i += 1;
     }
     let spec_str =
-        spec_str.ok_or_else(|| buse::Error::invalid("__iscsi-serve requires --spec <backend>"))?;
-    let target_name =
-        target_name.ok_or_else(|| buse::Error::invalid("__iscsi-serve requires --target <iqn>"))?;
+        spec_str.ok_or_else(|| buse::Error::invalid(format!("{command}: missing <backend>")))?;
     let spec = buse::backends::BackendSpec::parse(&spec_str)?;
     let dev = spec.open(read_only)?;
+    if !internal {
+        println!("serving {spec_str} as iSCSI target '{target_name}' on {listen}");
+    }
     buse::iscsi::serve_with_log(
         dev,
-        &bind,
+        &listen,
         &target_name,
         log_file.as_deref().map(std::path::Path::new),
     )
@@ -410,10 +436,16 @@ fn run(args: &[String]) -> buse::Result<()> {
         "make-vhd" => cmd_make_vhd(&args[1..]),
         "info" => cmd_info(&args[1..]),
         "nbd" => cmd_nbd(&args[1..]),
+        #[cfg(feature = "iscsi")]
+        "iscsi" => cmd_iscsi(&args[1..], false),
+        #[cfg(not(feature = "iscsi"))]
+        "iscsi" => Err(buse::Error::unsupported(
+            "compiled without the 'iscsi' feature (rebuild with --features iscsi)",
+        )),
         "attach" => cmd_attach(&args[1..]),
         "detach" => cmd_detach(&args[1..]),
         #[cfg(feature = "iscsi")]
-        "__iscsi-serve" => cmd_iscsi_serve(&args[1..]),
+        "__iscsi-serve" => cmd_iscsi(&args[1..], true),
         "list" | "ls" => cmd_list(),
         "ciphers" => cmd_ciphers(),
         "parts" => cmd_parts(&args[1..]),

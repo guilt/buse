@@ -165,8 +165,8 @@ impl IscsiClient {
         }
 
         if csg == flags::CSG_LOGIN_OP_NEG {
-            params.push_str("HeaderDigest=CRC32C,None\0");
-            params.push_str("DataDigest=CRC32C,None\0");
+            params.push_str("HeaderDigest=None,CRC32C\0");
+            params.push_str("DataDigest=None,CRC32C\0");
             params.push_str("MaxRecvDataSegmentLength=8192\0");
             params.push_str("MaxBurstLength=262144\0");
             params.push_str("FirstBurstLength=65536\0");
