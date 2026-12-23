@@ -125,15 +125,15 @@ command and option.
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored or RAID1 logical volume across physical volumes |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1 or RAID5/6 logical volume across physical volumes |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
 | `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature) |
-| `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume (`crypto` feature) |
+| `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
-| `veracrypt:"KEY-SPEC":(image)` | Unlock a standard VeraCrypt volume (`crypto` feature) |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `keyfile=`) |
 
 Wrap a nested driver in parentheses:
 
@@ -165,7 +165,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 | VHDX | Dynamic and differencing read/write, including state-7 partial blocks |
 | qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots, external data files, and read-only backing-file chains |
 | VMDK | Monolithic/hosted sparse v1, flat/split descriptors, stream-optimized (read-only), and differencing read/write |
-| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1 LVs, and arbitrary `slice` |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1/RAID5/RAID6 LVs, and arbitrary `slice` |
 
 ## Encryption
 
@@ -193,14 +193,17 @@ export LUKS_KEY="my passphrase"
 buse info 'luks:env:LUKS_KEY:(file:disk.img)'
 buse parts 'luks:env:LUKS_KEY:(file:disk.img)'
 
-# BitLocker (password or 48-digit recovery password)
+# BitLocker (password/recovery, clear key, startup key or Elephant diffuser)
 buse info 'bitlocker:"utf8:123456-...":(file:windows.img)'
+buse info 'bitlocker:hex:<64-hex-char-startup-key>:(file:windows.img)'
 
 # Apple CoreStorage / FileVault 2
 buse info 'filevault:"utf8:my password":(file:mac.img)'
 
-# VeraCrypt standard volume (PBKDF2 SHA-512/SHA-256, PIM 0, single XTS cipher)
+# VeraCrypt standard/hidden volume (PBKDF2 or Argon2id, PIM, keyfiles, cascades)
 buse info 'veracrypt:env:VC_KEY:(file:volume.hc)'
+buse info 'veracrypt@pim=123;kdf=argon2:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
 ```
 
 Linux md arrays can be assembled directly from their members:

@@ -2,16 +2,18 @@
 //!
 //! Supports standard LVM2 labels (`LABELONE` in the first four sectors), the
 //! PV header UUID/data/metadata locations, the MDA metadata area, and linear,
-//! striped (`type = "striped"`, any `stripe_count`) or mirrored
-//! (`type = "mirror"` with linear/striped mirror images) logical volumes
-//! across one or more physical volumes. Thin/snapshot/RAID LVs are rejected
-//! with a clear unsupported error.
+//! striped (`type = "striped"`, any `stripe_count`), mirrored/RAID1
+//! (`type = "mirror"` / `"raid1"` with linear/striped images) or RAID5/RAID6
+//! (`type = "raid5"` / `"raid6"`, using LVM's default left-symmetric and
+//! rotating-zero-restart layouts) logical volumes across one or more physical
+//! volumes. Thin and snapshot LVs are rejected with a clear unsupported
+//! error.
 
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const LVM_LABEL: &[u8; 8] = b"LABELONE";
 const LVM2_TYPE: &[u8; 8] = b"LVM2 001";
@@ -25,6 +27,7 @@ pub struct LvmDevice {
     members: Vec<Arc<dyn BlockDevice>>,
     size: u64,
     read_only: bool,
+    io_lock: Mutex<()>,
 }
 
 struct Stripe {
@@ -84,43 +87,249 @@ impl StripeSet {
     }
 }
 
+enum SegmentKind {
+    /// One entry for linear/striped segments, or one per mirror image.
+    Mirrors(Vec<StripeSet>),
+    Raid56 {
+        level: u8,
+        layout: u8,
+        ddf_layout: bool,
+        chunk_sectors: u64,
+        data_disks: usize,
+        /// One StripeSet per array member (the `rimage_*` data images).
+        members: Vec<StripeSet>,
+    },
+}
+
 struct Segment {
     start: u64,
     len: u64,
-    /// One entry for linear/striped segments, or one per mirror image.
-    mirrors: Vec<StripeSet>,
+    kind: SegmentKind,
 }
 
 impl Segment {
     fn read_within(&self, within: u64, out: &mut [u8]) -> Result<()> {
-        let mut last_err = None;
-        for set in &self.mirrors {
-            match set.read_within(within, out) {
-                Ok(()) => return Ok(()),
-                Err(e) => last_err = Some(e),
+        match &self.kind {
+            SegmentKind::Mirrors(mirrors) => {
+                let mut last_err = None;
+                for set in mirrors {
+                    match set.read_within(within, out) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| Error::invalid("lvm: mirror has no readable image")))
             }
+            SegmentKind::Raid56 { .. } => self.read_raid56(within, out),
         }
-        Err(last_err.unwrap_or_else(|| Error::invalid("lvm: mirror has no readable image")))
     }
 
     fn write_within(&self, within: u64, buf: &[u8]) -> Result<()> {
-        let mut wrote = false;
-        let mut last_err = None;
-        for set in &self.mirrors {
-            match set.write_within(within, buf) {
-                Ok(()) => wrote = true,
-                Err(e) => last_err = Some(e),
+        match &self.kind {
+            SegmentKind::Mirrors(mirrors) => {
+                let mut wrote = false;
+                let mut last_err = None;
+                for set in mirrors {
+                    match set.write_within(within, buf) {
+                        Ok(()) => wrote = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+                if wrote {
+                    Ok(())
+                } else {
+                    Err(Error::invalid("lvm: mirror has no writable image"))
+                }
             }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        if wrote {
-            Ok(())
-        } else {
-            Err(Error::invalid("lvm: mirror has no writable image"))
+            SegmentKind::Raid56 { .. } => self.write_raid56(within, buf),
         }
     }
+
+    fn raid56_map(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
+        let SegmentKind::Raid56 {
+            level,
+            layout,
+            chunk_sectors,
+            data_disks,
+            members,
+            ..
+        } = &self.kind
+        else {
+            return Err(Error::invalid("lvm: not a RAID5/6 segment"));
+        };
+        let n = members.len();
+        let data_disks = *data_disks;
+        let chunk = sector / *chunk_sectors;
+        let within = sector % *chunk_sectors;
+        let s_mod = (chunk / data_disks as u64 % n as u64) as usize;
+        let dd0 = (chunk % data_disks as u64) as usize;
+        let (pd_idx, qd_idx, dd_idx) = if *level == 5 {
+            let pd = if *layout == 2 {
+                data_disks - s_mod
+            } else {
+                s_mod
+            };
+            let dd = if *layout == 2 {
+                (pd + 1 + dd0) % n
+            } else if dd0 >= pd {
+                dd0 + 1
+            } else {
+                dd0
+            };
+            (pd, 0, dd)
+        } else {
+            // LVM's default RAID6 layout is dm-raid's `raid6_zr`
+            // (ALGORITHM_ROTATING_ZERO_RESTART), whose data/parity placement
+            // matches md layout 1 (right-asymmetric) with DDF Q parity.
+            let pd = s_mod;
+            let mut qd = pd + 1;
+            let dd = if pd == n - 1 {
+                qd = 0;
+                dd0 + 1
+            } else if dd0 >= pd {
+                dd0 + 2
+            } else {
+                dd0
+            };
+            (pd, qd, dd)
+        };
+        let stripe = chunk / data_disks as u64;
+        let member_sector = stripe
+            .checked_mul(*chunk_sectors)
+            .and_then(|v| v.checked_add(within))
+            .ok_or_else(|| Error::invalid("lvm: RAID5/6 member sector overflows"))?;
+        Ok((dd_idx, pd_idx, qd_idx, member_sector))
+    }
+
+    fn read_raid56_sector(&self, sector: u64) -> Result<[u8; SECTOR_SIZE as usize]> {
+        let (dd_idx, _, _, member_sector) = self.raid56_map(sector)?;
+        let SegmentKind::Raid56 { members, .. } = &self.kind else {
+            return Err(Error::invalid("lvm: not a RAID5/6 segment"));
+        };
+        let mut out = [0u8; SECTOR_SIZE as usize];
+        members[dd_idx].read_within(member_sector * SECTOR_SIZE, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_raid56(&self, within: u64, mut out: &mut [u8]) -> Result<()> {
+        let mut pos = within;
+        while !out.is_empty() {
+            let sector = pos / SECTOR_SIZE;
+            let off = (pos % SECTOR_SIZE) as usize;
+            let n = (SECTOR_SIZE as usize - off).min(out.len());
+            let sec = self.read_raid56_sector(sector)?;
+            out[..n].copy_from_slice(&sec[off..off + n]);
+            pos += n as u64;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    fn write_raid56_sector(&self, sector: u64, data: &[u8; SECTOR_SIZE as usize]) -> Result<()> {
+        let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(sector)?;
+        let SegmentKind::Raid56 {
+            level,
+            ddf_layout,
+            members,
+            ..
+        } = &self.kind
+        else {
+            return Err(Error::invalid("lvm: not a RAID5/6 segment"));
+        };
+        let mut old = [0u8; SECTOR_SIZE as usize];
+        members[dd_idx].read_within(member_sector * SECTOR_SIZE, &mut old)?;
+        let mut delta = [0u8; SECTOR_SIZE as usize];
+        for i in 0..SECTOR_SIZE as usize {
+            delta[i] = old[i] ^ data[i];
+        }
+        members[dd_idx].write_within(member_sector * SECTOR_SIZE, data)?;
+        let mut parity = [0u8; SECTOR_SIZE as usize];
+        members[pd_idx].read_within(member_sector * SECTOR_SIZE, &mut parity)?;
+        for i in 0..SECTOR_SIZE as usize {
+            parity[i] ^= delta[i];
+        }
+        members[pd_idx].write_within(member_sector * SECTOR_SIZE, &parity)?;
+        if *level == 6 {
+            let coeff = if *ddf_layout {
+                gf_pow_two(dd_idx)
+            } else {
+                self.raid6_coeff(dd_idx, pd_idx, qd_idx)
+            };
+            let mut q = [0u8; SECTOR_SIZE as usize];
+            members[qd_idx].read_within(member_sector * SECTOR_SIZE, &mut q)?;
+            for i in 0..SECTOR_SIZE as usize {
+                q[i] ^= gf_mul(delta[i], coeff);
+            }
+            members[qd_idx].write_within(member_sector * SECTOR_SIZE, &q)?;
+        }
+        Ok(())
+    }
+
+    fn raid6_coeff(&self, dd_idx: usize, pd_idx: usize, qd_idx: usize) -> u8 {
+        let SegmentKind::Raid56 { members, .. } = &self.kind else {
+            return 0;
+        };
+        let n = members.len();
+        let d0 = if qd_idx == n - 1 { 0 } else { qd_idx + 1 };
+        let mut disk = d0;
+        let mut slot = 0usize;
+        for _ in 0..n {
+            if disk == pd_idx || disk == qd_idx {
+                // skip parity disks
+            } else if disk == dd_idx {
+                return gf_pow_two(slot);
+            } else {
+                slot += 1;
+            }
+            disk = (disk + 1) % n;
+        }
+        0
+    }
+
+    fn write_raid56(&self, within: u64, mut input: &[u8]) -> Result<()> {
+        let mut pos = within;
+        while !input.is_empty() {
+            let sector = pos / SECTOR_SIZE;
+            let off = (pos % SECTOR_SIZE) as usize;
+            let n = (SECTOR_SIZE as usize - off).min(input.len());
+            let mut sec = [0u8; SECTOR_SIZE as usize];
+            if off != 0 || n != SECTOR_SIZE as usize {
+                sec = self.read_raid56_sector(sector)?;
+            }
+            sec[off..off + n].copy_from_slice(&input[..n]);
+            self.write_raid56_sector(sector, &sec)?;
+            pos += n as u64;
+            input = &input[n..];
+        }
+        Ok(())
+    }
+}
+
+fn gf_pow_two(exponent: usize) -> u8 {
+    let mut value = 1u8;
+    for _ in 0..exponent {
+        value = gf_mul(value, 2);
+    }
+    value
+}
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        let high = a & 0x80;
+        a <<= 1;
+        if high != 0 {
+            a ^= 0x1d;
+        }
+        b >>= 1;
+    }
+    product
 }
 
 #[derive(Debug, Clone)]
@@ -682,7 +891,7 @@ fn parse_lv_segments(
                 segments.push(Segment {
                     start,
                     len,
-                    mirrors: vec![set],
+                    kind: SegmentKind::Mirrors(vec![set]),
                 });
             }
             "mirror" | "raid1" => {
@@ -751,22 +960,127 @@ fn parse_lv_segments(
                     let expected_start = sub_start_extent
                         .checked_mul(extent_bytes)
                         .ok_or_else(|| Error::invalid("lvm: mirror image start overflows"))?;
-                    if sub.start != expected_start || sub.len != len || sub.mirrors.len() != 1 {
+                    if sub.start != expected_start || sub.len != len {
                         return Err(Error::unsupported(format!(
                             "lvm: {segment_type} image '{sub_name}' does not match the {segment_type} segment"
                         )));
                     }
-                    sets.push(sub.mirrors.into_iter().next().expect("checked length"));
+                    let SegmentKind::Mirrors(mut sub_sets) = sub.kind else {
+                        return Err(Error::unsupported(format!(
+                            "lvm: {segment_type} image '{sub_name}' must be linear or striped"
+                        )));
+                    };
+                    if sub_sets.len() != 1 {
+                        return Err(Error::unsupported(format!(
+                            "lvm: {segment_type} image '{sub_name}' has multiple segments"
+                        )));
+                    }
+                    sets.push(sub_sets.remove(0));
                 }
                 segments.push(Segment {
                     start,
                     len,
-                    mirrors: sets,
+                    kind: SegmentKind::Mirrors(sets),
+                });
+            }
+            "raid5" | "raid6" => {
+                let level = if segment_type == "raid5" { 5u8 } else { 6u8 };
+                let parity_disks = if level == 5 { 1usize } else { 2usize };
+                let count = parse_u64(seg, "device_count")?;
+                let count_usize = usize::try_from(count)
+                    .map_err(|_| Error::invalid("lvm: raid device_count is too large"))?;
+                if count_usize <= parity_disks {
+                    return Err(Error::invalid(format!(
+                        "lvm: {segment_type} device_count {count} is too small"
+                    )));
+                }
+                let data_disks = count_usize - parity_disks;
+                let chunk_sectors = parse_u64(seg, "stripe_size").map_err(|_| {
+                    Error::invalid(format!("lvm: {segment_type} segment has no stripe_size"))
+                })?;
+                if chunk_sectors == 0 || !chunk_sectors.is_power_of_two() {
+                    return Err(Error::invalid(format!(
+                        "lvm: invalid {segment_type} stripe_size {chunk_sectors}"
+                    )));
+                }
+                let entries = array(seg, "raids").ok_or_else(|| {
+                    Error::invalid(format!("lvm: {segment_type} segment has no raids array"))
+                })?;
+                let expected = count_usize
+                    .checked_mul(2)
+                    .ok_or_else(|| Error::invalid("lvm: raids array length overflows"))?;
+                if entries.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "lvm: device_count {count} does not match {} raids entries",
+                        entries.len()
+                    )));
+                }
+                if !len.is_multiple_of(data_disks as u64) {
+                    return Err(Error::invalid(format!(
+                        "lvm: {segment_type} segment length is not a multiple of {data_disks} data disks"
+                    )));
+                }
+                let expected_member_len = len / data_disks as u64;
+                let mut members = Vec::with_capacity(count_usize);
+                for i in 0..count_usize {
+                    let sub_name = &entries[i * 2 + 1];
+                    let sub_entries = lv_block(vg_entries, sub_name).ok_or_else(|| {
+                        Error::invalid(format!(
+                            "lvm: {segment_type} references unknown logical volume '{sub_name}'"
+                        ))
+                    })?;
+                    let sub_segments = parse_lv_segments(
+                        sub_entries,
+                        vg_entries,
+                        extent_bytes,
+                        pv_map,
+                        pv_devices,
+                        depth + 1,
+                    )?;
+                    if sub_segments.len() != 1 {
+                        return Err(Error::unsupported(format!(
+                            "lvm: {segment_type} image '{sub_name}' must have a single segment"
+                        )));
+                    }
+                    let sub = sub_segments.into_iter().next().expect("checked length");
+                    if sub.start != 0 || sub.len != expected_member_len {
+                        return Err(Error::unsupported(format!(
+                            "lvm: {segment_type} image '{sub_name}' does not match the {segment_type} segment geometry"
+                        )));
+                    }
+                    let SegmentKind::Mirrors(mut sets) = sub.kind else {
+                        return Err(Error::unsupported(format!(
+                            "lvm: nested RAID image '{sub_name}' is not supported"
+                        )));
+                    };
+                    if sets.len() != 1 {
+                        return Err(Error::unsupported(format!(
+                            "lvm: {segment_type} image '{sub_name}' must be a linear or striped sub-LV"
+                        )));
+                    }
+                    members.push(sets.remove(0));
+                }
+                let (layout, ddf_layout) = if level == 5 {
+                    (2u8, false)
+                } else {
+                    (1u8, true)
+                };
+                segments.push(Segment {
+                    start,
+                    len,
+                    kind: SegmentKind::Raid56 {
+                        level,
+                        layout,
+                        ddf_layout,
+                        chunk_sectors,
+                        data_disks,
+                        members,
+                    },
                 });
             }
             other => {
                 return Err(Error::unsupported(format!(
-                    "lvm: unsupported segment type '{other}' (only linear, striped, mirror and raid1 LVs are supported)"
+                    "lvm: unsupported segment type '{other}' (only linear, striped, mirror, raid1 and raid5/raid6 LVs are supported)"
                 )));
             }
         }
@@ -934,6 +1248,7 @@ impl LvmDevice {
             members,
             size,
             read_only,
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -962,6 +1277,10 @@ impl BlockDevice for LvmDevice {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         check_bounds(self.size, offset, buf.len() as u64)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.io_lock.lock().expect("lvm lock poisoned");
         let mut done = 0usize;
         while done < buf.len() {
             let pos = offset + done as u64;
@@ -978,6 +1297,10 @@ impl BlockDevice for LvmDevice {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.io_lock.lock().expect("lvm lock poisoned");
         let mut done = 0usize;
         while done < buf.len() {
             let pos = offset + done as u64;

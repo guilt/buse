@@ -208,11 +208,122 @@ pub(crate) fn open_luks(
     Ok(Arc::new(AtlasVolume::read_only(payload, "luks")))
 }
 
+fn parse_bek_key(bytes: &[u8]) -> Option<[u8; 32]> {
+    fn u16_le(bytes: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+    }
+    fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+    // BEK files are a 48-byte metadata header followed by metadata entries.
+    if bytes.len() < 56 {
+        return None;
+    }
+    let metadata_size = u32_le(bytes, 0)? as usize;
+    if u32_le(bytes, 4)? != 1 || u32_le(bytes, 8)? != 48 {
+        return None;
+    }
+    let total = metadata_size.max(48).min(bytes.len());
+    let mut pos = 48usize;
+    while pos + 8 <= total {
+        let size = u16_le(bytes, pos)? as usize;
+        if size < 8 || pos + size > total {
+            break;
+        }
+        let kind = u16_le(bytes, pos + 2)?;
+        let value_type = u16_le(bytes, pos + 4)?;
+        let data = bytes.get(pos + 8..pos + size)?;
+        if (kind == 0x0006 || value_type == 0x0009) && data.len() >= 24 {
+            let mut ppos = 24usize;
+            while ppos + 8 <= data.len() {
+                let psize = u16_le(data, ppos)? as usize;
+                if psize < 8 || ppos + psize > data.len() {
+                    break;
+                }
+                let pvalue = u16_le(data, ppos + 4)?;
+                let pdata = data.get(ppos + 8..ppos + psize)?;
+                if pvalue == 0x0001 && pdata.len() >= 4 {
+                    let key = &pdata[4..];
+                    if key.len() == 32 {
+                        return key.try_into().ok();
+                    }
+                }
+                ppos += psize;
+            }
+        }
+        pos += size;
+    }
+    None
+}
+
+fn open_bitlocker_external(
+    member: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    let io = Arc::new(DeviceIo::new(member.clone()));
+    let writable = !read_only && !member.read_only();
+    if writable {
+        let target: Arc<dyn BlockTarget> = io.clone();
+        let volume = atlas_bitlocker::bitlocker::open_writable(target)
+            .map_err(|e| map_atlas("bitlocker", e))?;
+        match volume.unlock_target_with_external_key(key) {
+            Ok(payload) => return Ok(Arc::new(AtlasVolume::writable(payload, "bitlocker"))),
+            Err(e) if is_read_only(&e) => {}
+            Err(e) => return Err(map_atlas("bitlocker", e)),
+        }
+    }
+    let source: Arc<dyn BlockSource> = io;
+    let volume = atlas_bitlocker::bitlocker::open(source).map_err(|e| map_atlas("bitlocker", e))?;
+    let payload = volume
+        .unlock_source_with_external_key(key)
+        .map_err(|e| map_atlas("bitlocker", e))?;
+    Ok(Arc::new(AtlasVolume::read_only(payload, "bitlocker")))
+}
+
 pub(crate) fn open_bitlocker(
     member: Arc<dyn BlockDevice>,
     key: &[u8],
     read_only: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
+    if let Some(bek_key) = parse_bek_key(key) {
+        return open_bitlocker_external(member, &bek_key, read_only);
+    }
+    if key.len() == 32 {
+        if let Ok(secret) = std::str::from_utf8(key) {
+            let io = Arc::new(DeviceIo::new(member.clone()));
+            let writable = !read_only && !member.read_only();
+            let mut last_error = None;
+            if writable {
+                let target: Arc<dyn BlockTarget> = io.clone();
+                let volume = atlas_bitlocker::bitlocker::open_writable(target)
+                    .map_err(|e| map_atlas("bitlocker", e))?;
+                match volume.unlock_target(secret) {
+                    Ok(payload) => {
+                        return Ok(Arc::new(AtlasVolume::writable(payload, "bitlocker")))
+                    }
+                    Err(e) if is_read_only(&e) => {}
+                    Err(e) => last_error = Some(e),
+                }
+            }
+            if last_error.is_none() {
+                let source: Arc<dyn BlockSource> = io;
+                let volume = atlas_bitlocker::bitlocker::open(source)
+                    .map_err(|e| map_atlas("bitlocker", e))?;
+                match volume.unlock_source(secret) {
+                    Ok(payload) => {
+                        return Ok(Arc::new(AtlasVolume::read_only(payload, "bitlocker")))
+                    }
+                    Err(e) => last_error = Some(e),
+                }
+            }
+            if last_error.is_some() {
+                return open_bitlocker_external(member, key, read_only);
+            }
+        } else {
+            return open_bitlocker_external(member, key, read_only);
+        }
+    }
     let secret = secret_utf8("bitlocker", key)?;
     let io = Arc::new(DeviceIo::new(member.clone()));
     let writable = !read_only && !member.read_only();

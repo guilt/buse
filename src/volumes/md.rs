@@ -5,7 +5,8 @@
 //! linear, RAID-0, RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 (near, far,
 //! offset and far-sets layouts); writes to parity levels update parity in place. Missing members are
 //! tolerated for RAID-1/4/5/6/10 when the remaining members can still serve
-//! or reconstruct the data.
+//! or reconstruct the data. Clustered-array metadata is accepted for
+//! single-host access (no cluster locking).
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
@@ -21,8 +22,6 @@ const MD_SUPER_BYTES: usize = 4096;
 
 const FEATURE_RESHAPE_ACTIVE: u32 = 1 << 2;
 const FEATURE_NEW_OFFSET: u32 = 1 << 6;
-const FEATURE_CLUSTERED: u32 = 1 << 8;
-const FEATURE_JOURNAL: u32 = 1 << 9;
 
 fn le_u16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
@@ -130,12 +129,6 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
             "md: active array reshape is not supported",
         ));
     }
-    if feature_map & FEATURE_CLUSTERED != 0 {
-        return Err(Error::unsupported("md: clustered arrays are not supported"));
-    }
-    if feature_map & FEATURE_JOURNAL != 0 {
-        return Err(Error::unsupported("md: journal arrays are not supported"));
-    }
     let new_offset = le_u32(&buf[124..128]) as i32;
     if feature_map & FEATURE_NEW_OFFSET != 0 && new_offset != 0 {
         return Err(Error::unsupported(
@@ -159,23 +152,27 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
         )));
     }
     let role_raw = le_u16(&buf[256 + dev_number * 2..258 + dev_number * 2]);
-    if role_raw >= ROLE_MAX {
-        let kind = match role_raw {
-            ROLE_SPARE => "spare",
-            ROLE_FAULTY => "faulty",
-            ROLE_JOURNAL => "journal",
-            _ => "inactive",
-        };
-        return Err(Error::invalid(format!(
-            "md: member is a {kind} device, not an active array member"
-        )));
-    }
-    let role = role_raw as usize;
-    if role >= raid_disks {
-        return Err(Error::invalid(format!(
-            "md: member role {role} is outside raid_disks {raid_disks}"
-        )));
-    }
+    let role = if role_raw == ROLE_JOURNAL {
+        usize::MAX
+    } else {
+        if role_raw >= ROLE_MAX {
+            let kind = match role_raw {
+                ROLE_SPARE => "spare",
+                ROLE_FAULTY => "faulty",
+                _ => "inactive",
+            };
+            return Err(Error::invalid(format!(
+                "md: member is a {kind} device, not an active array member"
+            )));
+        }
+        let role = role_raw as usize;
+        if role >= raid_disks {
+            return Err(Error::invalid(format!(
+                "md: member role {role} is outside raid_disks {raid_disks}"
+            )));
+        }
+        role
+    };
 
     let size = le_u64(&buf[80..88]);
     let data_offset_sectors = le_u64(&buf[128..136]);
@@ -400,6 +397,11 @@ impl MdDevice {
         let mut infos = Vec::with_capacity(members.len());
         for (idx, dev) in members.iter().enumerate() {
             let sb = find_superblock(&**dev)?;
+            if sb.role == usize::MAX {
+                // Write-intent journal member: the data mapping does not
+                // depend on it. Journal replay is not implemented here.
+                continue;
+            }
             let dev_sectors = dev.size() / SECTOR;
             let end = sb
                 .data_offset_sectors
@@ -412,6 +414,11 @@ impl MdDevice {
                 )));
             }
             infos.push((idx, sb));
+        }
+        if infos.is_empty() {
+            return Err(Error::invalid(
+                "md: at least one active data member is required",
+            ));
         }
         let first = infos[0].1.clone();
         for (idx, sb) in &infos[1..] {

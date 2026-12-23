@@ -404,6 +404,150 @@ fn canary_lvm_raid1_lv() {
     }
 }
 
+fn lv_pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i.wrapping_mul(31).wrapping_add((i >> 8).wrapping_mul(7)) & 0xff) as u8)
+        .collect()
+}
+
+#[test]
+fn canary_lvm_raid5_and_raid6_lvs() {
+    // Native LVM2 RAID5 (3 devices, 2 MiB LV) and RAID6 (5 devices, 3 MiB LV)
+    // logical volumes created with `lvcreate --type raid5/raid6` on 6 MiB
+    // loop devices (1 MiB extents, 64 KiB stripes). The deterministic pattern
+    // was written through /dev/vgfix5/r5 and /dev/vgfix6/r6.
+    let r5_names = ["lvm-raid5-a.pv", "lvm-raid5-b.pv", "lvm-raid5-c.pv"];
+    let r5_devs: Vec<Arc<dyn BlockDevice>> =
+        r5_names.iter().map(|n| mem(fixture_bytes(n))).collect();
+    let r5 = LvmDevice::open(r5_devs.clone(), "vgfix5/r5").unwrap();
+    assert_eq!(r5.size(), 2 * 1024 * 1024);
+    let expected5 = lv_pattern(2 * 1024 * 1024);
+    let mut got5 = vec![0u8; expected5.len()];
+    r5.read_at(0, &mut got5).unwrap();
+    assert_eq!(got5, expected5, "RAID5 canary read");
+
+    // Partial-sector overwrite crossing several stripes; check data and the
+    // XOR-zero parity invariant on the raw member images afterwards.
+    let patch5: Vec<u8> = (0..70_000).map(|i| ((i * 13) ^ 0x5a) as u8).collect();
+    r5.write_at(40_000, &patch5).unwrap();
+    let mut got5 = vec![0u8; patch5.len()];
+    r5.read_at(40_000, &mut got5).unwrap();
+    assert_eq!(got5, patch5);
+    // rimage data begins at PE 1 (offset 2 MiB) in each 6 MiB PV.
+    let data_at = 2 * 1024 * 1024usize;
+    for off in (0..1024 * 1024).step_by(512) {
+        let mut parity = [0u8; 512];
+        for dev in &r5_devs {
+            let mut sec = [0u8; 512];
+            dev.read_at((data_at + off) as u64, &mut sec).unwrap();
+            for i in 0..512 {
+                parity[i] ^= sec[i];
+            }
+        }
+        assert!(
+            parity.iter().all(|&b| b == 0),
+            "RAID5 parity mismatch at member offset {off}"
+        );
+    }
+
+    let r6_names = [
+        "lvm-raid6-a.pv",
+        "lvm-raid6-b.pv",
+        "lvm-raid6-c.pv",
+        "lvm-raid6-d.pv",
+        "lvm-raid6-e.pv",
+    ];
+    let r6_devs: Vec<Arc<dyn BlockDevice>> =
+        r6_names.iter().map(|n| mem(fixture_bytes(n))).collect();
+    let r6 = LvmDevice::open(r6_devs.clone(), "vgfix6/r6").unwrap();
+    assert_eq!(r6.size(), 3 * 1024 * 1024);
+    let mut expected6 = lv_pattern(3 * 1024 * 1024);
+    let mut got6 = vec![0u8; expected6.len()];
+    r6.read_at(0, &mut got6).unwrap();
+    assert_eq!(got6, expected6, "RAID6 canary read");
+
+    fn gf_pow_two(mut exp: usize) -> u8 {
+        let mut v = 1u8;
+        while exp > 0 {
+            v = gf_mul(v, 2);
+            exp -= 1;
+        }
+        v
+    }
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1d;
+            }
+            b >>= 1;
+        }
+        p
+    }
+    let check_r6_parity = |model: &[u8]| {
+        let data_at = 2 * 1024 * 1024u64;
+        let chunks = model.len() / 512;
+        for logical in 0..chunks as u64 {
+            let chunk = logical / 128;
+            let within = logical % 128;
+            let stripe = chunk / 3;
+            let dd0 = (chunk % 3) as usize;
+            let pd = (stripe % 5) as usize;
+            let qd = (pd + 1) % 5;
+            let dd = if pd == 4 {
+                dd0 + 1
+            } else if dd0 >= pd {
+                dd0 + 2
+            } else {
+                dd0
+            };
+            let member_sector = stripe * 128 + within;
+            let mut sectors = [[0u8; 512]; 5];
+            for (role, sec) in sectors.iter_mut().enumerate() {
+                r6_devs[role]
+                    .read_at(data_at + (member_sector * 512), sec)
+                    .unwrap();
+            }
+            let expected_data = &model[logical as usize * 512..(logical as usize + 1) * 512];
+            assert_eq!(&sectors[dd], expected_data, "RAID6 raw data role {dd}");
+            let mut p = [0u8; 512];
+            let mut q = [0u8; 512];
+            for (role, sec) in sectors.iter().enumerate() {
+                if role == pd || role == qd {
+                    continue;
+                }
+                let coeff = gf_pow_two(role);
+                for i in 0..512 {
+                    p[i] ^= sec[i];
+                    q[i] ^= gf_mul(sec[i], coeff);
+                }
+            }
+            assert_eq!(
+                sectors[pd], p,
+                "RAID6 P mismatch at logical sector {logical}"
+            );
+            assert_eq!(
+                sectors[qd], q,
+                "RAID6 Q mismatch at logical sector {logical}"
+            );
+        }
+    };
+    check_r6_parity(&expected6);
+
+    let patch6: Vec<u8> = (0..50_000).map(|i| ((i * 17) ^ 0xa5) as u8).collect();
+    r6.write_at(100_000, &patch6).unwrap();
+    expected6[100_000..150_000].copy_from_slice(&patch6);
+    let mut got6 = vec![0u8; patch6.len()];
+    r6.read_at(100_000, &mut got6).unwrap();
+    assert_eq!(got6, patch6);
+    check_r6_parity(&expected6);
+}
+
 #[test]
 fn cli_parts_canaries() {
     for (name, expected) in [

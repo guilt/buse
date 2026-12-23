@@ -18,11 +18,13 @@ mod slice;
 mod unlock;
 #[cfg(feature = "crypto")]
 mod veracrypt;
+mod veracrypt_options;
 mod vtoc;
 
 pub use lvm::LvmDevice;
 pub use md::MdDevice;
 pub use slice::SliceDevice;
+pub use veracrypt_options::{VeraCryptBackup, VeraCryptHidden, VeraCryptKdf, VeraCryptOptions};
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
@@ -230,8 +232,8 @@ pub fn open_filevault(
     unlock::open_filevault(dev, key, read_only)
 }
 
-/// Unlock a standard VeraCrypt volume (PBKDF2 SHA-512/SHA-256, PIM 0,
-/// single 256-bit XTS cipher).
+/// Unlock a VeraCrypt standard or hidden volume with default options
+/// (PBKDF2 SHA-512/SHA-256, PIM 0, single XTS cipher, no keyfiles).
 #[cfg(feature = "crypto")]
 pub fn open_veracrypt(
     dev: Arc<dyn BlockDevice>,
@@ -239,6 +241,18 @@ pub fn open_veracrypt(
     read_only: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
     veracrypt::open(dev, key, read_only)
+}
+
+/// Unlock a VeraCrypt volume with explicit PIM, KDF, hidden-volume and
+/// keyfile options.
+#[cfg(feature = "crypto")]
+pub fn open_veracrypt_with_options(
+    dev: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+    options: &VeraCryptOptions,
+) -> Result<Arc<dyn BlockDevice>> {
+    veracrypt::open_with_options(dev, key, read_only, options)
 }
 
 pub(crate) fn le_u16(b: &[u8]) -> u16 {

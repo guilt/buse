@@ -276,13 +276,13 @@ Rules:
 | `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
 | `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
-| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored or RAID1 logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror and RAID1 images across one or more PVs |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1 or RAID5/6 logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images and RAID5/6 with parity across one or more PVs |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10 |
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
-| `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password or 48-digit recovery password |
+| `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
-| `veracrypt:"KEY-SPEC":(image)` | Standard VeraCrypt volume | `crypto` feature; PBKDF2 SHA-512/SHA-256, PIM 0, single AES/Serpent/Twofish/Camellia/Kuznyechik XTS; `truecrypt` alias |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard or hidden VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `keyfile=` (repeatable); PBKDF2 SHA-512/SHA-256, Argon2id, keyfiles, single XTS ciphers and cascades; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below |
 
@@ -380,7 +380,7 @@ format drivers.
   striped or mirrored logical volumes (`stripe_count >= 1`, `stripe_size`
   chunk rotation across PVs, or mirror images across PVs).
 
-Not implemented: Sun extended VTOC features, LVM thin, snapshot or RAID LVs.
+Not implemented: Sun extended VTOC features, LVM thin and snapshot LVs. LVM RAID5/RAID6 use the default LVM layouts (left-symmetric / rotating-zero-restart).
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and
 filesystem-level encryption (including APFS-native encryption and FileVault on
@@ -454,18 +454,34 @@ buse info 'luks:env:LUKS_KEY:(file:disk.img)'
 buse parts 'luks:env:LUKS_KEY:(file:disk.img)'   # parse a GPT inside LUKS
 buse nbd 'luks:env:LUKS_KEY:(file:disk.img)' --export unlocked
 
-# BitLocker: password or 48-digit recovery password
+# BitLocker: password/recovery, clear key, startup key or Elephant diffuser
 buse info 'bitlocker:"utf8:my password":(file:windows.img)'
 buse info 'bitlocker:"utf8:123456-123456-...":(file:windows.img)'
+buse info 'bitlocker:hex:<64-hex-char-startup-key>:(file:windows.img)'
+buse info 'bitlocker:file:startup.bek:(file:windows.img)'
 
 # Apple CoreStorage / FileVault 2: passphrase or recovery key
 buse info 'filevault:"utf8:my password":(file:mac.img)'
 buse info 'filevault:env:FV_KEY:(file:mac.img)'
 
-# VeraCrypt standard volume (default PIM 0, PBKDF2 SHA-512/SHA-256, single XTS cipher)
+# VeraCrypt standard or hidden volume (password selects the hidden header)
 buse info 'veracrypt:"utf8:my password":(file:volume.hc)'
 buse parts 'veracrypt:env:VC_KEY:(file:volume.hc)'
+
+# Nonzero PIM, keyfiles, Argon2id and an explicit hidden-volume header
+buse info 'veracrypt@pim=123:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@keyfile=/path/key.bin:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@kdf=argon2;pim=12:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@hidden=hidden:"utf8:hidden password":(file:volume.hc)'
+buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
 ```
+
+VeraCrypt options use `;` between fields, e.g.
+`veracrypt@pim=123;kdf=auto;hidden=auto;keyfile=/a;keyfile="/b c":...`.
+Quote keyfile paths containing spaces, `:`, `;` or quotes (Windows paths such
+as `keyfile="C:\\keys\\key.bin"`). `kdf=` defaults to `pbkdf2`; use
+`kdf=argon2` for Argon2id volumes or `kdf=auto` to try both PBKDF2 and
+Argon2id.
 
 Notes:
 
@@ -480,11 +496,13 @@ Notes:
   era format). Modern APFS-native FileVault encryption is stored inside APFS
   volume metadata rather than an outer CoreStorage container and is out of
   scope (see the filesystem scope note above).
-- VeraCrypt support covers standard (non-system, non-hidden) volumes using
-  PBKDF2-HMAC-SHA512 or PBKDF2-HMAC-SHA256, PIM 0, and a single 256-bit XTS
-  cipher (AES, Serpent, Twofish, Camellia or Kuznyechik). Hidden/system
-  volumes, keyfiles, nonzero PIM, Argon2id headers, and cipher cascades are
-  rejected with a clear error.
+- VeraCrypt support covers standard and hidden volumes using primary headers,
+  PBKDF2-HMAC-SHA512/SHA256 or Argon2id, PIM 0–65535, keyfiles, and the
+  256-bit XTS ciphers AES, Serpent, Twofish, Camellia and Kuznyechik plus all
+  of VeraCrypt's cipher cascades (for example AES-Twofish-Serpent).
+  System-encrypted VeraCrypt volumes and hidden-volume write protection
+  (mounting the outer volume read-only while protecting the hidden volume) are
+  rejected or not enforced. Backup headers can be selected with `backup=`.
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
 
@@ -498,7 +516,11 @@ RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
 subset of their members when the remaining members can reconstruct the data:
 RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
 RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
-Reshape, journal and clustered metadata are rejected with a clear error.
+Clustered-array metadata is accepted for single-host access, and arrays with
+write-intent-journal metadata are assembled from their data members (the
+journal member is skipped; journal replay is not implemented). Active reshape
+metadata, spare/faulty members and unknown layouts are rejected with a clear
+error.
 
 ```sh
 # Inspect and serve a three-disk RAID-5 array
@@ -592,11 +614,11 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
 | `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
-| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror or RAID1 LV (thin/snapshot/RAID5/6 LVs are rejected). |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1 or RAID5/6 LV (thin/snapshot LVs are rejected). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
-| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, only standard volumes with PBKDF2 SHA-512/SHA-256, PIM 0 and a single XTS cipher are supported. |
+| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=` and `keyfile=` options and remember that PBKDF2 is the default KDF. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | macOS attaches image files; serve the backend with `buse nbd` instead. |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |

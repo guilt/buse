@@ -538,7 +538,13 @@ impl BackendSpec {
                                 volumes::open_filevault(member, &key, read_only)?
                             }
                             DriverKind::VeraCrypt => {
-                                volumes::open_veracrypt(member, &key, read_only)?
+                                let options = match d.selector.as_deref() {
+                                    Some(spec) => volumes::VeraCryptOptions::parse(spec)?,
+                                    None => volumes::VeraCryptOptions::default(),
+                                };
+                                volumes::open_veracrypt_with_options(
+                                    member, &key, read_only, &options,
+                                )?
                             }
                             _ => unreachable!(),
                         }
@@ -654,7 +660,11 @@ impl fmt::Display for DriverSpec {
             return Ok(());
         }
         if self.kind.is_keyed_volume() {
-            write!(f, "{}:", self.kind.name())?;
+            write!(f, "{}", self.kind.name())?;
+            if let Some(selector) = &self.selector {
+                write!(f, "@{selector}")?;
+            }
+            write!(f, ":")?;
             if let Some(key) = &self.key {
                 write!(f, "{}:", quote_always(&key.to_string()))?;
             }
@@ -943,12 +953,23 @@ impl<'a> SpecParser<'a> {
             }));
         }
         if kind.is_keyed_volume() {
-            if param_str.is_some() {
-                return Err(Error::invalid(format!(
-                    "{}: does not accept an @parameter",
-                    kind.name()
-                )));
-            }
+            let selector = if kind == DriverKind::VeraCrypt {
+                match param_str {
+                    Some(raw) if raw.trim().is_empty() => {
+                        return Err(Error::invalid("veracrypt: empty @options parameter"))
+                    }
+                    Some(raw) => crate::volumes::VeraCryptOptions::parse(raw)?.canonical(),
+                    None => None,
+                }
+            } else {
+                if param_str.is_some() {
+                    return Err(Error::invalid(format!(
+                        "{}: does not accept an @parameter",
+                        kind.name()
+                    )));
+                }
+                None
+            };
             let key = self.parse_key_spec(kind)?;
             let member = self.parse_member(kind, depth)?;
             self.skip_ws();
@@ -961,7 +982,7 @@ impl<'a> SpecParser<'a> {
             return Ok(BackendSpec::Driver(DriverSpec {
                 kind,
                 param: None,
-                selector: None,
+                selector,
                 cipher: None,
                 key: Some(key),
                 members: vec![member],
@@ -1267,11 +1288,22 @@ impl<'a> SpecParser<'a> {
     /// Find the first `:` before a `,` or `)` at the current level.
     fn find_colon(&self) -> Option<usize> {
         let mut scan = self.pos;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
         while let Some(c) = self.input[scan..].chars().next() {
-            if c == ',' || c == ')' {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == ',' || c == ')' {
                 return None;
-            }
-            if c == ':' {
+            } else if c == ':' {
                 return Some(scan);
             }
             scan += c.len_utf8();

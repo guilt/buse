@@ -355,6 +355,59 @@ fn md_raid4_raid5_raid6_roundtrip_and_parity() {
 }
 
 #[test]
+fn md_clustered_feature_metadata() {
+    let mut first_dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(1, true).unwrap());
+    for role in 0..2usize {
+        let m = make_member(Meta::V12, role, role as u16, 1, 0, 2, 0, 16);
+        let mut bytes = vec![0u8; m.size() as usize];
+        m.read_at(0, &mut bytes).unwrap();
+        bytes[4096 + 8..4096 + 12].copy_from_slice(&(1u32 << 8).to_le_bytes());
+        let sb = &mut bytes[4096..8192];
+        checksum_v1(sb, 2);
+        let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(bytes, false));
+        if role == 0 {
+            first_dev = dev;
+            continue;
+        }
+        let md = MdDevice::assemble(vec![first_dev.clone(), dev]).unwrap();
+        let data = pattern(0xC1, 16 * 512);
+        md.write_at(0, &data).unwrap();
+        let mut got = vec![0u8; data.len()];
+        md.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+    }
+}
+
+#[test]
+fn md_journal_member_metadata() {
+    let mut devs: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    let (base, members) = build_array(Meta::V12, 1, 0, 2, 0, 16);
+    let data = pattern(0x71, 16 * 512);
+    base.write_at(0, &data).unwrap();
+    for m in members.iter().take(2) {
+        let m = m.clone();
+        let mut bytes = vec![0u8; m.size() as usize];
+        m.read_at(0, &mut bytes).unwrap();
+        bytes[4096 + 8..4096 + 12].copy_from_slice(&(1u32 << 9).to_le_bytes());
+        checksum_v1(&mut bytes[4096..8192], 2);
+        devs.push(Arc::new(MemoryBackend::from_bytes(bytes, false)));
+    }
+    // Journal member: role 0xfffd, same array UUID, feature JOURNAL set.
+    let j = make_member(Meta::V12, 0, 0xfffd, 1, 0, 2, 0, 16);
+    let mut jb = vec![0u8; j.size() as usize];
+    j.read_at(0, &mut jb).unwrap();
+    jb[4096 + 8..4096 + 12].copy_from_slice(&(1u32 << 9).to_le_bytes());
+    jb[4096 + 16..4096 + 32].copy_from_slice(&[0xAB; 16]);
+    jb[4096 + 256..4096 + 258].copy_from_slice(&0xfffdu16.to_le_bytes());
+    checksum_v1(&mut jb[4096..8192], 2);
+    devs.push(Arc::new(MemoryBackend::from_bytes(jb, false)));
+    let md = MdDevice::assemble(devs).unwrap();
+    let mut got = vec![0u8; data.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+}
+
+#[test]
 fn md_raid10_near_roundtrip_and_degraded() {
     // 4-disk classic RAID10 and 3-disk RAID1E both use near=2 (layout 0x102).
     for raid_disks in [4usize, 3] {

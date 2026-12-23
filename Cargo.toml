@@ -1,6 +1,6 @@
 [package]
 name = "buse"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "buse — a cross-platform userspace block device framework (ublk / DiskImages / VHD + NBD)"
 license = "MIT"
@@ -45,6 +45,7 @@ crypto = [
     "dep:atlas-corestorage",
     "dep:sha2",
     "dep:pbkdf2",
+    "dep:argon2",
 ]
 
 [dependencies]
@@ -69,6 +70,7 @@ atlas-bitlocker = { version = "=26.1.1-a", optional = true }
 atlas-corestorage = { version = "=26.1.1-a", optional = true }
 sha2 = { version = "0.11", optional = true, default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13", optional = true, default-features = false, features = ["hmac"] }
+argon2 = { version = "0.6", optional = true, default-features = false, features = ["alloc"] }
 iscsi-target = { version = "1.0.0", optional = true }
 log = { version = "0.4", optional = true }
 
@@ -76,3 +78,5 @@ log = { version = "0.4", optional = true }
 # vendor/iscsi-target/BUSE-PATCHES.md.
 [patch.crates-io]
 iscsi-target = { path = "vendor/iscsi-target" }
+atlas-luks = { path = "vendor/atlas-luks" }
+atlas-bitlocker = { path = "vendor/atlas-bitlocker" }

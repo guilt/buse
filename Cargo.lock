@@ -39,8 +39,6 @@ dependencies = [
 [[package]]
 name = "atlas-bitlocker"
 version = "26.1.1-a"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4edd73378dfa1e87cc2676954dcb6e9b4baf3355885d16d7e8b820e523ff0e86"
 dependencies = [
  "atlas-fs-core",
  "atlas-luks",
@@ -72,8 +70,6 @@ dependencies = [
 [[package]]
 name = "atlas-luks"
 version = "26.1.1-a"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db41ade5721cb99ccc816cdf7b2d2fa0cba5e292dd97d661a15744f1515358f9"
 dependencies = [
  "aes",
  "argon2",
@@ -129,9 +125,10 @@ dependencies = [
 
 [[package]]
 name = "buse"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aes",
+ "argon2",
  "aria",
  "atlas-bitlocker",
  "atlas-corestorage",

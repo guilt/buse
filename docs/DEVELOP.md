@@ -70,7 +70,7 @@ flowchart TB
     end
     subgraph LAYERS["composable BlockDevice layers"]
         DRIVERS["src/drivers/<br/>common · enc · raid0/1/4/5/raidz · escrow"]
-        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · disklabel · disklabel64 · vtoc · lvm · slice · md · unlock · veracrypt"]
+        VOLUMES["src/volumes/<br/>mod · gpt · mbr · apm · disklabel · disklabel64 · vtoc · lvm · slice · md · unlock · veracrypt · veracrypt_options"]
         FORMATS["src/formats/<br/>mod · deflate · vhd · vhdx · qcow2 · vmdk"]
     end
     MAIN --> BACKENDS
@@ -101,7 +101,7 @@ flowchart TB
 | `src/error.rs` | `Error` / `Result` types |
 | `src/vhd.rs` | fixed VHD footer writer/parser |
 | `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow and `enc` `BlockDevice` transforms |
-| `src/volumes/` | partition-table parsers (GPT, MBR, APM, BSD disklabel/disklabel64, Sun VTOC), `SliceDevice`, LVM2 logical volume assembly (`lvm.rs`), md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault/VeraCrypt unlock adapters (`unlock.rs`, `veracrypt.rs`, `crypto` feature) |
+| `src/volumes/` | partition-table parsers (GPT, MBR, APM, BSD disklabel/disklabel64, Sun VTOC), `SliceDevice`, LVM2 logical volume assembly (`lvm.rs`), md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault/VeraCrypt unlock adapters (`unlock.rs`, `veracrypt.rs`, `veracrypt_options.rs`; crypto backends gated by `crypto`) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK), raw-deflate/zlib inflate helper, and format auto-detection |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
 | `src/iscsi.rs` | portable iSCSI target adapter (`iscsi` feature) exposing a `BlockDevice` as a SCSI disk |
@@ -128,8 +128,8 @@ is not implemented yet.
 | Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
 | OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | live non-file backends on macOS; direct `libublksrv` integration |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares |
-| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts), Linux LVM2 linear, striped, mirrored and RAID1 LVs across one or more PVs, arbitrary `slice`, `buse parts` auto-probe | Sun extended VTOC features, LVM thin/snapshot/RAID5/6 LVs |
-| md / encrypted volumes | **md** 0.90 and 1.x metadata for linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates and degraded assembly for RAID-1/4/5/6/10; **LUKS1/LUKS2** (AES-XTS/CBC, PBKDF2/Argon2), **BitLocker** (password/recovery password, AES-CBC/XTS), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard volumes (PBKDF2 SHA-512/SHA-256, PIM 0, single AES/Serpent/Twofish/Camellia/Kuznyechik XTS) read/write unlock with safe-write fallback (`crypto` feature for encrypted formats) | md reshape/journal/cluster; LUKS integrity/re-encryption; BitLocker TPM/startup-key/clear-key and Elephant diffuser; VeraCrypt hidden/system volumes, keyfiles, nonzero PIM, Argon2id, cascades; fixtures for every vendor edge case |
+| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts), Linux LVM2 linear, striped, mirrored, RAID1, RAID5 and RAID6 LVs across one or more PVs, arbitrary `slice`, `buse parts` auto-probe | Sun extended VTOC features, LVM thin/snapshot LVs |
+| md / encrypted volumes | **md** 0.90 and 1.x metadata for linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates and degraded assembly for RAID-1/4/5/6/10; clustered metadata accepted single-host; write-intent-journal metadata accepted (journal member skipped; no journal replay); **LUKS1/LUKS2** (AES-XTS/CBC, PBKDF2/Argon2), **BitLocker** (password/recovery password, clear key, startup key via 32-byte key or `.bek`, AES-CBC/XTS and Elephant-diffuser CBC), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard and hidden volumes (primary and `backup=` headers; PBKDF2 SHA-512/SHA-256 or Argon2id, PIM 0–65535, keyfiles, single AES/Serpent/Twofish/Camellia/Kuznyechik XTS and all VeraCrypt XTS cascades) with options `pim=`, `kdf=`, `hidden=`, `backup=`, `keyfile=` and safe-write fallback (`crypto` feature for encrypted formats) | md reshape; LUKS integrity/re-encryption; BitLocker TPM-only/TPM-hybrid protectors requiring TPM hardware; VeraCrypt system-encrypted volumes and hidden-volume write protection; fixtures for every vendor edge case |
 | Image formats | **VHD** fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, parent-name fallback); **VHDX** dynamic and differencing read/write for BAT states 0/2/3/6 plus state-7 partial blocks via sector bitmaps; **qcow2** v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshot-preserving active-image writes, external data files, and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1, flat/split descriptors (FLAT/ZERO/SPARSE extents), stream-optimized compressed read-only, and differencing parent chains read/write | VHD non-Windows parent locator platforms; VHDX log replay; qcow2 internal AES encryption and snapshot selection; VMDK SESPARSE/VMFS extents |
 | OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
 | Filesystems | — (buse is a block/volume layer; mount filesystems with the OS) | filesystem parsing (ext4/APFS/NTFS/etc.), APFS-native encryption/FileVault on APFS, filesystem-specific structures and mounting |
@@ -283,9 +283,9 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
 | `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
-| `tests/partition_canaries.rs` + `tests/fixtures/partitions/` | committed golden disklabel/disklabel64/VTOC/LVM fixture bytes (linear/striped/mirror), CLI `parts` canaries, corruption/truncation/random-input robustness | `cargo test --test partition_canaries` |
+| `tests/partition_canaries.rs` + `tests/fixtures/partitions/` | committed golden disklabel/disklabel64/VTOC/LVM fixture bytes (linear/striped/mirror/RAID1/RAID5/RAID6), CLI `parts` canaries, corruption/truncation/random-input robustness | `cargo test --test partition_canaries` |
 | `tests/md.rs` | md 0.90/1.x metadata, linear/RAID-0/1/4/5/6/10 (near/far/offset/far-sets) assembly, degraded reconstruction and writes, parity updates, native RAID-10 fixtures, malformed metadata | `cargo test --test md` |
-| `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2, BitLocker, FileVault and VeraCrypt fixtures: read/write unlock, wrong keys, grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
+| `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2, BitLocker (password/recovery, clear key, startup key, Elephant diffuser), FileVault and VeraCrypt fixtures (PIM, keyfiles, Argon2id, hidden volumes, backup headers, cascades): read/write unlock, wrong keys, options grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/external data/backing COW, VHD/VHDX/VMDK differencing, VHDX partial blocks, VMDK flat/split/stream-optimized, layering, `qemu-img check` | `cargo test --test formats` |
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
@@ -489,17 +489,20 @@ specifications:
   `cargo`, `rustfmt`, and `clippy`.
 * **RustCrypto** (`cipher`, `aes`, `chacha20`, `camellia`, `aria`, `sm4`,
   `kuznyechik`, `serpent`, `twofish`, `cast6`, `rc6`, `gift-cipher`,
-  `belt-block`, `sha2`, `pbkdf2`, `zeroize`) and **`xts-mode`** by
+  `belt-block`, `sha2`, `pbkdf2`, `argon2`, `zeroize`) and **`xts-mode`** by
   Aphek/pheki — the optional `crypto` feature's cipher implementations,
-  PBKDF2 key derivation for VeraCrypt, generic XTS sector transform and key
+  PBKDF2/Argon2id key derivation for VeraCrypt, generic XTS sector transform and key
   wiping.
 * **Atlas** (`atlas-luks`, `atlas-bitlocker`, `atlas-corestorage`,
   `atlas-fs-core`, MIT OR Apache-2.0) — pure-Rust LUKS1/LUKS2, BitLocker and
   Apple CoreStorage/FileVault 2 readers/writers used by the optional `crypto`
-  feature's encrypted-volume unlock drivers.
-* **VeraCrypt volume format** — the standard volume header, XTS data area and
-  PBKDF2 key derivation implemented in `src/volumes/veracrypt.rs` follow the
-  public VeraCrypt volume format specification.
+  feature's encrypted-volume unlock drivers. `atlas-luks` and `atlas-bitlocker`
+  are vendored under `vendor/` with patches adding the BitLocker Elephant
+  diffuser (CBC + diffuser sector cipher) and clear/startup-key unlocking.
+* **VeraCrypt volume format** — the standard/hidden volume headers, XTS data
+  area, PBKDF2/Argon2id key derivation, keyfile pool and cipher cascades
+  implemented in `src/volumes/veracrypt.rs` follow the public VeraCrypt volume
+  format specification.
 * **GitHub Actions** and the action authors used in CI: `actions/checkout`,
   `actions/upload-artifact`, `actions/download-artifact`,
   `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,

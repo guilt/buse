@@ -1,0 +1,3 @@
+# Keep VeraCrypt keyfile bytes identical across Windows/Linux checkouts.
+tests/fixtures/veracrypt-keyfile.bin binary
+tests/fixtures/bitlocker-startup.bek binary

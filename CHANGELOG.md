@@ -4,6 +4,29 @@ All notable changes to `buse` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-23
+
+### Added
+- Linux LVM2 RAID5 and RAID6 logical volumes (`type = "raid5"`/`"raid6"`):
+  maps `rimage_*` members with LVM's default left-symmetric/rotating-zero-
+  restart layouts, degraded-style parity reconstruction on reads and parity
+  updates on writes; native `lvm2` fixtures included.
+- BitLocker clear-key volumes (unlock without a password), startup-key
+  volumes (32-byte external key or `.bek` file bytes), and the Elephant
+  diffuser encryption methods (`0x8000`/`0x8001`, 512-byte and 4096-byte
+  sectors), with native synthetic fixtures.
+- VeraCrypt backup-header selection (`backup=primary|backup|auto`,
+  alias `headers=`), including hidden backup headers at the end of containers.
+- md clustered-array metadata is accepted for single-host access; arrays with
+  write-intent journal metadata are assembled from their data members (the
+  journal member is skipped; journal replay is not implemented).
+- VeraCrypt unlocker options (`veracrypt[@options]:"<key-spec>":(<image>)`):
+  any PIM (`pim=`), Argon2id (`kdf=argon2` or `kdf=auto`), keyfiles
+  (`keyfile=`, repeatable; files or directories), hidden-volume selection
+  (`hidden=auto|normal|hidden`), and all VeraCrypt XTS cipher cascades.
+- Native cryptsetup-validated VeraCrypt fixtures for PIM, keyfiles, hidden
+  volumes and cascades, plus an Argon2id fixture.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
@@ -204,7 +227,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/guilt/buse/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guilt/buse/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guilt/buse/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/guilt/buse/compare/v0.6.0...v0.7.0

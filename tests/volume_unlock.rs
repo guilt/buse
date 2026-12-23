@@ -134,6 +134,92 @@ fn bitlocker_unlock_read_write_and_wrong_key() {
 }
 
 #[test]
+fn bitlocker_elephant_diffuser_and_clear_key() {
+    for (name, sector) in [
+        ("bitlocker-elephant.img", 512usize),
+        ("bitlocker-elephant-4k.img", 4096usize),
+    ] {
+        let spec = fixture_spec("bitlocker", "utf8:atlas-test", name);
+        let parsed = BackendSpec::parse(&spec).unwrap();
+        assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+        let ro = parsed.open(true).unwrap();
+        assert_eq!(ro.block_size(), sector as u32);
+        let mut boot = [0u8; 512];
+        ro.read_at(0, &mut boot).unwrap();
+        assert_eq!(&boot[3..11], b"NTFS    ", "{name}");
+        assert_eq!(&boot[510..512], &[0x55, 0xAA], "{name}");
+
+        let member = fixture(name);
+        let rw = buse::volumes::open_bitlocker(member.clone(), b"atlas-test", false).unwrap();
+        let patch = b"Elephant diffuser write test";
+        rw.write_at(8192 + 37, patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        rw.read_at(8192 + 37, &mut got).unwrap();
+        assert_eq!(got, patch, "{name}");
+        let reopened = buse::volumes::open_bitlocker(member, b"atlas-test", true).unwrap();
+        let mut again = vec![0u8; patch.len()];
+        reopened.read_at(8192 + 37, &mut again).unwrap();
+        assert_eq!(again, patch, "{name}");
+
+        let wrong = BackendSpec::parse(&fixture_spec("bitlocker", "utf8:wrong", name))
+            .unwrap()
+            .open(true);
+        assert!(
+            wrong.is_err(),
+            "wrong BitLocker password must fail for {name}"
+        );
+    }
+
+    // Clear-key protected volume: no password is needed.
+    let spec = fixture_spec("bitlocker", "utf8:unused", "bitlocker-clear.img");
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    let ro = parsed.open(true).unwrap();
+    let mut boot = [0u8; 512];
+    ro.read_at(0, &mut boot).unwrap();
+    assert_eq!(&boot[3..11], b"NTFS    ");
+    assert_eq!(&boot[510..512], &[0x55, 0xAA]);
+    let member = fixture("bitlocker-clear.img");
+    let rw = buse::volumes::open_bitlocker(member, b"", false).unwrap();
+    let patch = b"BitLocker clear key write";
+    rw.write_at(4096 + 9, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(4096 + 9, &mut got).unwrap();
+    assert_eq!(got, patch);
+
+    // Startup-key protected volume: unlock with the raw 32-byte external key
+    // (as hex in the backend spec) or with the .BEK file bytes.
+    let hex_key = "5c".repeat(32);
+    let spec = format!(
+        "bitlocker:hex:{hex_key}:(file:{})",
+        veracrypt_fixture("bitlocker-startup.img")
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    let ro = parsed.open(true).unwrap();
+    let mut boot = [0u8; 512];
+    ro.read_at(0, &mut boot).unwrap();
+    assert_eq!(&boot[3..11], b"NTFS    ");
+    assert_eq!(&boot[510..512], &[0x55, 0xAA]);
+
+    let bek = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/bitlocker-startup.bek"),
+    )
+    .unwrap();
+    let member = fixture("bitlocker-startup.img");
+    let rw = buse::volumes::open_bitlocker(member, &bek, false).unwrap();
+    let patch = b"Startup key write test";
+    rw.write_at(8192 + 11, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(8192 + 11, &mut got).unwrap();
+    assert_eq!(got, patch);
+    // A wrong 32-byte startup key fails.
+    let wrong = [0x11u8; 32];
+    assert!(buse::volumes::open_bitlocker(fixture("bitlocker-startup.img"), &wrong, true).is_err());
+}
+
+#[test]
 fn filevault_unlock_read_write_and_wrong_password() {
     let spec = fixture_spec("filevault", "utf8:correct horse", "filevault.img");
     let parsed = BackendSpec::parse(&spec).unwrap();
@@ -228,14 +314,181 @@ fn veracrypt_unlock_read_write_and_wrong_password() {
     reopened.read_at(1234, &mut again).unwrap();
     assert_eq!(again, patch);
 
-    let wrong = BackendSpec::parse(&fixture_spec(
-        "veracrypt",
-        "utf8:wrong password",
-        "veracrypt.img",
+    let wrong = BackendSpec::parse(&format!(
+        "veracrypt@hidden=normal:\"utf8:wrong password\":(file:{})",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/veracrypt.img")
+            .display()
     ))
     .unwrap()
     .open(true);
     assert!(wrong.is_err(), "wrong VeraCrypt password must fail");
+}
+
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.push((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8);
+    }
+    out
+}
+
+fn veracrypt_fixture(name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+        .display()
+        .to_string()
+}
+
+#[test]
+fn veracrypt_argon2_fixture() {
+    if cfg!(debug_assertions) {
+        eprintln!("skipping Argon2id fixture test in debug builds (run with --release)");
+        return;
+    }
+    // Argon2id (PIM 1 -> 64 MiB, 3 iterations).
+    let argon = format!(
+        "veracrypt@kdf=argon2;pim=1:\"utf8:argon2-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-argon2.img")
+    );
+    let parsed = BackendSpec::parse(&argon).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    let dev = parsed.open(true).unwrap();
+    let mut tag = [0u8; 16];
+    dev.read_at(0, &mut tag).unwrap();
+    assert_eq!(tag, pattern(0x9033, 16).as_slice());
+    let auto = format!(
+        "veracrypt@kdf=auto;pim=1:\"utf8:argon2-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-argon2.img")
+    );
+    BackendSpec::parse(&auto).unwrap().open(true).unwrap();
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@pim=1:\"utf8:argon2-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-argon2.img")
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+}
+
+#[test]
+fn veracrypt_pim_keyfiles_argon2_hidden_and_cascades() {
+    // PIM.
+    let pim = format!(
+        "veracrypt@pim=123:\"utf8:pim-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-pim.img")
+    );
+    let parsed = BackendSpec::parse(&pim).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    assert!(parsed.to_string().contains("veracrypt@pim=123:"));
+    let dev = parsed.open(true).unwrap();
+    assert_eq!(dev.size(), 32 * 1024);
+    let mut tag = [0u8; 16];
+    dev.read_at(0, &mut tag).unwrap();
+    assert_eq!(tag, pattern(0x9011, 16).as_slice());
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@pim=1;hidden=normal:\"utf8:pim-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-pim.img")
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+
+    // Keyfile. Build the option through the parser/formatter so Windows drive
+    // paths are quoted and escaped in the backend-spec grammar.
+    let keyfile = veracrypt_fixture("veracrypt-keyfile.bin");
+    let keyfile_options =
+        buse::volumes::VeraCryptOptions::parse(&format!("keyfile={keyfile}")).unwrap();
+    let keyfile_spec = format!(
+        "veracrypt@{}:\"utf8:keyfile-TEST\":(file:{})",
+        keyfile_options.canonical().unwrap(),
+        veracrypt_fixture("veracrypt-keyfile.img")
+    );
+    let parsed = BackendSpec::parse(&keyfile_spec).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    assert!(parsed.to_string().contains("veracrypt@keyfile="));
+    let dev = parsed.open(true).unwrap();
+    let mut tag = [0u8; 16];
+    dev.read_at(0, &mut tag).unwrap();
+    assert_eq!(tag, pattern(0x9022, 16).as_slice());
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@pim=1;hidden=normal:\"utf8:keyfile-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-keyfile.img")
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+
+    // Cascades: AES-Twofish-Serpent (SHA-512) and Twofish-Serpent (SHA-256).
+    for (name, password, seed) in [
+        ("veracrypt-cascade.img", "cascade-TEST", 0x9044u64),
+        ("veracrypt-cascade2.img", "cascade2-TEST", 0x9045u64),
+    ] {
+        let spec = format!(
+            "veracrypt:\"utf8:{password}\":(file:{})",
+            veracrypt_fixture(name)
+        );
+        let dev = BackendSpec::parse(&spec).unwrap().open(true).unwrap();
+        let mut tag = [0u8; 16];
+        dev.read_at(0, &mut tag).unwrap();
+        assert_eq!(tag, pattern(seed, 16).as_slice(), "{name}");
+    }
+
+    // Hidden volume: normal and hidden headers share one container and are
+    // selected by password; explicit hidden= modes restrict the choice.
+    let hidden_path = veracrypt_fixture("veracrypt-hidden.img");
+    let hidden_parsed = BackendSpec::parse(&format!(
+        "veracrypt@hidden=hidden:\"utf8:hidden-TEST\":(file:{hidden_path})"
+    ))
+    .unwrap();
+    assert_eq!(
+        BackendSpec::parse(&hidden_parsed.to_string()).unwrap(),
+        hidden_parsed
+    );
+    let hidden = hidden_parsed.open(true).unwrap();
+    assert_eq!(hidden.size(), 16 * 1024);
+    let mut tag = [0u8; 16];
+    hidden.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-HIDDEN");
+
+    let auto_hidden = BackendSpec::parse(&format!(
+        "veracrypt:\"utf8:hidden-TEST\":(file:{hidden_path})"
+    ))
+    .unwrap()
+    .open(true)
+    .unwrap();
+    let mut tag = [0u8; 16];
+    auto_hidden.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-HIDDEN");
+
+    let normal = BackendSpec::parse(&format!(
+        "veracrypt@hidden=normal:\"utf8:normal-TEST\":(file:{hidden_path})"
+    ))
+    .unwrap()
+    .open(true)
+    .unwrap();
+    assert_eq!(normal.size(), 64 * 1024);
+    let mut tag = [0u8; 16];
+    normal.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-NORMAL");
+
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@hidden=normal:\"utf8:hidden-TEST\":(file:{hidden_path})"
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@hidden=hidden:\"utf8:normal-TEST\":(file:{hidden_path})"
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
 }
 
 #[test]
@@ -285,4 +538,48 @@ fn unlocked_volumes_work_through_memory_backends_and_cli_info() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("size: 262144 bytes"), "{stdout}");
     assert!(stdout.contains("read_only: true"), "{stdout}");
+}
+
+#[test]
+fn veracrypt_backup_headers() {
+    let fixture = veracrypt_fixture("veracrypt-pim.img");
+    let mut bytes = std::fs::read(&fixture).unwrap();
+    let backup_at = bytes.len() - 128 * 1024;
+    let primary: Vec<u8> = bytes[..512].to_vec();
+    bytes[backup_at..backup_at + 512].copy_from_slice(&primary);
+    bytes[..512].fill(0);
+    let path =
+        std::env::temp_dir().join(format!("buse-veracrypt-backup-{}.img", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+
+    let fail = format!(
+        "veracrypt@pim=123:\"utf8:pim-TEST\":(file:{})",
+        path.display()
+    );
+    assert!(BackendSpec::parse(&fail).unwrap().open(true).is_err());
+
+    let backup = format!(
+        "veracrypt@pim=123;backup=backup:\"utf8:pim-TEST\":(file:{})",
+        path.display()
+    );
+    let parsed = BackendSpec::parse(&backup).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    assert!(parsed.to_string().contains("backup=backup"));
+    let dev = parsed.open(true).unwrap();
+    let mut tag = [0u8; 16];
+    dev.read_at(0, &mut tag).unwrap();
+    assert_eq!(tag, pattern(0x9011, 16).as_slice());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn veracrypt_windows_option_path_grammar() {
+    let spec = r#"veracrypt@keyfile="C:\\vols\\key.bin";pim=7:"utf8:secret":(file:vol.hc)"#;
+    let parsed = BackendSpec::parse(spec).unwrap();
+    let printed = parsed.to_string();
+    assert!(
+        printed.starts_with(r#"veracrypt@pim=7;keyfile="C:\\vols\\key.bin":"#),
+        "{printed}"
+    );
+    assert_eq!(BackendSpec::parse(&printed).unwrap(), parsed);
 }
