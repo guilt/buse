@@ -671,7 +671,7 @@ fn lvm_pv_image(uuid: &str, metadata: &str) -> Vec<u8> {
     img[meta_pair + 8..meta_pair + 16].copy_from_slice(&4096u64.to_le_bytes());
 
     let mda = 4096usize;
-    img[mda + 4..mda + 20].copy_from_slice(b" LVM2 x[AE%r0N*>");
+    img[mda + 4..mda + 20].copy_from_slice(b" LVM2 x[5A%r0N*>");
     img[mda + 20..mda + 24].copy_from_slice(&1u32.to_le_bytes());
     img[mda + 24..mda + 32].copy_from_slice(&(mda as u64).to_le_bytes());
     img[mda + 32..mda + 40].copy_from_slice(&4096u64.to_le_bytes());
@@ -789,6 +789,122 @@ fn lvm_linear_lv_open_read_write() {
     assert!(volumes::LvmDevice::open(vec![dev_a, dev_b], "nope/lv0").is_err());
 }
 
+fn lvm_striped_metadata(uuid_a: &str, uuid_b: &str) -> String {
+    r#"contents = "Text Format Volume Group"
+version = 1
+
+vg0 {
+    extent_size = 128
+    physical_volumes {
+        pv0 {
+            id = "__A__"
+            pe_start = 2048
+            pe_count = 48
+        }
+        pv1 {
+            id = "__B__"
+            pe_start = 2048
+            pe_count = 48
+        }
+    }
+    logical_volumes {
+        lv0 {
+            segment1 {
+                start_extent = 0
+                extent_count = 4
+                type = "striped"
+                stripe_count = 1
+                stripes = [ "pv0", 20 ]
+            }
+            segment2 {
+                start_extent = 4
+                extent_count = 8
+                type = "striped"
+                stripe_count = 2
+                stripe_size = 16
+                stripes = [ "pv0", 24, "pv1", 4 ]
+            }
+        }
+    }
+}
+"#
+    .replace("__A__", uuid_a)
+    .replace("__B__", uuid_b)
+}
+
+#[test]
+fn lvm_striped_lv_open_read_write() {
+    let uuid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let uuid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let metadata = lvm_striped_metadata(uuid_a, uuid_b);
+    let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+        lvm_pv_image(uuid_a, &metadata),
+        false,
+    ));
+    let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+        lvm_pv_image(uuid_b, &metadata),
+        false,
+    ));
+    let extent = 128 * 512u64;
+    let stripe = 16 * 512u64;
+    let lv = volumes::LvmDevice::open(vec![dev_a.clone(), dev_b.clone()], "vg0/lv0").unwrap();
+    assert_eq!(lv.size(), 12 * extent);
+
+    let payload = pattern(0x33, lv.size() as usize);
+    lv.write_at(0, &payload).unwrap();
+
+    // Segment 1 is linear on pv0 starting at PE 20.
+    let linear_off = 1_048_576 + 20 * extent;
+    let mut raw = vec![0u8; (4 * extent) as usize];
+    dev_a.read_at(linear_off, &mut raw).unwrap();
+    assert_eq!(raw, payload[..(4 * extent) as usize]);
+
+    // Segment 2 stripes 8 extents across pv0 (PE 24) and pv1 (PE 4) in
+    // 8 KiB chunks.
+    let seg2 = &payload[(4 * extent) as usize..];
+    let mut raw0 = vec![0u8; (4 * extent) as usize];
+    let mut raw1 = vec![0u8; (4 * extent) as usize];
+    dev_a.read_at(1_048_576 + 24 * extent, &mut raw0).unwrap();
+    dev_b.read_at(1_048_576 + 4 * extent, &mut raw1).unwrap();
+    let mut expected0 = vec![0u8; (4 * extent) as usize];
+    let mut expected1 = vec![0u8; (4 * extent) as usize];
+    let chunks = seg2.len() / stripe as usize;
+    for k in 0..chunks {
+        let src = &seg2[k * stripe as usize..(k + 1) * stripe as usize];
+        let dst_chunk = (k / 2) * stripe as usize;
+        if k % 2 == 0 {
+            expected0[dst_chunk..dst_chunk + stripe as usize].copy_from_slice(src);
+        } else {
+            expected1[dst_chunk..dst_chunk + stripe as usize].copy_from_slice(src);
+        }
+    }
+    assert_eq!(raw0, expected0);
+    assert_eq!(raw1, expected1);
+
+    let mut got = vec![0u8; payload.len()];
+    lv.read_at(0, &mut got).unwrap();
+    assert_eq!(got, payload);
+
+    // Reads and writes crossing stripe chunk boundaries.
+    let cross = 4 * extent + stripe - 5;
+    let mut head = [0u8; 10];
+    lv.read_at(cross, &mut head).unwrap();
+    assert_eq!(&head, &payload[cross as usize..cross as usize + 10]);
+    lv.write_at(cross, b"0123456789").unwrap();
+    let mut head = [0u8; 10];
+    lv.read_at(cross, &mut head).unwrap();
+    assert_eq!(&head, b"0123456789");
+
+    // Whole-LV writes crossing a segment boundary.
+    let tail = pattern(0x44, 2 * extent as usize);
+    lv.write_at(4 * extent - extent, &tail).unwrap();
+    let mut got = vec![0u8; tail.len()];
+    lv.read_at(4 * extent - extent, &mut got).unwrap();
+    assert_eq!(got, tail);
+    assert!(lv.read_at(lv.size() - 1, &mut [0u8; 2]).is_err());
+    assert!(lv.write_at(lv.size() - 1, b"xy").is_err());
+}
+
 fn write_disklabel64(dev: &dyn BlockDevice) {
     let mut buf = [0u8; 2048];
     put_u32_endian(&mut buf, 512, 0xc446_4c59, false);
@@ -870,11 +986,57 @@ fn lvm_rejects_unsupported_and_malformed_metadata() {
         volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0")
     };
 
-    let striped = base.replace("stripe_count = 1", "stripe_count = 2");
-    let err = open_metadata(&striped)
+    let unsupported = base.replace("type = \"striped\"", "type = \"mirror\"");
+    let err = open_metadata(&unsupported)
         .err()
-        .expect("striped LV should fail");
-    assert!(err.to_string().contains("striped"), "{err}");
+        .expect("mirror LV should fail");
+    assert!(
+        err.to_string().contains("unsupported segment type"),
+        "{err}"
+    );
+
+    let striped = lvm_striped_metadata(uuid_a, uuid_b);
+    let open_striped = |metadata: &str| {
+        let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+            lvm_pv_image(uuid_a, metadata),
+            false,
+        ));
+        let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+            lvm_pv_image(uuid_b, metadata),
+            false,
+        ));
+        volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0")
+    };
+
+    let missing_stripe_size = striped.replace("stripe_size = 16", "");
+    let err = open_striped(&missing_stripe_size)
+        .err()
+        .expect("missing stripe_size should fail");
+    assert!(err.to_string().contains("stripe_size"), "{err}");
+
+    let bad_stripe_size = striped.replace("stripe_size = 16", "stripe_size = 24");
+    let err = open_striped(&bad_stripe_size)
+        .err()
+        .expect("non-power-of-two stripe_size should fail");
+    assert!(err.to_string().contains("stripe_size"), "{err}");
+
+    let bad_stripe_count = striped.replace("stripe_count = 2", "stripe_count = 3");
+    let err = open_striped(&bad_stripe_count)
+        .err()
+        .expect("stripe_count mismatch should fail");
+    assert!(err.to_string().contains("does not match"), "{err}");
+
+    let not_divisible = striped.replace("extent_count = 8", "extent_count = 7");
+    let err = open_striped(&not_divisible)
+        .err()
+        .expect("extent_count not divisible by stripe_count should fail");
+    assert!(err.to_string().contains("not divisible"), "{err}");
+
+    let stripe_beyond_pv = striped.replace("\"pv1\", 4", "\"pv1\", 46");
+    let err = open_striped(&stripe_beyond_pv)
+        .err()
+        .expect("stripe beyond PV pe_count should fail");
+    assert!(err.to_string().contains("pe_count"), "{err}");
 
     let gapped = base.replace("start_extent = 8", "start_extent = 9");
     let err = open_metadata(&gapped).err().expect("gapped LV should fail");

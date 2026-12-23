@@ -4,6 +4,21 @@ All notable changes to `buse` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-23
+
+### Added
+- Linux LVM2 striped logical volumes (`type = "striped"`, `stripe_count >= 1`):
+  per-stripe chunk rotation using `stripe_size`, including striped segments
+  spanning multiple physical volumes. Mirrored/thin/snapshot/RAID LVs remain
+  rejected with clear errors.
+- Native LVM2 striped PV canary fixtures generated with real LVM2 tools
+  (`tests/fixtures/partitions/lvm-striped-*.pv`) and covered by
+  `tests/partition_canaries.rs`.
+
+### Fixed
+- LVM2 metadata area headers now accept the real LVM2 magic
+  (` LVM2 x[5A%r0N*>`); synthetic fixtures were corrected to match.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
@@ -136,7 +151,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/guilt/buse/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/guilt/buse/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/guilt/buse/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/guilt/buse/compare/v0.3.0...v0.4.0

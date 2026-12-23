@@ -276,7 +276,7 @@ Rules:
 | `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
 | `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
-| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear logical volume | PV label/PV header/MDA parsing; linear segments across one or more PVs |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear or striped logical volume | PV label/PV header/MDA parsing; linear and striped segments across one or more PVs |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6; full member set |
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
@@ -375,11 +375,12 @@ format drivers.
   slice tags, in both the SPARC VTOC_8 layout (sector 0, 8 slices, cylinder
   offsets) and the x86/illumos VTOC_16 layout (sector 1, little-endian, 16
   slices, sector offsets).
-- **LVM2:** physical volume label, PV header, metadata area (MDA) and linear
-  logical volumes spanning one or more PVs.
+- **LVM2:** physical volume label, PV header, metadata area (MDA), and linear
+  or striped logical volumes (`stripe_count >= 1`, `stripe_size` chunk
+  rotation across PVs).
 
-Not implemented: Sun extended VTOC features, LVM striped, mirrored, thin,
-snapshot or RAID LVs, and filesystem parsing.
+Not implemented: Sun extended VTOC features, LVM mirrored, thin, snapshot or
+RAID LVs, and filesystem parsing.
 
 ## 6. Encryption and key specs
 
@@ -570,7 +571,7 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
 | `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
-| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear LV (striped/mirror/thin LVs are rejected). |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear or striped LV (mirrored/thin/snapshot/RAID LVs are rejected). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member device; degraded md assembly is not supported. |

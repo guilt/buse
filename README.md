@@ -125,7 +125,7 @@ command and option.
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear logical volume across physical volumes |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear or striped logical volume across physical volumes |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices |
@@ -164,7 +164,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 | VHDX | Basic dynamic read/write |
 | qcow2 | v2/v3 uncompressed read/write with refcounts, COW, and read-only backing-file chains |
 | VMDK | Monolithic/hosted sparse v1 read/write |
-| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear LVs, and arbitrary `slice` |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped LVs, and arbitrary `slice` |
 
 ## Encryption
 

@@ -23,6 +23,9 @@ reads, CLI `buse parts` output, and corruption handling.
   tags in slices `s0` and `s1`.
 - `lvm-a.pv`, `lvm-b.pv` — two LVM2 physical volumes with MDA metadata for a
   linear logical volume spanning both PVs.
+- `lvm-striped-a.pv`, `lvm-striped-b.pv` — native LVM2 physical volumes
+  created by real `pvcreate`/`vgcreate`/`lvcreate -i 2 -I 8K` in a Linux
+  guest, with a two-stripe logical volume and tags in the first chunks.
 
 `scripts/vm-canary-freebsd.sh` boots an official FreeBSD cloud image under
 QEMU, creates a native BSD disklabel image inside the guest with `mdconfig` and

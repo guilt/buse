@@ -1,11 +1,10 @@
-//! Linux LVM2 physical volume metadata parser and linear logical volume
-//! device.
+//! Linux LVM2 physical volume metadata parser and logical volume device.
 //!
 //! Supports standard LVM2 labels (`LABELONE` in the first four sectors), the
 //! PV header UUID/data/metadata locations, the MDA metadata area, and linear
-//! logical volumes (`type = "striped"`, `stripe_count = 1`) across one or
-//! more physical volumes. Striped/mirrored/thin/snapshot LVs are rejected
-//! with a clear unsupported error.
+//! or striped logical volumes (`type = "striped"`, any `stripe_count`)
+//! across one or more physical volumes. Mirrored/thin/snapshot/RAID LVs are
+//! rejected with a clear unsupported error.
 
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
@@ -15,11 +14,11 @@ use std::sync::Arc;
 
 const LVM_LABEL: &[u8; 8] = b"LABELONE";
 const LVM2_TYPE: &[u8; 8] = b"LVM2 001";
-const MDA_MAGIC: &[u8; 16] = b" LVM2 x[AE%r0N*>";
+const MDA_MAGIC: &[u8; 16] = b" LVM2 x[5A%r0N*>";
 const LVM2_LABEL_SECTORS: u64 = 4;
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
-/// A linear LVM logical volume mapped onto one or more physical volumes.
+/// An LVM logical volume mapped onto one or more physical volumes.
 pub struct LvmDevice {
     segments: Vec<Segment>,
     members: Vec<Arc<dyn BlockDevice>>,
@@ -27,11 +26,63 @@ pub struct LvmDevice {
     read_only: bool,
 }
 
+struct Stripe {
+    dev: Arc<dyn BlockDevice>,
+    dev_offset: u64,
+}
+
 struct Segment {
     start: u64,
     len: u64,
-    dev: Arc<dyn BlockDevice>,
-    dev_offset: u64,
+    /// Stripe chunk size in bytes. Unused for single-stripe segments.
+    stripe_size: u64,
+    stripes: Vec<Stripe>,
+}
+
+impl Segment {
+    fn read_within(&self, within: u64, out: &mut [u8]) -> Result<()> {
+        if self.stripes.len() == 1 {
+            let stripe = &self.stripes[0];
+            return stripe.dev.read_at(stripe.dev_offset + within, out);
+        }
+        let stripe_count = self.stripes.len() as u64;
+        let mut done = 0usize;
+        while done < out.len() {
+            let pos = within + done as u64;
+            let chunk = pos / self.stripe_size;
+            let in_chunk = pos % self.stripe_size;
+            let stripe = &self.stripes[(chunk % stripe_count) as usize];
+            let stripe_offset = (chunk / stripe_count) * self.stripe_size + in_chunk;
+            let n = ((self.stripe_size - in_chunk).min((out.len() - done) as u64)) as usize;
+            stripe
+                .dev
+                .read_at(stripe.dev_offset + stripe_offset, &mut out[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_within(&self, within: u64, buf: &[u8]) -> Result<()> {
+        if self.stripes.len() == 1 {
+            let stripe = &self.stripes[0];
+            return stripe.dev.write_at(stripe.dev_offset + within, buf);
+        }
+        let stripe_count = self.stripes.len() as u64;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = within + done as u64;
+            let chunk = pos / self.stripe_size;
+            let in_chunk = pos % self.stripe_size;
+            let stripe = &self.stripes[(chunk % stripe_count) as usize];
+            let stripe_offset = (chunk / stripe_count) * self.stripe_size + in_chunk;
+            let n = ((self.stripe_size - in_chunk).min((buf.len() - done) as u64)) as usize;
+            stripe
+                .dev
+                .write_at(stripe.dev_offset + stripe_offset, &buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -572,7 +623,7 @@ impl LvmDevice {
             let segment_type = scalar(seg, "type").unwrap_or("striped");
             if segment_type != "striped" && segment_type != "linear" {
                 return Err(Error::unsupported(format!(
-                    "lvm: unsupported segment type '{segment_type}' (only linear LVs are supported)"
+                    "lvm: unsupported segment type '{segment_type}' (only linear and striped LVs are supported)"
                 )));
             }
             let stripe_count = scalar(seg, "stripe_count")
@@ -583,70 +634,109 @@ impl LvmDevice {
                 })
                 .transpose()?
                 .unwrap_or(1);
-            if stripe_count != 1 {
-                return Err(Error::unsupported(
-                    "lvm: striped LVs with more than one stripe are not supported yet",
-                ));
+            if stripe_count == 0 || (segment_type == "linear" && stripe_count != 1) {
+                return Err(Error::invalid(format!(
+                    "lvm: invalid stripe_count {stripe_count} for '{segment_type}' segment"
+                )));
             }
             let stripes = array(seg, "stripes")
                 .ok_or_else(|| Error::invalid("lvm: segment has no stripes array"))?;
-            if stripes.len() != 2 {
-                return Err(Error::unsupported(
-                    "lvm: only one-stripe linear segments are supported",
-                ));
-            }
-            let pv_name = &stripes[0];
-            let start_pe = stripes[1].parse::<u64>().map_err(|_| {
-                Error::invalid(format!("lvm: invalid starting PE '{}'", stripes[1]))
-            })?;
-            let pv_entry = pv_map.get(pv_name).ok_or_else(|| {
-                Error::invalid(format!("lvm: segment references unknown PV '{pv_name}'"))
-            })?;
-            if pv_entry.pe_count > 0
-                && start_pe
-                    .checked_add(extent_count)
-                    .is_none_or(|end| end > pv_entry.pe_count)
-            {
+            let expected_stripes = stripe_count
+                .checked_mul(2)
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| Error::invalid("lvm: stripe_count is too large"))?;
+            if stripes.len() != expected_stripes {
                 return Err(Error::invalid(format!(
-                    "lvm: segment on PV '{pv_name}' exceeds pe_count {}",
-                    pv_entry.pe_count
+                    "lvm: stripe_count {stripe_count} does not match {} stripes entries",
+                    stripes.len()
                 )));
             }
-            let dev = pv_devices.get(&pv_entry.uuid).ok_or_else(|| {
-                Error::invalid(format!(
-                    "lvm: PV '{pv_name}' ({}) is not among the provided member devices",
-                    pv_entry.uuid
-                ))
-            })?;
+            if extent_count % stripe_count != 0 {
+                return Err(Error::invalid(format!(
+                    "lvm: extent_count {extent_count} is not divisible by stripe_count {stripe_count}"
+                )));
+            }
+            let extents_per_stripe = extent_count / stripe_count;
             let start = start_extent
                 .checked_mul(extent_bytes)
                 .ok_or_else(|| Error::invalid("lvm: segment start overflows"))?;
             let len = extent_count
                 .checked_mul(extent_bytes)
                 .ok_or_else(|| Error::invalid("lvm: segment length overflows"))?;
-            let dev_offset = pv_entry
-                .pe_start
-                .checked_mul(SECTOR_SIZE)
-                .and_then(|base| {
-                    start_pe
-                        .checked_mul(extent_bytes)
-                        .and_then(|rel| base.checked_add(rel))
-                })
-                .ok_or_else(|| Error::invalid("lvm: segment physical offset overflows"))?;
-            let end = dev_offset
-                .checked_add(len)
-                .ok_or_else(|| Error::invalid("lvm: segment physical end overflows"))?;
-            if end > dev.size() {
-                return Err(Error::invalid(format!(
-                    "lvm: segment on PV '{pv_name}' ({dev_offset}..{end}) exceeds device size {}",
-                    dev.size()
-                )));
+            let stripe_len = extents_per_stripe
+                .checked_mul(extent_bytes)
+                .ok_or_else(|| Error::invalid("lvm: stripe length overflows"))?;
+            let stripe_size = if stripe_count == 1 {
+                len
+            } else {
+                let stripe_size_sectors = parse_u64(seg, "stripe_size")?;
+                let stripe_size_bytes = stripe_size_sectors
+                    .checked_mul(SECTOR_SIZE)
+                    .ok_or_else(|| Error::invalid("lvm: stripe_size overflows"))?;
+                if stripe_size_bytes == 0
+                    || !stripe_size_bytes.is_power_of_two()
+                    || stripe_size_bytes > extent_bytes
+                    || extent_bytes % stripe_size_bytes != 0
+                {
+                    return Err(Error::invalid(format!(
+                        "lvm: invalid stripe_size {stripe_size_sectors} sectors for extent size {extent_bytes} bytes"
+                    )));
+                }
+                stripe_size_bytes
+            };
+            let mut stripe_list = Vec::with_capacity(stripe_count as usize);
+            for i in 0..stripe_count as usize {
+                let pv_name = &stripes[i * 2];
+                let start_pe = stripes[i * 2 + 1].parse::<u64>().map_err(|_| {
+                    Error::invalid(format!("lvm: invalid starting PE '{}'", stripes[i * 2 + 1]))
+                })?;
+                let pv_entry = pv_map.get(pv_name).ok_or_else(|| {
+                    Error::invalid(format!("lvm: segment references unknown PV '{pv_name}'"))
+                })?;
+                if pv_entry.pe_count > 0
+                    && start_pe
+                        .checked_add(extents_per_stripe)
+                        .is_none_or(|end| end > pv_entry.pe_count)
+                {
+                    return Err(Error::invalid(format!(
+                        "lvm: segment on PV '{pv_name}' exceeds pe_count {}",
+                        pv_entry.pe_count
+                    )));
+                }
+                let dev = pv_devices.get(&pv_entry.uuid).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "lvm: PV '{pv_name}' ({}) is not among the provided member devices",
+                        pv_entry.uuid
+                    ))
+                })?;
+                let dev_offset = pv_entry
+                    .pe_start
+                    .checked_mul(SECTOR_SIZE)
+                    .and_then(|base| {
+                        start_pe
+                            .checked_mul(extent_bytes)
+                            .and_then(|rel| base.checked_add(rel))
+                    })
+                    .ok_or_else(|| Error::invalid("lvm: segment physical offset overflows"))?;
+                let end = dev_offset
+                    .checked_add(stripe_len)
+                    .ok_or_else(|| Error::invalid("lvm: segment physical end overflows"))?;
+                if end > dev.size() {
+                    return Err(Error::invalid(format!(
+                        "lvm: segment on PV '{pv_name}' ({dev_offset}..{end}) exceeds device size {}",
+                        dev.size()
+                    )));
+                }
+                stripe_list.push(Stripe {
+                    dev: dev.clone(),
+                    dev_offset,
+                });
             }
             segments.push(Segment {
                 start,
                 len,
-                dev: dev.clone(),
-                dev_offset,
+                stripe_size,
+                stripes: stripe_list,
             });
         }
         if segments.is_empty() {
@@ -708,9 +798,7 @@ impl BlockDevice for LvmDevice {
             let pos = offset + done as u64;
             let (segment, within) = self.segment_at(pos)?;
             let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
-            segment
-                .dev
-                .read_at(segment.dev_offset + within, &mut buf[done..done + n])?;
+            segment.read_within(within, &mut buf[done..done + n])?;
             done += n;
         }
         Ok(())
@@ -726,9 +814,7 @@ impl BlockDevice for LvmDevice {
             let pos = offset + done as u64;
             let (segment, within) = self.segment_at(pos)?;
             let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
-            segment
-                .dev
-                .write_at(segment.dev_offset + within, &buf[done..done + n])?;
+            segment.write_within(within, &buf[done..done + n])?;
             done += n;
         }
         Ok(())
