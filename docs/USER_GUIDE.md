@@ -276,9 +276,9 @@ Rules:
 | `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
 | `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
-| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped or mirrored logical volume | PV label/PV header/MDA parsing; linear/striped segments and mirror images across one or more PVs |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored or RAID1 logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror and RAID1 images across one or more PVs |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
-| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset); degraded assembly for RAID-1/4/5/6/10 |
+| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10 |
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password or 48-digit recovery password |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
@@ -350,10 +350,10 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 
 | Format | Supported | Rejected / not implemented |
 |---|---|---|
-| VHD (`vhd:`) | Fixed and dynamic read/write; dynamic allocates 2 MiB blocks | Differencing disks |
-| VHDX (`vhdx:`) | Basic dynamic read/write for BAT states 0/2/3/6 | State-7 partial blocks/sector bitmaps, differencing, log replay |
-| qcow2 (`qcow2:`) | v2/v3 uncompressed read/write, refcounts, COW, read-only backing-file chains (relative paths, depth 8) | Internal snapshots, compressed clusters, external data files, internal encryption; backing chain requires file-backed image |
-| VMDK (`vmdk:`) | Monolithic/hosted sparse v1 read/write | Stream-optimized, split, flat, differencing |
+| VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, parent-name fallback); dynamic allocates 2 MiB blocks | Non-Windows parent locator platforms |
+| VHDX (`vhdx:`) | Dynamic and differencing read/write for BAT states 0/2/3/6, plus state-7 partial blocks via chunk sector bitmaps | Log replay |
+| qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, external data files, read-only backing-file chains (relative paths, depth 8) | Internal AES encryption, snapshot selection; backing chain and external data files require file-backed images |
+| VMDK (`vmdk:`) | Monolithic/hosted sparse v1, descriptors with FLAT/ZERO/SPARSE extents (monolithicFlat, twoGbMaxExtentFlat, twoGbMaxExtentSparse), stream-optimized compressed (read-only), and differencing parent chains read/write | SESPARSE and VMFS extents |
 
 CLI image creation supports raw sparse files and fixed VHD. Existing
 qcow2/VMDK/VHDX/dynamic VHD images can be opened and written through their
@@ -492,14 +492,13 @@ Notes:
 
 `md:m,m,...` reads Linux md metadata (0.90 and 1.x) and assembles an array
 from its member devices. It supports linear, RAID-0, RAID-1, RAID-4, RAID-5,
-RAID-6 and RAID-10 (near, far and offset layouts), with in-place parity
+RAID-6 and RAID-10 (near, far, offset and far-sets layouts), with in-place parity
 updates for writes.
 RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
 subset of their members when the remaining members can reconstruct the data:
 RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
 RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
-Reshape, journal, clustered, and RAID-10 far-sets mode 1 metadata are
-rejected with a clear error.
+Reshape, journal and clustered metadata are rejected with a clear error.
 
 ```sh
 # Inspect and serve a three-disk RAID-5 array
@@ -593,9 +592,9 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
 | `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
-| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped or mirror LV (thin/snapshot/RAID LVs are rejected). |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror or RAID1 LV (thin/snapshot/RAID5/6 LVs are rejected). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
-| Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
+| Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
 | Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, only standard volumes with PBKDF2 SHA-512/SHA-256, PIM 0 and a single XTS cipher are supported. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | macOS attaches image files; serve the backend with `buse nbd` instead. |

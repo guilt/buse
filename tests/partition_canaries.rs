@@ -374,6 +374,37 @@ fn canary_lvm_mirror_lv() {
 }
 
 #[test]
+fn canary_lvm_raid1_lv() {
+    // Native LVM2 RAID1 LV created with `lvcreate --type raid1 -m 1` on two
+    // 16 MiB loop devices in a Linux guest. Data images are on pv0/pv1 at PE 1
+    // (PE 0 holds the RAID metadata sub-LVs).
+    let a = mem(fixture_bytes("lvm-raid1-a.pv"));
+    let b = mem(fixture_bytes("lvm-raid1-b.pv"));
+    let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vg0/lv0").unwrap();
+    assert_eq!(lv.size(), 1024 * 1024);
+    assert!(!lv.read_only());
+
+    let mut tag = [0u8; 18];
+    lv.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LVM-RAID1-A");
+    let mut tag = [0u8; 18];
+    lv.read_at(512, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LVM-RAID1-B");
+
+    let patch = b"LVM raid1 write";
+    lv.write_at(1234, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    lv.read_at(1234, &mut got).unwrap();
+    assert_eq!(got, patch);
+    for dev in [&a, &b] {
+        let mut raw = vec![0u8; patch.len()];
+        dev.read_at(1024 * 1024 + 64 * 1024 + 1234, &mut raw)
+            .unwrap();
+        assert_eq!(raw, patch, "both RAID1 images must be updated");
+    }
+}
+
+#[test]
 fn cli_parts_canaries() {
     for (name, expected) in [
         (

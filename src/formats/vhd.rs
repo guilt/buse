@@ -1,12 +1,17 @@
-//! VHD (Virtual Hard Disk) image format backend: fixed and dynamic disks.
+//! VHD (Virtual Hard Disk) image format backend: fixed, dynamic and
+//! differencing disks.
 //!
-//! Differencing disks are rejected for now (parent locator resolution belongs
-//! to a higher layer). Dynamic VHDs allocate whole 2 MiB blocks on first write
-//! and mark all sectors present, matching common VM implementations.
+//! Differencing disks resolve their parent through W2ru/W2ku parent locators
+//! (falling back to the dynamic header parent name). Unwritten blocks and
+//! sectors read from the parent; writes allocate whole blocks and inherit the
+//! parent's data for untouched sectors. Dynamic VHDs allocate whole 2 MiB
+//! blocks on first write and mark all sectors present, matching common VM
+//! implementations.
 
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
 use crate::volumes::{be_u32, be_u64};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const FOOTER_SIZE: u64 = 512;
@@ -46,12 +51,7 @@ fn parse_footer(footer: &[u8; 512]) -> Result<Footer> {
     }
     let disk_type = be_u32(&footer[60..64]);
     match disk_type {
-        DISK_TYPE_FIXED | DISK_TYPE_DYNAMIC => {}
-        DISK_TYPE_DIFFERENCING => {
-            return Err(Error::unsupported(
-                "VHD: differencing disks (parent images) are not supported",
-            ));
-        }
+        DISK_TYPE_FIXED | DISK_TYPE_DYNAMIC | DISK_TYPE_DIFFERENCING => {}
         other => {
             return Err(Error::invalid(format!("VHD: unknown disk type {other}")));
         }
@@ -88,6 +88,7 @@ struct DynamicState {
 /// VHD image backend exposing the virtual disk as a [`BlockDevice`].
 pub struct VhdBackend {
     inner: Arc<dyn BlockDevice>,
+    parent: Option<Box<dyn BlockDevice>>,
     size: u64,
     read_only: bool,
     fixed: bool,
@@ -96,6 +97,10 @@ pub struct VhdBackend {
 
 impl VhdBackend {
     pub fn open(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        Self::open_depth(inner, 0)
+    }
+
+    pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
         if inner.size() < FOOTER_SIZE {
             return Err(Error::invalid("VHD: image is too small for a footer"));
         }
@@ -112,13 +117,15 @@ impl VhdBackend {
                 }
                 Ok(Self {
                     inner,
+                    parent: None,
                     size: footer.current_size,
                     read_only,
                     fixed: true,
                     dynamic: None,
                 })
             }
-            DISK_TYPE_DYNAMIC => {
+            DISK_TYPE_DYNAMIC | DISK_TYPE_DIFFERENCING => {
+                let differencing = footer.disk_type == DISK_TYPE_DIFFERENCING;
                 let data_offset = footer.data_offset;
                 if data_offset
                     .checked_add(DYN_HEADER_SIZE as u64)
@@ -140,6 +147,12 @@ impl VhdBackend {
                         "VHD: dynamic header checksum mismatch (stored {stored:#010x}, computed {computed:#010x})"
                     )));
                 }
+                let parent = if differencing {
+                    let parent_path = resolve_parent_path(&header, &*inner)?;
+                    Some(super::open_backing(&parent_path, depth + 1)?)
+                } else {
+                    None
+                };
                 let table_offset = be_u64(&header[16..24]);
                 let max_entries = be_u32(&header[28..32]) as usize;
                 let block_size = u64::from(be_u32(&header[32..36]));
@@ -187,6 +200,7 @@ impl VhdBackend {
                 }
                 Ok(Self {
                     inner,
+                    parent,
                     size: footer.current_size,
                     read_only,
                     fixed: false,
@@ -204,7 +218,147 @@ impl VhdBackend {
     }
 }
 
+fn decode_utf16(raw: &[u8], prefer_little_endian: bool) -> String {
+    let mut end = raw.len();
+    while end >= 2 && raw[end - 2] == 0 && raw[end - 1] == 0 {
+        end -= 2;
+    }
+    let pairs = &raw[..end - end % 2];
+    let mut be_hits = 0usize;
+    let mut le_hits = 0usize;
+    for pair in pairs.as_chunks::<2>().0 {
+        if pair[0] == 0 && pair[1] != 0 {
+            be_hits += 1;
+        } else if pair[1] == 0 && pair[0] != 0 {
+            le_hits += 1;
+        }
+    }
+    let little = if be_hits == 0 && le_hits == 0 {
+        prefer_little_endian
+    } else {
+        le_hits > be_hits
+    };
+    let units: Vec<u16> = pairs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| {
+            if little {
+                u16::from_le_bytes(*p)
+            } else {
+                u16::from_be_bytes(*p)
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn normalize_vhd_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    #[cfg(not(windows))]
+    let converted = trimmed.replace('\\', "/");
+    #[cfg(windows)]
+    let converted = trimmed.to_string();
+    converted
+}
+
+fn resolve_parent_path(header: &[u8], inner: &dyn BlockDevice) -> Result<PathBuf> {
+    let image_path = inner.path().ok_or_else(|| {
+        Error::unsupported(
+            "VHD: differencing parents require the image to be opened from a file path",
+        )
+    })?;
+    let base_dir = image_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut relative = Vec::new();
+    let mut absolute = Vec::new();
+    for i in 0..8 {
+        let at = 576 + i * 24;
+        let code = &header[at..at + 4];
+        if code == [0, 0, 0, 0] {
+            continue;
+        }
+        let data_space = be_u32(&header[at + 4..at + 8]) as u64;
+        let data_len = be_u32(&header[at + 8..at + 12]) as usize;
+        let data_offset = be_u64(&header[at + 16..at + 24]);
+        if data_len == 0 || data_len > 64 * 1024 {
+            continue;
+        }
+        if data_space.saturating_mul(512) < data_len as u64 {
+            return Err(Error::invalid("VHD: parent locator data exceeds space"));
+        }
+        let end = data_offset
+            .checked_add(data_len as u64)
+            .ok_or_else(|| Error::invalid("VHD: parent locator offset overflows"))?;
+        if end > inner.size() {
+            return Err(Error::invalid("VHD: parent locator extends beyond image"));
+        }
+        let mut raw = vec![0u8; data_len];
+        inner.read_at(data_offset, &mut raw)?;
+        let text = normalize_vhd_path(&decode_utf16(&raw, false));
+        if text.is_empty() {
+            continue;
+        }
+        if code == b"W2ru" || code == b"Wi2r" {
+            relative.push(text);
+        } else if code == b"W2ku" || code == b"Wi2k" {
+            absolute.push(text);
+        }
+    }
+    let parent_name = decode_utf16(&header[64..576], false);
+    let parent_name = normalize_vhd_path(&parent_name);
+    if !parent_name.is_empty() {
+        relative.push(parent_name);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for name in relative {
+        let path = Path::new(&name);
+        candidates.push(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir.join(path)
+        });
+    }
+    for name in absolute {
+        let path = Path::new(&name);
+        candidates.push(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir.join(path)
+        });
+    }
+    if candidates.is_empty() {
+        return Err(Error::invalid(
+            "VHD: differencing disk has no parent locator",
+        ));
+    }
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(Error::invalid(format!(
+        "VHD: differencing parent image not found (tried {})",
+        candidates
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    )))
+}
+
 impl VhdBackend {
+    fn read_parent(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        buf.fill(0);
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        let parent_size = parent.size();
+        if offset >= parent_size {
+            return Ok(());
+        }
+        let take = ((parent_size - offset) as usize).min(buf.len());
+        parent.read_at(offset, &mut buf[..take])
+    }
+
     fn dynamic_read(
         &self,
         inner: &dyn BlockDevice,
@@ -220,10 +374,11 @@ impl VhdBackend {
             let n = ((state.block_size - in_block) as usize).min(out.len());
             let entry = state.table[block_index];
             if entry == u32::MAX {
-                out[..n].fill(0);
+                self.read_parent(pos, &mut out[..n])?;
             } else {
                 let block_offset = u64::from(entry) * 512;
-                // Read sector-by-sector so absent bitmap bits produce zeros.
+                // Read sector-by-sector so absent bitmap bits fall back to the
+                // parent (differencing) or zeros (dynamic).
                 let mut done = 0usize;
                 while done < n {
                     let abs_in_block = in_block + done as u64;
@@ -231,14 +386,25 @@ impl VhdBackend {
                     let sec_off = (abs_in_block % 512) as usize;
                     let take = (512 - sec_off).min(n - done);
                     let mut sector = [0u8; 512];
+                    let mut present = false;
                     if sec < state.block_size / 512 {
                         let mut bitmap_byte = [0u8; 1];
                         inner.read_at(block_offset + sec / 8, &mut bitmap_byte)?;
-                        if bitmap_byte[0] & (0x80 >> (sec % 8)) != 0 {
-                            inner.read_at(
-                                block_offset + state.bitmap_size + sec * 512,
-                                &mut sector,
-                            )?;
+                        present = bitmap_byte[0] & (0x80 >> (sec % 8)) != 0;
+                    }
+                    if present {
+                        inner.read_at(block_offset + state.bitmap_size + sec * 512, &mut sector)?;
+                    } else {
+                        let virtual_offset = block_index as u64 * state.block_size + sec * 512;
+                        let parent_take = 512u64.min(
+                            self.parent
+                                .as_ref()
+                                .map_or(0, |p| p.size().saturating_sub(virtual_offset)),
+                        ) as usize;
+                        if parent_take > 0 {
+                            if let Some(parent) = &self.parent {
+                                parent.read_at(virtual_offset, &mut sector[..parent_take])?;
+                            }
                         }
                     }
                     out[done..done + take].copy_from_slice(&sector[sec_off..sec_off + take]);
@@ -281,9 +447,25 @@ impl VhdBackend {
             .checked_add(FOOTER_SIZE)
             .ok_or_else(|| Error::invalid("VHD: image size overflows"))?;
         inner.resize(new_size)?;
-        // Zero the block (bitmap + data) in case padding/old footer overlaps.
+        // Zero the block (bitmap + data) in case padding/old footer overlaps,
+        // then seed data from the parent for differencing disks.
         let zeros = vec![0u8; state.block_stride as usize];
         inner.write_at(new_block_offset, &zeros)?;
+        if self.parent.is_some() {
+            let mut data = vec![0u8; state.block_size as usize];
+            let virtual_offset = block_index as u64 * state.block_size;
+            let parent_take = self
+                .parent
+                .as_ref()
+                .map_or(0, |p| p.size().saturating_sub(virtual_offset))
+                .min(state.block_size) as usize;
+            if parent_take > 0 {
+                if let Some(parent) = &self.parent {
+                    parent.read_at(virtual_offset, &mut data[..parent_take])?;
+                }
+            }
+            inner.write_at(new_block_offset + state.bitmap_size, &data)?;
+        }
         // Mark all sectors present in the block bitmap.
         let bitmap = vec![0xFFu8; state.bitmap_size as usize];
         inner.write_at(new_block_offset, &bitmap)?;
@@ -323,6 +505,7 @@ impl VhdBackend {
                 let bitmap_off = block_offset + sec / 8;
                 let mut byte = [0u8; 1];
                 inner.read_at(bitmap_off, &mut byte)?;
+                let was_present = byte[0] & (0x80 >> (sec % 8)) != 0;
                 byte[0] |= 0x80 >> (sec % 8);
                 inner.write_at(bitmap_off, &byte)?;
                 let data_off = block_offset + state.bitmap_size + abs_in_block;
@@ -330,7 +513,16 @@ impl VhdBackend {
                     inner.write_at(data_off, &input[done..done + take])?;
                 } else {
                     let mut sector = [0u8; 512];
-                    inner.read_at(block_offset + state.bitmap_size + sec * 512, &mut sector)?;
+                    if was_present {
+                        inner.read_at(block_offset + state.bitmap_size + sec * 512, &mut sector)?;
+                    } else if let Some(parent) = &self.parent {
+                        let virtual_offset = block_index as u64 * state.block_size + sec * 512;
+                        let parent_take =
+                            parent.size().saturating_sub(virtual_offset).min(512) as usize;
+                        if parent_take > 0 {
+                            parent.read_at(virtual_offset, &mut sector[..parent_take])?;
+                        }
+                    }
                     sector[sec_off..sec_off + take].copy_from_slice(&input[done..done + take]);
                     inner.write_at(block_offset + state.bitmap_size + sec * 512, &sector)?;
                 }

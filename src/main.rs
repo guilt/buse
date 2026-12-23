@@ -63,7 +63,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     enc@CIPHER:\"<key-spec>\":(<m>)       sector encryption (crypto feature;
                                         see `buse ciphers`; e.g. aes-256-xts)
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
-                                        linear/0/1/4/5/6/10 near/far/offset;
+                                        linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10)
     luks:\"<key-spec>\":(<image>)         unlock LUKS1/LUKS2 (crypto feature)
     bitlocker:\"<key-spec>\":(<image>)    unlock BitLocker password/recovery

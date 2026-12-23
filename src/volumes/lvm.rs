@@ -685,35 +685,53 @@ fn parse_lv_segments(
                     mirrors: vec![set],
                 });
             }
-            "mirror" => {
-                let mirror_count = parse_u64(seg, "mirror_count")?;
-                if mirror_count == 0 {
-                    return Err(Error::invalid("lvm: mirror segment has zero mirrors"));
-                }
-                let mirrors = array(seg, "mirrors")
-                    .ok_or_else(|| Error::invalid("lvm: mirror segment has no mirrors array"))?;
-                let expected = mirror_count
-                    .checked_mul(2)
-                    .and_then(|count| usize::try_from(count).ok())
-                    .ok_or_else(|| Error::invalid("lvm: mirror_count is too large"))?;
-                if mirrors.len() != expected {
+            "mirror" | "raid1" => {
+                let is_raid1 = segment_type == "raid1";
+                let count_name = if is_raid1 {
+                    "device_count"
+                } else {
+                    "mirror_count"
+                };
+                let array_name = if is_raid1 { "raids" } else { "mirrors" };
+                let count = parse_u64(seg, count_name)?;
+                if count == 0 {
                     return Err(Error::invalid(format!(
-                        "lvm: mirror_count {mirror_count} does not match {} mirrors entries",
-                        mirrors.len()
+                        "lvm: {segment_type} segment has zero images"
                     )));
                 }
-                let mut sets = Vec::with_capacity(mirror_count as usize);
-                for i in 0..mirror_count as usize {
-                    let sub_name = &mirrors[i * 2];
-                    let sub_start_extent = mirrors[i * 2 + 1].parse::<u64>().map_err(|_| {
+                let entries = array(seg, array_name).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "lvm: {segment_type} segment has no {array_name} array"
+                    ))
+                })?;
+                let expected = count
+                    .checked_mul(2)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| Error::invalid(format!("lvm: {count_name} is too large")))?;
+                if entries.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "lvm: {count_name} {count} does not match {} {array_name} entries",
+                        entries.len()
+                    )));
+                }
+                let mut sets = Vec::with_capacity(count as usize);
+                for i in 0..count as usize {
+                    let (sub_name, sub_start_extent) = if is_raid1 {
+                        // RAID1 stores pairs of (rmeta, rimage); only the data
+                        // image participates in the logical volume mapping.
+                        (entries[i * 2 + 1].clone(), 0u64)
+                    } else {
+                        let sub_start = entries[i * 2 + 1].parse::<u64>().map_err(|_| {
+                            Error::invalid(format!(
+                                "lvm: invalid mirror starting extent '{}'",
+                                entries[i * 2 + 1]
+                            ))
+                        })?;
+                        (entries[i * 2].clone(), sub_start)
+                    };
+                    let sub_entries = lv_block(vg_entries, &sub_name).ok_or_else(|| {
                         Error::invalid(format!(
-                            "lvm: invalid mirror starting extent '{}'",
-                            mirrors[i * 2 + 1]
-                        ))
-                    })?;
-                    let sub_entries = lv_block(vg_entries, sub_name).ok_or_else(|| {
-                        Error::invalid(format!(
-                            "lvm: mirror references unknown logical volume '{sub_name}'"
+                            "lvm: {segment_type} references unknown logical volume '{sub_name}'"
                         ))
                     })?;
                     let sub_segments = parse_lv_segments(
@@ -726,7 +744,7 @@ fn parse_lv_segments(
                     )?;
                     if sub_segments.len() != 1 {
                         return Err(Error::unsupported(format!(
-                            "lvm: mirror image '{sub_name}' must have a single segment"
+                            "lvm: {segment_type} image '{sub_name}' must have a single segment"
                         )));
                     }
                     let sub = sub_segments.into_iter().next().expect("checked length");
@@ -735,7 +753,7 @@ fn parse_lv_segments(
                         .ok_or_else(|| Error::invalid("lvm: mirror image start overflows"))?;
                     if sub.start != expected_start || sub.len != len || sub.mirrors.len() != 1 {
                         return Err(Error::unsupported(format!(
-                            "lvm: mirror image '{sub_name}' does not match the mirror segment"
+                            "lvm: {segment_type} image '{sub_name}' does not match the {segment_type} segment"
                         )));
                     }
                     sets.push(sub.mirrors.into_iter().next().expect("checked length"));
@@ -748,7 +766,7 @@ fn parse_lv_segments(
             }
             other => {
                 return Err(Error::unsupported(format!(
-                    "lvm: unsupported segment type '{other}' (only linear, striped and mirror LVs are supported)"
+                    "lvm: unsupported segment type '{other}' (only linear, striped, mirror and raid1 LVs are supported)"
                 )));
             }
         }

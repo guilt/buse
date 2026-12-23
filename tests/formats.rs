@@ -6,6 +6,7 @@ use buse::backends::{BackendSpec, MemoryBackend};
 use buse::formats;
 use buse::vhd;
 use buse::BlockDevice;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -233,6 +234,742 @@ impl ReadAtCompat for std::fs::File {
         }
         Ok(())
     }
+}
+
+fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+fn patch_vhdx_differencing(child: &Path, parent_name: &str) {
+    let file_parameters = [
+        0x37, 0x67, 0xa1, 0xca, 0x36, 0xfa, 0x43, 0x4d, 0xb3, 0xb6, 0x33, 0xf0, 0xaa, 0x44, 0xe7,
+        0x6b,
+    ];
+    let bat_guid = [
+        0x66, 0x77, 0xc2, 0x2d, 0x23, 0xf6, 0x00, 0x42, 0x9d, 0x64, 0x11, 0x5e, 0x9b, 0xfd, 0x4a,
+        0x08,
+    ];
+    let metadata_guid = [
+        0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b, 0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f, 0x88,
+        0x6e,
+    ];
+    let parent_guid = [
+        0x2d, 0x5f, 0xd3, 0xa8, 0x0b, 0xb3, 0x4d, 0x45, 0xab, 0xf7, 0xd3, 0xd8, 0x48, 0x34, 0xab,
+        0x0c,
+    ];
+    let locator_type = [
+        0xb7, 0xef, 0x4a, 0xb0, 0x9e, 0xd1, 0x81, 0x4a, 0xb7, 0x89, 0x25, 0xb8, 0xe9, 0x44, 0x59,
+        0x13,
+    ];
+    let mut table = [0u8; 64 * 1024];
+    file_read_at(child, 192 * 1024, &mut table);
+    let count = u32::from_le_bytes(table[8..12].try_into().unwrap()) as usize;
+    let mut bat_offset = 0u64;
+    let mut md_offset = 0u64;
+    let mut md_len = 0usize;
+    for i in 0..count {
+        let entry = &table[16 + i * 32..48 + i * 32];
+        let off = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+        let len = u32::from_le_bytes(entry[24..28].try_into().unwrap()) as usize;
+        if entry[0..16] == bat_guid {
+            bat_offset = off;
+        } else if entry[0..16] == metadata_guid {
+            md_offset = off;
+            md_len = len;
+        }
+    }
+    assert_ne!(bat_offset, 0);
+    assert!(md_len >= 64 * 1024);
+    let mut md = vec![0u8; md_len];
+    file_read_at(child, md_offset, &mut md);
+    assert_eq!(&md[0..8], b"metadata");
+    let n = u16::from_le_bytes(md[10..12].try_into().unwrap()) as usize;
+    let mut file_params_offset = None;
+    let mut free = 64 * 1024usize;
+    for i in 0..n {
+        let entry = &md[32 + i * 32..64 + i * 32];
+        let off = u32::from_le_bytes(entry[16..20].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(entry[20..24].try_into().unwrap()) as usize;
+        if entry[0..16] == file_parameters {
+            file_params_offset = Some(off);
+        }
+        free = free.max((off + len + 7) & !7);
+    }
+    let fp = file_params_offset.unwrap();
+    let flags = u32::from_le_bytes(md[fp + 4..fp + 8].try_into().unwrap()) | 2;
+    md[fp + 4..fp + 8].copy_from_slice(&flags.to_le_bytes());
+
+    let key = utf16le("relative_path");
+    let value = utf16le(parent_name);
+    let key_off = 32u32;
+    let val_off = 32 + key.len() as u32;
+    let mut blob = vec![0u8; 32 + key.len() + value.len()];
+    blob[0..16].copy_from_slice(&locator_type);
+    blob[18..20].copy_from_slice(&1u16.to_le_bytes());
+    blob[20..24].copy_from_slice(&key_off.to_le_bytes());
+    blob[24..28].copy_from_slice(&val_off.to_le_bytes());
+    blob[28..30].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    blob[30..32].copy_from_slice(&(value.len() as u16).to_le_bytes());
+    blob[32..32 + key.len()].copy_from_slice(&key);
+    blob[32 + key.len()..].copy_from_slice(&value);
+    md[free..free + blob.len()].copy_from_slice(&blob);
+    let e = &mut md[32 + n * 32..64 + n * 32];
+    e.fill(0);
+    e[0..16].copy_from_slice(&parent_guid);
+    e[16..20].copy_from_slice(&(free as u32).to_le_bytes());
+    e[20..24].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+    e[24..28].copy_from_slice(&6u32.to_le_bytes());
+    md[10..12].copy_from_slice(&((n + 1) as u16).to_le_bytes());
+    file_write_at(child, md_offset, &md);
+    // Leave the single payload block NOT_PRESENT so reads fall back to parent.
+    file_write_at(child, bat_offset, &0u64.to_le_bytes());
+}
+
+#[test]
+fn vhdx_differencing_parent_chain() {
+    if !qemu_img() {
+        eprintln!("skipping vhdx differencing test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vhdx-diff");
+    let parent = dir.join("parent.vhdx");
+    assert!(qemu_create(&parent, "vhdx", "4M", &[]));
+    let size = 4 * 1024 * 1024usize;
+    let base = pattern(0x71D1, size);
+    let parent_dev = BackendSpec::parse(&format!("vhdx:{}", parent.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(parent_dev.size(), size as u64);
+    parent_dev.write_at(0, &base).unwrap();
+    parent_dev.flush().unwrap();
+    drop(parent_dev);
+    let parent_before = std::fs::read(&parent).unwrap();
+
+    let child = dir.join("child.vhdx");
+    assert!(qemu_create(&child, "vhdx", "4M", &[]));
+    patch_vhdx_differencing(&child, "parent.vhdx");
+
+    let child_dev = BackendSpec::parse(&format!("vhdx:{}", child.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(child_dev.size(), size as u64);
+    let mut inherited = vec![0u8; size];
+    child_dev.read_at(0, &mut inherited).unwrap();
+    assert_eq!(inherited, base, "VHDX child did not inherit parent");
+
+    let patch = pattern(0x7222, 70_000);
+    child_dev.write_at(123_456, &patch).unwrap();
+    child_dev.flush().unwrap();
+    drop(child_dev);
+    let mut expected = base.clone();
+    expected[123_456..123_456 + patch.len()].copy_from_slice(&patch);
+    let reopened = BackendSpec::parse(&format!("vhdx:{}", child.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut after = vec![0u8; size];
+    reopened.read_at(0, &mut after).unwrap();
+    assert_eq!(after, expected, "VHDX differencing write mismatch");
+    assert_eq!(
+        std::fs::read(&parent).unwrap(),
+        parent_before,
+        "VHDX parent was modified"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qcow2_refcount_orders() {
+    if !qemu_img() {
+        eprintln!("skipping qcow2 refcount-order tests: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("qcow2-refcounts");
+    for bits in [1u32, 2, 4, 8, 16, 32, 64] {
+        let path = dir.join(format!("rc{bits}.qcow2"));
+        let opt = format!("refcount_bits={bits}");
+        assert!(
+            qemu_create(&path, "qcow2", "4M", &[opt.as_str()]),
+            "failed to create refcount_bits={bits} image"
+        );
+        let spec = format!("qcow2:{}", path.display());
+        let dev = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
+        let size = dev.size();
+        exercise(&*dev, size);
+        drop(dev);
+        qemu_check(&path);
+
+        let reopened = BackendSpec::parse(&spec).unwrap().open(true).unwrap();
+        let mut got = vec![0u8; 4096];
+        reopened.read_at(0, &mut got).unwrap();
+        assert_eq!(got, pattern(0x100, 4096), "refcount_bits={bits}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vmdk_descriptor_extents_flat_and_split() {
+    if !qemu_img() {
+        eprintln!("skipping vmdk descriptor tests: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vmdk-extents");
+    for subformat in [
+        "monolithicFlat",
+        "twoGbMaxExtentFlat",
+        "twoGbMaxExtentSparse",
+    ] {
+        let path = dir.join(format!("{subformat}.vmdk"));
+        let opt = format!("subformat={subformat}");
+        assert!(
+            qemu_create(&path, "vmdk", "4M", &[opt.as_str()]),
+            "failed to create {subformat} vmdk"
+        );
+        let spec = format!("vmdk:{}", path.display());
+        let parsed = BackendSpec::parse(&spec).unwrap();
+        let dev = parsed.open(false).unwrap_or_else(|e| panic!("{spec}: {e}"));
+        assert_eq!(dev.size(), 4 * 1024 * 1024, "{subformat}");
+        let size = dev.size();
+        exercise(&*dev, size);
+        drop(dev);
+        qemu_check(&path);
+
+        let reopened = parsed.open(true).unwrap();
+        let mut got = vec![0u8; 4096];
+        reopened.read_at(0, &mut got).unwrap();
+        assert_eq!(got, pattern(0x100, 4096), "{subformat}");
+
+        // Auto-detection sees the descriptor text as VMDK.
+        let raw = BackendSpec::parse(&format!("file:{}", path.display()))
+            .unwrap()
+            .open(true)
+            .unwrap();
+        let auto = formats::open_auto(raw).unwrap();
+        let mut got = vec![0u8; 4096];
+        auto.read_at(0, &mut got).unwrap();
+        assert_eq!(got, pattern(0x100, 4096), "{subformat} auto-detect");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn file_read_at(path: &Path, offset: u64, buf: &mut [u8]) {
+    let mut f = std::fs::File::open(path).unwrap();
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    f.read_exact(buf).unwrap();
+}
+
+fn file_write_at(path: &Path, offset: u64, buf: &[u8]) {
+    let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    f.write_all(buf).unwrap();
+}
+
+#[test]
+fn vhdx_partial_block_sector_bitmap() {
+    if !qemu_img() {
+        eprintln!("skipping vhdx partial-block test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vhdx-partial");
+    let path = dir.join("partial.vhdx");
+    assert!(qemu_create(&path, "vhdx", "4M", &[]));
+
+    // Read the BAT region location from the primary region table.
+    let mut region_table = [0u8; 64 * 1024];
+    file_read_at(&path, 192 * 1024, &mut region_table);
+    assert_eq!(&region_table[0..4], b"regi");
+    let region_count = u32::from_le_bytes(region_table[8..12].try_into().unwrap()) as usize;
+    let mut bat_offset = 0u64;
+    for i in 0..region_count {
+        let entry = &region_table[16 + i * 32..48 + i * 32];
+        if entry[0..16]
+            == [
+                0x66, 0x77, 0xc2, 0x2d, 0x23, 0xf6, 0x00, 0x42, 0x9d, 0x64, 0x11, 0x5e, 0x9b, 0xfd,
+                0x4a, 0x08,
+            ]
+        {
+            bat_offset = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+        }
+    }
+    assert_ne!(bat_offset, 0);
+
+    // Append a payload block (state 7) and a 1 MiB sector bitmap block (state 6).
+    let file_len = std::fs::metadata(&path).unwrap().len();
+    let payload_offset = file_len.div_ceil(1024 * 1024) * 1024 * 1024;
+    let block_size = 8 * 1024 * 1024u64;
+    let bitmap_offset = payload_offset + block_size;
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(bitmap_offset + 1024 * 1024).unwrap();
+    let payload = pattern(0x5157, block_size as usize);
+    file_write_at(&path, payload_offset, &payload);
+    let mut bitmap = vec![0u8; 1024 * 1024];
+    // Present sectors (LSB-first within each bitmap byte): 0, 10, 11 and 8191.
+    for sec in [0usize, 10, 11, 8191] {
+        bitmap[sec / 8] |= 1 << (sec % 8);
+    }
+    file_write_at(&path, bitmap_offset, &bitmap);
+    file_write_at(&path, bat_offset, &(payload_offset | 7).to_le_bytes());
+    let bitmap_entry = bat_offset + 512 * 8;
+    file_write_at(&path, bitmap_entry, &(bitmap_offset | 6).to_le_bytes());
+
+    let spec = format!("vhdx:{}", path.display());
+    let dev = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
+    assert_eq!(dev.size(), 4 * 1024 * 1024);
+    let mut got = vec![0u8; 4 * 1024 * 1024];
+    dev.read_at(0, &mut got).unwrap();
+    let mut expected = vec![0u8; got.len()];
+    for sec in [0usize, 10, 11, 8191] {
+        let start = sec * 512;
+        expected[start..start + 512].copy_from_slice(&payload[start..start + 512]);
+    }
+    assert_eq!(got, expected);
+
+    // Writing a partial block materializes any absent sectors as zeros.
+    let patch = pattern(0x7777, 600);
+    dev.write_at(10 * 512 + 100, &patch).unwrap();
+    let mut after = vec![0u8; 4 * 1024 * 1024];
+    dev.read_at(0, &mut after).unwrap();
+    expected[10 * 512 + 100..10 * 512 + 700].copy_from_slice(&patch);
+    assert_eq!(after, expected);
+
+    // BAT payload entry is now fully present (state 6).
+    let mut bat_entry = [0u8; 8];
+    file_read_at(&path, bat_offset, &mut bat_entry);
+    assert_eq!(u64::from_le_bytes(bat_entry) & 7, 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn vhd_checksum(bytes: &[u8], skip_at: usize, skip_len: usize) -> u32 {
+    let mut sum = 0u32;
+    for (i, &b) in bytes.iter().enumerate() {
+        if i >= skip_at && i < skip_at + skip_len {
+            continue;
+        }
+        sum = sum.wrapping_add(u32::from(b));
+    }
+    !sum
+}
+
+fn build_differencing_vhd(parent: &Path, child: &Path, size: u64) {
+    let parent_bytes = std::fs::read(parent).unwrap();
+    let parent_footer = &parent_bytes[parent_bytes.len() - 512..];
+    let mut buf = vec![0u8; 4096];
+    // Dynamic header at offset 512.
+    let hdr = &mut buf[512..1536];
+    hdr[0..8].copy_from_slice(b"cxsparse");
+    hdr[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+    hdr[16..24].copy_from_slice(&1536u64.to_be_bytes());
+    hdr[24..28].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    let blocks = size.div_ceil(2 * 1024 * 1024) as u32;
+    hdr[28..32].copy_from_slice(&blocks.to_be_bytes());
+    hdr[32..36].copy_from_slice(&(2 * 1024 * 1024u32).to_be_bytes());
+    hdr[40..56].copy_from_slice(&parent_footer[68..84]);
+    hdr[56..60].copy_from_slice(&parent_footer[24..28]);
+    for (i, u) in "parent.vhd".encode_utf16().enumerate() {
+        hdr[64 + i * 2..66 + i * 2].copy_from_slice(&u.to_be_bytes());
+    }
+    let path_units: Vec<u16> = "parent.vhd".encode_utf16().collect();
+    let path_bytes: Vec<u8> = path_units.iter().flat_map(|u| u.to_be_bytes()).collect();
+    hdr[576..580].copy_from_slice(b"W2ru");
+    hdr[580..584].copy_from_slice(&1u32.to_be_bytes());
+    hdr[584..588].copy_from_slice(&(path_bytes.len() as u32).to_be_bytes());
+    hdr[592..600].copy_from_slice(&2048u64.to_be_bytes());
+    let hdr_crc = vhd_checksum(hdr, 36, 4);
+    hdr[36..40].copy_from_slice(&hdr_crc.to_be_bytes());
+    // BAT: all blocks unallocated (read from parent).
+    for i in 0..blocks as usize {
+        buf[1536 + i * 4..1540 + i * 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    }
+    buf[2048..2048 + path_bytes.len()].copy_from_slice(&path_bytes);
+    // Footer at end and copy at start.
+    let mut footer = vec![0u8; 512];
+    footer[0..8].copy_from_slice(b"conectix");
+    footer[8..12].copy_from_slice(&2u32.to_be_bytes());
+    footer[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    footer[16..24].copy_from_slice(&512u64.to_be_bytes());
+    footer[28..32].copy_from_slice(b"test");
+    footer[32..36].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    footer[36..40].copy_from_slice(b"Wi2k");
+    footer[40..48].copy_from_slice(&size.to_be_bytes());
+    footer[48..56].copy_from_slice(&size.to_be_bytes());
+    footer[60..64].copy_from_slice(&4u32.to_be_bytes());
+    footer[68..84].copy_from_slice(&[0x22; 16]);
+    let crc = vhd_checksum(&footer, 64, 4);
+    footer[64..68].copy_from_slice(&crc.to_be_bytes());
+    buf[0..512].copy_from_slice(&footer);
+    buf[3584..4096].copy_from_slice(&footer);
+    std::fs::write(child, &buf).unwrap();
+}
+
+#[test]
+fn vhd_differencing_parent_chain() {
+    if !qemu_img() {
+        eprintln!("skipping vhd differencing test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vhd-diff");
+    let parent = dir.join("parent.vhd");
+    assert!(qemu_create(&parent, "vpc", "4M", &["subformat=dynamic"]));
+    let parent_dev = BackendSpec::parse(&format!("vhd:{}", parent.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let parent_size = parent_dev.size();
+    assert!(parent_size > 4 * 1024 * 1024);
+    let base = pattern(0xA1A1, parent_size as usize);
+    parent_dev.write_at(0, &base).unwrap();
+    parent_dev.flush().unwrap();
+    drop(parent_dev);
+    let parent_before = std::fs::read(&parent).unwrap();
+
+    let child = dir.join("child.vhd");
+    build_differencing_vhd(&parent, &child, parent_size);
+    let dev = BackendSpec::parse(&format!("vhd:{}", child.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(dev.size(), parent_size);
+    let mut got = vec![0u8; parent_size as usize];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, base);
+
+    // Partial write allocates the block, inheriting parent data elsewhere.
+    let patch = pattern(0xC0C0, 1000);
+    dev.write_at(70_000, &patch).unwrap();
+    let mut after = vec![0u8; parent_size as usize];
+    dev.read_at(0, &mut after).unwrap();
+    let mut expected = base.clone();
+    expected[70_000..71_000].copy_from_slice(&patch);
+    assert_eq!(after, expected);
+    dev.flush().unwrap();
+    drop(dev);
+
+    assert_eq!(
+        std::fs::read(&parent).unwrap(),
+        parent_before,
+        "parent image was modified"
+    );
+    let reopened = BackendSpec::parse(&format!("vhd:{}", child.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut persisted = vec![0u8; 1000];
+    reopened.read_at(70_000, &mut persisted).unwrap();
+    assert_eq!(persisted, patch);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qcow2_compressed_clusters_and_snapshots() {
+    if !qemu_img() {
+        eprintln!("skipping qcow2 compressed/snapshot tests: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("qcow2-compressed");
+    let size = 2 * 1024 * 1024usize;
+    let raw_data = pattern(0xC011, size);
+    let raw_path = dir.join("raw.bin");
+    std::fs::write(&raw_path, &raw_data).unwrap();
+    let comp = dir.join("comp.qcow2");
+    let out = Command::new("qemu-img")
+        .args(["convert", "-f", "raw", "-O", "qcow2", "-c"])
+        .arg(&raw_path)
+        .arg(&comp)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img convert -c failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dev = BackendSpec::parse(&format!("qcow2:{}", comp.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let mut got = vec![0u8; size];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, raw_data, "compressed read mismatch");
+
+    // Writing to a compressed image replaces the compressed cluster with a
+    // standard COW cluster while keeping the rest intact.
+    let patch = pattern(0xD00D, 150_000);
+    dev.write_at(40_000, &patch).unwrap();
+    dev.flush().unwrap();
+    drop(dev);
+    qemu_check(&comp);
+    let mut expected = raw_data.clone();
+    expected[40_000..190_000].copy_from_slice(&patch);
+    let reopened = BackendSpec::parse(&format!("qcow2:{}", comp.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut after = vec![0u8; size];
+    reopened.read_at(0, &mut after).unwrap();
+    assert_eq!(after, expected, "compressed COW mismatch");
+
+    // Internal snapshot: active reads see new writes, snapshot is preserved
+    // and can be restored by qemu-img after buse writes.
+    let snap = dir.join("snap.qcow2");
+    assert!(qemu_create(&snap, "qcow2", "2M", &[]));
+    let base = pattern(0x5A5A, size);
+    let dev = BackendSpec::parse(&format!("qcow2:{}", snap.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    dev.write_at(0, &base).unwrap();
+    dev.flush().unwrap();
+    drop(dev);
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-c", "snap1", &snap.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "snapshot create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dev = BackendSpec::parse(&format!("qcow2:{}", snap.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let patch = pattern(0x9999, 70_000);
+    dev.write_at(123_456, &patch).unwrap();
+    // Also allocate a previously unallocated cluster in a new L2 table.
+    let tail = pattern(0x8888, 4096);
+    dev.write_at((size - 4096) as u64, &tail).unwrap();
+    dev.flush().unwrap();
+    drop(dev);
+    qemu_check(&snap);
+
+    let mut expected = base.clone();
+    expected[123_456..193_456].copy_from_slice(&patch);
+    expected[size - 4096..].copy_from_slice(&tail);
+    let dev = BackendSpec::parse(&format!("qcow2:{}", snap.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut got = vec![0u8; size];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected, "active image after snapshot write");
+    drop(dev);
+
+    let out = Command::new("qemu-img")
+        .args(["snapshot", "-a", "snap1", &snap.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "snapshot apply failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    qemu_check(&snap);
+    let dev = BackendSpec::parse(&format!("qcow2:{}", snap.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut got = vec![0u8; size];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, base, "snapshot content was modified");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qcow2_external_data_file() {
+    if !qemu_img() {
+        eprintln!("skipping qcow2 external-data-file test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("qcow2-extdata");
+    let out = Command::new("qemu-img")
+        .current_dir(&dir)
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "-o",
+            "data_file=ext.raw",
+            "ext.qcow2",
+            "2M",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img create data_file failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let img = dir.join("ext.qcow2");
+    let dev = BackendSpec::parse(&format!("qcow2:{}", img.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let size = 2 * 1024 * 1024usize;
+    assert_eq!(dev.size(), size as u64);
+    let mut model = vec![0u8; size];
+    // Write cluster 0 (external offset 0), a middle cluster, and tail data.
+    for (off, len, seed) in [
+        (0usize, 5000usize, 0xE1),
+        (70_000, 300_000, 0xE2),
+        (size - 4096, 4096, 0xE3),
+    ] {
+        let data = pattern(seed, len);
+        dev.write_at(off as u64, &data).unwrap();
+        model[off..off + len].copy_from_slice(&data);
+    }
+    // Partial-sector overwrite in a fresh cluster.
+    let patch = pattern(0xE4, 333);
+    dev.write_at(600_000, &patch).unwrap();
+    model[600_000..600_333].copy_from_slice(&patch);
+    dev.flush().unwrap();
+    drop(dev);
+
+    let mut got = vec![0u8; size];
+    let reopened = BackendSpec::parse(&format!("qcow2:{}", img.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    reopened.read_at(0, &mut got).unwrap();
+    assert_eq!(got, model);
+
+    let out = Command::new("qemu-img")
+        .current_dir(&dir)
+        .args(["check", &img.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img check failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Guest data really lives in the external raw file.
+    let ext = std::fs::read(dir.join("ext.raw")).unwrap();
+    assert_eq!(&ext[..5000], &model[..5000]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vmdk_stream_optimized_and_differencing() {
+    if !qemu_img() {
+        eprintln!("skipping vmdk stream/differencing test: qemu-img not installed");
+        return;
+    }
+    let dir = temp_dir("vmdk-stream-diff");
+    let size = 4 * 1024 * 1024usize;
+    let raw = pattern(0x51A1, size);
+    let raw_path = dir.join("raw.bin");
+    std::fs::write(&raw_path, &raw).unwrap();
+    let stream = dir.join("stream.vmdk");
+    let out = Command::new("qemu-img")
+        .args([
+            "convert",
+            "-f",
+            "raw",
+            "-O",
+            "vmdk",
+            "-o",
+            "subformat=streamOptimized",
+        ])
+        .arg(&raw_path)
+        .arg(&stream)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img streamOptimized convert failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dev = BackendSpec::parse(&format!("vmdk:{}", stream.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(dev.size(), size as u64);
+    assert!(dev.read_only());
+    let mut got = vec![0u8; size];
+    dev.read_at(0, &mut got).unwrap();
+    assert_eq!(got, raw, "streamOptimized read mismatch");
+    assert!(dev.write_at(0, b"x").is_err());
+    drop(dev);
+    let raw_auto = BackendSpec::parse(&format!("file:{}", stream.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let auto = formats::open_auto(raw_auto).unwrap();
+    let mut got = vec![0u8; size];
+    auto.read_at(0, &mut got).unwrap();
+    assert_eq!(got, raw, "streamOptimized auto-detect mismatch");
+
+    // Differencing child with embedded descriptor and parentFileNameHint.
+    let parent = dir.join("parent.vmdk");
+    assert!(qemu_create(&parent, "vmdk", "4M", &[]));
+    let base = pattern(0xD1FF, size);
+    let parent_dev = BackendSpec::parse(&format!("vmdk:{}", parent.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert_eq!(parent_dev.size(), size as u64);
+    parent_dev.write_at(0, &base).unwrap();
+    parent_dev.flush().unwrap();
+    drop(parent_dev);
+    let parent_before = std::fs::read(&parent).unwrap();
+
+    let child = dir.join("child.vmdk");
+    let out = Command::new("qemu-img")
+        .current_dir(&dir)
+        .args([
+            "create",
+            "-f",
+            "vmdk",
+            "-b",
+            "parent.vmdk",
+            "-F",
+            "vmdk",
+            "child.vmdk",
+            "4M",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-img differencing vmdk failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child_dev = BackendSpec::parse(&format!("vmdk:{}", child.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let mut inherited = vec![0u8; size];
+    child_dev.read_at(0, &mut inherited).unwrap();
+    assert_eq!(inherited, base, "differencing child did not inherit parent");
+
+    let patch = pattern(0xC1D, 70_000);
+    child_dev.write_at(123_456, &patch).unwrap();
+    child_dev.flush().unwrap();
+    drop(child_dev);
+    let mut expected = base.clone();
+    expected[123_456..123_456 + patch.len()].copy_from_slice(&patch);
+    let reopened = BackendSpec::parse(&format!("vmdk:{}", child.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut after = vec![0u8; size];
+    reopened.read_at(0, &mut after).unwrap();
+    assert_eq!(after, expected, "differencing child write mismatch");
+    assert_eq!(
+        std::fs::read(&parent).unwrap(),
+        parent_before,
+        "VMDK parent was modified"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -4,6 +4,31 @@ All notable changes to `buse` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-23
+
+### Added
+- Linux LVM2 RAID1 logical volumes (`type = "raid1"`): maps `rimage_*`
+  data images with read failover and writes to every image; native LVM RAID1
+  PV fixtures included.
+- qcow2 images using any `refcount_order` from 1 to 63 (1-bit through
+  64-bit big-endian refcount entries).
+- VMDK text descriptors with `FLAT`, `ZERO` and `SPARSE` extents, covering
+  monolithicFlat, twoGbMaxExtentFlat and twoGbMaxExtentSparse images, plus
+  VMDK descriptor auto-detection.
+- VHD differencing disks: `W2ru`/`W2ku` parent locator and parent-name
+  resolution, parent fallback for unallocated blocks/sectors, and writes that
+  allocate blocks seeded from the parent.
+- VHDX partial blocks (BAT state 7) read through their chunk sector bitmap
+  (LSB-first) and materialized on write; VHDX differencing disks resolved via
+  the parent locator metadata item with parent inheritance and writes.
+- qcow2 deflate-compressed cluster reads and copy-on-write replacement,
+  internal-snapshot-preserving active-image writes, and external data files.
+- VMDK stream-optimized deflate-compressed images (read-only, marker and
+  footer-based grain directories) and differencing disks with
+  `parentFileNameHint` inheritance.
+- md RAID-10 far-sets layouts (superblock far-sets modes 1 and 2): members are
+  grouped into far sets with the kernel's set-rotation mapping.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added
@@ -179,7 +204,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/guilt/buse/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guilt/buse/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/guilt/buse/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/guilt/buse/compare/v0.5.0...v0.6.0

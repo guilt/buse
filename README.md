@@ -125,10 +125,10 @@ command and option.
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped or mirrored logical volume across physical volumes |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored or RAID1 logical volume across physical volumes |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
-| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset; degraded assembly where reconstructable) |
+| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
 | `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume (`crypto` feature) |
@@ -161,11 +161,11 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 
 | Format | Support |
 |---|---|
-| VHD | Fixed and dynamic read/write; dynamic allocates 2 MiB blocks |
-| VHDX | Basic dynamic read/write |
-| qcow2 | v2/v3 uncompressed read/write with refcounts, COW, and read-only backing-file chains |
-| VMDK | Monolithic/hosted sparse v1 read/write |
-| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored LVs, and arbitrary `slice` |
+| VHD | Fixed, dynamic and differencing read/write; dynamic allocates 2 MiB blocks |
+| VHDX | Dynamic and differencing read/write, including state-7 partial blocks |
+| qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots, external data files, and read-only backing-file chains |
+| VMDK | Monolithic/hosted sparse v1, flat/split descriptors, stream-optimized (read-only), and differencing read/write |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1 LVs, and arbitrary `slice` |
 
 ## Encryption
 

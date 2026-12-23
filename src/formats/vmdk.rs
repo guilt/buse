@@ -1,16 +1,34 @@
-//! VMware VMDK sparse extent backend (monolithic sparse / hosted sparse).
+//! VMware VMDK extent backend (monolithic sparse, flat/split descriptors,
+//! split sparse extents, stream-optimized compressed images and differencing
+//! disks).
 //!
-//! Supported layout: a normal sparse extent with a grain directory and grain
-//! tables (the default produced by `qemu-img create -f vmdk`). Stream-optimized
-//! and split extents are detected and rejected with a clear error.
+//! Supports:
+//!
+//! * monolithic sparse / hosted sparse extents with a grain directory and
+//!   grain tables (the default produced by `qemu-img create -f vmdk`),
+//! * text descriptors (`# Disk DescriptorFile`) with `FLAT`, `ZERO` and
+//!   `SPARSE` extents (monolithicFlat, twoGbMaxExtentFlat,
+//!   twoGbMaxExtentSparse),
+//! * stream-optimized deflate-compressed sparse images (read-only; marker and
+//!   footer-based grain directories),
+//! * differencing disks with `parentFileNameHint` (unallocated grains read
+//!   from the parent and are seeded from it on write).
+//!
+//! SESPARSE and VMFS extents are rejected with a clear error.
 
+use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAGIC: &[u8; 4] = b"KDMV";
+const DESCRIPTOR_MAGIC: &[u8] = b"# Disk DescriptorFile";
 const SECTOR_SIZE: u64 = 512;
 const NONE_64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const FLAG_ZERO_GRAIN: u32 = 1 << 2;
+const FLAG_COMPRESS: u32 = 1 << 16;
+const FLAG_MARKER: u32 = 1 << 17;
 
 #[derive(Debug)]
 struct SparseState {
@@ -18,14 +36,48 @@ struct SparseState {
     num_gtes_per_gt: usize,
     gd_offset: u64,
     dir: Vec<u32>,
+    compressed: bool,
+    has_marker: bool,
+    has_zero_grain: bool,
 }
 
-/// VMDK sparse disk exposed as a [`BlockDevice`].
+enum Grain {
+    Unallocated,
+    Zero,
+    Allocated(u64),
+}
+
+enum ExtentKind {
+    Flat {
+        dev: Arc<dyn BlockDevice>,
+        offset: u64,
+    },
+    Zero,
+    Sparse(Arc<VmdkBackend>),
+}
+
+struct Extent {
+    start: u64,
+    len: u64,
+    kind: ExtentKind,
+}
+
+enum VmdkKind {
+    Sparse(Mutex<SparseState>),
+    Descriptor(Vec<Extent>),
+}
+
+/// VMDK disk exposed as a [`BlockDevice`].
 pub struct VmdkBackend {
     inner: Arc<dyn BlockDevice>,
+    parent: Option<Box<dyn BlockDevice>>,
     size: u64,
     read_only: bool,
-    state: Mutex<SparseState>,
+    kind: VmdkKind,
+}
+
+fn le_u16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
 }
 
 fn le_u32(b: &[u8]) -> u32 {
@@ -36,24 +88,271 @@ fn le_u64(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+fn split_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut has = false;
+    for c in line.chars() {
+        if c == '"' {
+            in_quote = !in_quote;
+            has = true;
+            continue;
+        }
+        if c.is_whitespace() && !in_quote {
+            if has {
+                out.push(std::mem::take(&mut cur));
+                has = false;
+            }
+        } else {
+            cur.push(c);
+            has = true;
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+fn descriptor_parent_hint(text: &str) -> Result<Option<String>> {
+    let mut has_parent = false;
+    let mut hint: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("parentCID") {
+            has_parent = !value.is_empty() && !value.eq_ignore_ascii_case("ffffffff");
+        } else if key.eq_ignore_ascii_case("parentFileNameHint") {
+            let name = value.trim_matches('"');
+            if !name.is_empty() {
+                hint = Some(name.to_string());
+            }
+        }
+    }
+    if has_parent {
+        match hint {
+            Some(hint) => Ok(Some(hint)),
+            None => Err(Error::invalid(
+                "VMDK: differencing descriptor is missing parentFileNameHint",
+            )),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn parent_path(base_dir: &Path, hint: &str) -> PathBuf {
+    let cleaned = if cfg!(windows) {
+        hint.to_string()
+    } else {
+        hint.replace('\\', "/")
+    };
+    resolve_extent(base_dir, &cleaned)
+}
+
+fn open_parent(inner: &dyn BlockDevice, hint: &str, depth: usize) -> Result<Box<dyn BlockDevice>> {
+    let image_path = inner.path().ok_or_else(|| {
+        Error::unsupported(
+            "VMDK: differencing disks require the image to be opened from a file path",
+        )
+    })?;
+    let base_dir = image_path.parent().unwrap_or_else(|| Path::new("."));
+    let path = parent_path(base_dir, hint);
+    super::open_backing(&path, depth + 1)
+}
+
 impl VmdkBackend {
     pub fn open(inner: Arc<dyn BlockDevice>) -> Result<Self> {
-        if inner.size() < 512 {
+        Self::open_depth(inner, 0)
+    }
+
+    pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
+        if inner.size() < DESCRIPTOR_MAGIC.len() as u64 {
+            return Err(Error::invalid(
+                "VMDK: image is too small for a sparse header or descriptor",
+            ));
+        }
+        let mut header = [0u8; 512];
+        let read_len = header.len().min(inner.size() as usize);
+        inner.read_at(0, &mut header[..read_len])?;
+        if header.starts_with(DESCRIPTOR_MAGIC) {
+            return Self::open_descriptor(inner, depth);
+        }
+        if inner.size() < SECTOR_SIZE {
             return Err(Error::invalid(
                 "VMDK: image is too small for a sparse header",
             ));
         }
-        let mut header = [0u8; 512];
-        inner.read_at(0, &mut header)?;
+        Self::open_sparse(inner, header, depth)
+    }
+
+    fn open_descriptor(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
+        if inner.size() > 1024 * 1024 {
+            return Err(Error::invalid("VMDK: descriptor is too large"));
+        }
+        let path = inner
+            .path()
+            .ok_or_else(|| Error::unsupported("VMDK: descriptor requires a file path"))?
+            .to_path_buf();
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut raw = vec![0u8; inner.size() as usize];
+        inner.read_at(0, &mut raw)?;
+        let text = String::from_utf8_lossy(&raw);
+        let parent_hint = descriptor_parent_hint(&text)?;
+        let parent = match parent_hint {
+            Some(hint) => Some(open_parent(&*inner, &hint, depth)?),
+            None => None,
+        };
+        let mut extents = Vec::new();
+        let mut start = 0u64;
+        let mut read_only = inner.read_only();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.contains('=')
+                && !line.starts_with("RW ")
+                && !line.starts_with("RDONLY ")
+                && !line.starts_with("NOACCESS ")
+            {
+                continue;
+            }
+            let tokens = split_tokens(line);
+            if tokens.len() < 3 {
+                continue;
+            }
+            let access = tokens[0].to_ascii_uppercase();
+            if !matches!(access.as_str(), "RW" | "RDONLY" | "NOACCESS") {
+                continue;
+            }
+            let sectors = tokens[1].parse::<u64>().map_err(|_| {
+                Error::invalid(format!("VMDK: invalid extent size '{}'", tokens[1]))
+            })?;
+            let len = sectors
+                .checked_mul(SECTOR_SIZE)
+                .ok_or_else(|| Error::invalid("VMDK: extent size overflows"))?;
+            if len == 0 {
+                continue;
+            }
+            let etype = tokens[2].to_ascii_uppercase();
+            let kind = match etype.as_str() {
+                "ZERO" => ExtentKind::Zero,
+                "FLAT" => {
+                    let name = tokens
+                        .get(3)
+                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent has no file name"))?;
+                    let file_sector = tokens
+                        .get(4)
+                        .map(|s| s.parse::<u64>())
+                        .transpose()
+                        .map_err(|_| Error::invalid("VMDK: invalid FLAT extent offset"))?
+                        .unwrap_or(0);
+                    let file_path = resolve_extent(base_dir, name);
+                    let dev: Arc<dyn BlockDevice> =
+                        Arc::new(FileBackend::open(&file_path, inner.read_only())?);
+                    let offset = file_sector
+                        .checked_mul(SECTOR_SIZE)
+                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent offset overflows"))?;
+                    let end = offset
+                        .checked_add(len)
+                        .ok_or_else(|| Error::invalid("VMDK: FLAT extent range overflows"))?;
+                    if end > dev.size() {
+                        return Err(Error::invalid(format!(
+                            "VMDK: FLAT extent {} exceeds file size",
+                            file_path.display()
+                        )));
+                    }
+                    ExtentKind::Flat { dev, offset }
+                }
+                "SPARSE" => {
+                    let name = tokens
+                        .get(3)
+                        .ok_or_else(|| Error::invalid("VMDK: SPARSE extent has no file name"))?;
+                    let file_path = resolve_extent(base_dir, name);
+                    let dev: Arc<dyn BlockDevice> =
+                        Arc::new(FileBackend::open(&file_path, inner.read_only())?);
+                    let sparse = VmdkBackend::open_depth(dev, depth + 1)?;
+                    if sparse.size() < len {
+                        return Err(Error::invalid(format!(
+                            "VMDK: SPARSE extent {} is smaller than its descriptor entry",
+                            file_path.display()
+                        )));
+                    }
+                    ExtentKind::Sparse(Arc::new(sparse))
+                }
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "VMDK: extent type '{other}' is not supported"
+                    )))
+                }
+            };
+            if access == "NOACCESS" {
+                return Err(Error::unsupported(
+                    "VMDK: NOACCESS extents are not supported",
+                ));
+            }
+            if access == "RDONLY" {
+                read_only = true;
+            }
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid("VMDK: virtual size overflows"))?;
+            extents.push(Extent { start, len, kind });
+            start = end;
+        }
+        if extents.is_empty() {
+            return Err(Error::invalid("VMDK: descriptor contains no extents"));
+        }
+        Ok(Self {
+            inner,
+            parent,
+            size: start,
+            read_only,
+            kind: VmdkKind::Descriptor(extents),
+        })
+    }
+
+    fn open_sparse(
+        inner: Arc<dyn BlockDevice>,
+        mut header: [u8; 512],
+        depth: usize,
+    ) -> Result<Self> {
         if &header[0..4] != MAGIC {
-            return Err(Error::invalid("VMDK: missing KDMV sparse header magic"));
+            return Err(Error::invalid(
+                "VMDK: missing KDMV sparse header magic or descriptor cookie",
+            ));
         }
         let version = le_u32(&header[4..8]);
-        if version != 1 {
+        if !(1..=3).contains(&version) {
             return Err(Error::unsupported(format!(
-                "VMDK: unsupported sparse version {version} (only version 1 is supported)"
+                "VMDK: unsupported sparse version {version} (expected 1, 2 or 3)"
             )));
         }
+        if le_u64(&header[56..64]) == NONE_64 {
+            if inner.size() < 1536 {
+                return Err(Error::invalid(
+                    "VMDK: stream image is too small for a footer header",
+                ));
+            }
+            let mut footer = [0u8; 512];
+            inner.read_at(inner.size() - 1024, &mut footer)?;
+            if &footer[0..4] != MAGIC {
+                return Err(Error::invalid(
+                    "VMDK: missing KDMV magic in stream footer header",
+                ));
+            }
+            header = footer;
+        }
+        let flags = le_u32(&header[8..12]);
         let capacity_sectors = le_u64(&header[12..20]);
         let grain_sectors = le_u64(&header[20..28]);
         let descriptor_offset = le_u64(&header[28..36]);
@@ -61,6 +360,18 @@ impl VmdkBackend {
         let num_gtes_per_gt = le_u32(&header[44..48]) as usize;
         let gd_offset = le_u64(&header[56..64]);
         let overhead = le_u64(&header[64..72]);
+        let compress_algorithm = le_u16(&header[77..79]);
+        let compressed = compress_algorithm != 0 || flags & FLAG_COMPRESS != 0;
+        if compressed && compress_algorithm != 1 {
+            return Err(Error::unsupported(format!(
+                "VMDK: unsupported compression algorithm {compress_algorithm}"
+            )));
+        }
+        if !compressed && compress_algorithm != 0 {
+            return Err(Error::unsupported(format!(
+                "VMDK: unsupported compression algorithm {compress_algorithm}"
+            )));
+        }
         if capacity_sectors == 0
             || grain_sectors == 0
             || grain_sectors > 1 << 20
@@ -75,12 +386,12 @@ impl VmdkBackend {
                 "VMDK: invalid grain table size {num_gtes_per_gt}"
             )));
         }
-        if gd_offset == NONE_64 || gd_offset >= overhead || gd_offset == 0 {
+        if gd_offset == NONE_64 || gd_offset == 0 || (!compressed && gd_offset >= overhead) {
             return Err(Error::unsupported(
-                "VMDK: stream-optimized or footer-based grain directory is not supported",
+                "VMDK: invalid or unsupported grain directory offset",
             ));
         }
-        // Descriptor present means monolithic sparse; parse createType if possible.
+        let mut parent_hint: Option<String> = None;
         if descriptor_offset != 0 && descriptor_size != 0 {
             if descriptor_size > 2048 {
                 return Err(Error::invalid(format!(
@@ -101,13 +412,13 @@ impl VmdkBackend {
                 let mut desc = vec![0u8; desc_len];
                 inner.read_at(off, &mut desc)?;
                 let text = String::from_utf8_lossy(&desc);
-                if text.contains("parentCID=") && !text.contains("parentCID=ffffffff") {
-                    return Err(Error::unsupported(
-                        "VMDK: differencing/parent disks are not supported",
-                    ));
-                }
+                parent_hint = descriptor_parent_hint(&text)?;
             }
         }
+        let parent = match parent_hint {
+            Some(hint) => Some(open_parent(&*inner, &hint, depth)?),
+            None => None,
+        };
         let grain_bytes = grain_sectors
             .checked_mul(SECTOR_SIZE)
             .ok_or_else(|| Error::invalid("VMDK: grain size overflows"))?;
@@ -135,17 +446,21 @@ impl VmdkBackend {
         let size = capacity_sectors
             .checked_mul(SECTOR_SIZE)
             .ok_or_else(|| Error::invalid("VMDK: virtual size overflows"))?;
-        let read_only = inner.read_only();
+        let read_only = inner.read_only() || compressed || version >= 3;
         Ok(Self {
             inner,
+            parent,
             size,
             read_only,
-            state: Mutex::new(SparseState {
+            kind: VmdkKind::Sparse(Mutex::new(SparseState {
                 grain_bytes,
                 num_gtes_per_gt,
                 gd_offset: gd_off,
                 dir,
-            }),
+                compressed,
+                has_marker: flags & FLAG_MARKER != 0,
+                has_zero_grain: flags & FLAG_ZERO_GRAIN != 0,
+            })),
         })
     }
 
@@ -165,14 +480,14 @@ impl VmdkBackend {
         inner: &dyn BlockDevice,
         state: &SparseState,
         grain_index: usize,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Grain> {
         let gt_index = grain_index / state.num_gtes_per_gt;
         let gte_index = grain_index % state.num_gtes_per_gt;
         let Some(&gt_sector) = state.dir.get(gt_index) else {
-            return Ok(None);
+            return Ok(Grain::Unallocated);
         };
         if gt_sector == 0 {
-            return Ok(None);
+            return Ok(Grain::Unallocated);
         }
         let mut raw = [0u8; 4];
         let off = u64::from(gt_sector) * SECTOR_SIZE + gte_index as u64 * 4;
@@ -182,26 +497,113 @@ impl VmdkBackend {
         inner.read_at(off, &mut raw)?;
         let grain_sector = le_u32(&raw);
         if grain_sector == 0 {
-            Ok(None)
+            Ok(Grain::Unallocated)
+        } else if state.has_zero_grain && grain_sector == 1 {
+            Ok(Grain::Zero)
         } else {
-            Ok(Some(u64::from(grain_sector) * SECTOR_SIZE))
+            Ok(Grain::Allocated(u64::from(grain_sector) * SECTOR_SIZE))
         }
     }
 
-    fn read_bytes(&self, offset: u64, buf: &mut [u8], state: &SparseState) -> Result<()> {
+    fn read_parent_range(parent: &dyn BlockDevice, offset: u64, buf: &mut [u8]) -> Result<()> {
+        buf.fill(0);
+        let size = parent.size();
+        if offset >= size {
+            return Ok(());
+        }
+        let take = ((size - offset) as usize).min(buf.len());
+        parent.read_at(offset, &mut buf[..take])
+    }
+
+    fn read_compressed_grain(
+        inner: &dyn BlockDevice,
+        state: &SparseState,
+        grain_offset: u64,
+    ) -> Result<Vec<u8>> {
+        let grain_bytes = state.grain_bytes as usize;
+        let raw = if state.has_marker {
+            let end = grain_offset
+                .checked_add(12)
+                .ok_or_else(|| Error::invalid("VMDK: grain marker offset overflows"))?;
+            if end > inner.size() {
+                return Err(Error::invalid(
+                    "VMDK: compressed grain marker exceeds image size",
+                ));
+            }
+            let mut marker = [0u8; 12];
+            inner.read_at(grain_offset, &mut marker)?;
+            let size = u64::from(le_u32(&marker[8..12]));
+            if size == 0 || size > grain_bytes as u64 * 2 {
+                return Err(Error::invalid(
+                    "VMDK: invalid compressed grain size in marker",
+                ));
+            }
+            let data_end = end
+                .checked_add(size)
+                .ok_or_else(|| Error::invalid("VMDK: compressed grain range overflows"))?;
+            if data_end > inner.size() {
+                return Err(Error::invalid("VMDK: compressed grain exceeds image size"));
+            }
+            let mut raw = vec![0u8; size as usize];
+            inner.read_at(end, &mut raw)?;
+            raw
+        } else {
+            if grain_offset >= inner.size() {
+                return Err(Error::invalid(
+                    "VMDK: compressed grain offset exceeds image size",
+                ));
+            }
+            let max = grain_bytes as u64 * 2;
+            let len = max.min(inner.size() - grain_offset) as usize;
+            let mut raw = vec![0u8; len];
+            inner.read_at(grain_offset, &mut raw)?;
+            raw
+        };
+        let data = super::deflate::inflate_zlib(&raw, grain_bytes)?;
+        if data.len() != grain_bytes {
+            return Err(Error::invalid(
+                "VMDK: compressed grain did not decompress to a full grain",
+            ));
+        }
+        Ok(data)
+    }
+
+    fn read_sparse_bytes(
+        &self,
+        inner: &dyn BlockDevice,
+        offset: u64,
+        buf: &mut [u8],
+        state: &SparseState,
+        parent: Option<&dyn BlockDevice>,
+        base_offset: u64,
+    ) -> Result<()> {
         let mut pos = offset;
         let mut out = buf;
         while !out.is_empty() {
             let grain_index = (pos / state.grain_bytes) as usize;
             let in_grain = pos % state.grain_bytes;
             let n = ((state.grain_bytes - in_grain) as usize).min(out.len());
-            match self.grain_lookup(&*self.inner, state, grain_index)? {
-                Some(grain_off) => {
-                    let abs = grain_off + in_grain;
-                    // Unallocated tail beyond image? Should not happen if allocated.
-                    self.inner.read_at(abs, &mut out[..n])?;
+            match self.grain_lookup(inner, state, grain_index)? {
+                Grain::Allocated(grain_off) => {
+                    if state.compressed {
+                        let data = Self::read_compressed_grain(inner, state, grain_off)?;
+                        let start = in_grain as usize;
+                        out[..n].copy_from_slice(&data[start..start + n]);
+                    } else {
+                        let abs = grain_off + in_grain;
+                        if abs + n as u64 > inner.size() {
+                            return Err(Error::invalid("VMDK: grain data exceeds image size"));
+                        }
+                        inner.read_at(abs, &mut out[..n])?;
+                    }
                 }
-                None => out[..n].fill(0),
+                Grain::Zero => out[..n].fill(0),
+                Grain::Unallocated => match parent {
+                    Some(parent) => {
+                        Self::read_parent_range(parent, base_offset + pos, &mut out[..n])?
+                    }
+                    None => out[..n].fill(0),
+                },
             }
             pos += n as u64;
             out = &mut out[n..];
@@ -209,8 +611,17 @@ impl VmdkBackend {
         Ok(())
     }
 
-    fn ensure_grain(&self, state: &mut SparseState, grain_index: usize) -> Result<u64> {
-        if let Some(off) = self.grain_lookup(&*self.inner, state, grain_index)? {
+    fn ensure_grain(
+        &self,
+        state: &mut SparseState,
+        grain_index: usize,
+        parent: Option<&dyn BlockDevice>,
+        base_offset: u64,
+    ) -> Result<u64> {
+        if state.compressed {
+            return Err(Error::ReadOnly);
+        }
+        if let Grain::Allocated(off) = self.grain_lookup(&*self.inner, state, grain_index)? {
             return Ok(off);
         }
         let gt_index = grain_index / state.num_gtes_per_gt;
@@ -229,8 +640,6 @@ impl VmdkBackend {
         if gt_sector == 0 {
             let gt_bytes = state.num_gtes_per_gt as u64 * 4;
             let sector = self.alloc_sectors(&*self.inner, gt_bytes)?;
-            // Zero the freshly allocated table range (resize already zeroed,
-            // but align slack may contain old data after prior allocations).
             let zeros = vec![0u8; gt_bytes as usize];
             self.inner.write_at(sector * SECTOR_SIZE, &zeros)?;
             gt_sector = u32::try_from(sector)
@@ -242,6 +651,15 @@ impl VmdkBackend {
             )?;
         }
         let grain_sector = self.alloc_sectors(&*self.inner, state.grain_bytes)?;
+        if let Some(parent) = parent {
+            let grain_virtual = base_offset
+                .checked_add(grain_index as u64 * state.grain_bytes)
+                .ok_or_else(|| Error::invalid("VMDK: grain virtual offset overflows"))?;
+            let grain_bytes = state.grain_bytes as usize;
+            let mut data = vec![0u8; grain_bytes];
+            Self::read_parent_range(parent, grain_virtual, &mut data)?;
+            self.inner.write_at(grain_sector * SECTOR_SIZE, &data)?;
+        }
         let gte_off = u64::from(gt_sector) * SECTOR_SIZE + gte_index as u64 * 4;
         let gte = u32::try_from(grain_sector)
             .map_err(|_| Error::invalid("VMDK: grain offset exceeds 32-bit sector"))?;
@@ -249,21 +667,116 @@ impl VmdkBackend {
         Ok(grain_sector * SECTOR_SIZE)
     }
 
-    fn write_bytes(&self, offset: u64, buf: &[u8], state: &mut SparseState) -> Result<()> {
+    fn write_sparse_bytes(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        state: &mut SparseState,
+        parent: Option<&dyn BlockDevice>,
+        base_offset: u64,
+    ) -> Result<()> {
+        if state.compressed {
+            return Err(Error::ReadOnly);
+        }
         let mut pos = offset;
         let mut input = buf;
         while !input.is_empty() {
             let grain_index = (pos / state.grain_bytes) as usize;
             let in_grain = pos % state.grain_bytes;
             let n = ((state.grain_bytes - in_grain) as usize).min(input.len());
-            let grain_off = self.ensure_grain(state, grain_index)?;
-            // If writing a partial grain into a newly allocated grain, the
-            // rest is already zero because the file was extended.
+            let grain_off = self.ensure_grain(state, grain_index, parent, base_offset)?;
             self.inner.write_at(grain_off + in_grain, &input[..n])?;
             pos += n as u64;
             input = &input[n..];
         }
         Ok(())
+    }
+
+    fn read_extent(&self, extents: &[Extent], offset: u64, buf: &mut [u8]) -> Result<()> {
+        let mut pos = offset;
+        let mut out = buf;
+        while !out.is_empty() {
+            let extent = extents
+                .iter()
+                .find(|e| pos >= e.start && pos < e.start + e.len)
+                .ok_or_else(|| Error::invalid("VMDK: offset is outside the virtual disk"))?;
+            let within = pos - extent.start;
+            let n = ((extent.len - within) as usize).min(out.len());
+            match &extent.kind {
+                ExtentKind::Flat { dev, offset } => dev.read_at(offset + within, &mut out[..n])?,
+                ExtentKind::Zero => out[..n].fill(0),
+                ExtentKind::Sparse(sparse) => match &sparse.kind {
+                    VmdkKind::Sparse(state) => {
+                        let guard = state.lock().expect("VMDK state poisoned");
+                        sparse.read_sparse_bytes(
+                            &*sparse.inner,
+                            within,
+                            &mut out[..n],
+                            &guard,
+                            self.parent.as_deref(),
+                            extent.start,
+                        )?;
+                    }
+                    VmdkKind::Descriptor(_) => {
+                        return Err(Error::invalid("VMDK: nested descriptor extent"))
+                    }
+                },
+            }
+            pos += n as u64;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    fn write_extent(&self, extents: &[Extent], offset: u64, buf: &[u8]) -> Result<()> {
+        let mut pos = offset;
+        let mut input = buf;
+        while !input.is_empty() {
+            let extent = extents
+                .iter()
+                .find(|e| pos >= e.start && pos < e.start + e.len)
+                .ok_or_else(|| Error::invalid("VMDK: offset is outside the virtual disk"))?;
+            let within = pos - extent.start;
+            let n = ((extent.len - within) as usize).min(input.len());
+            match &extent.kind {
+                ExtentKind::Flat { dev, offset } => dev.write_at(offset + within, &input[..n])?,
+                ExtentKind::Zero => {
+                    return Err(Error::unsupported("VMDK: cannot write to a ZERO extent"))
+                }
+                ExtentKind::Sparse(sparse) => {
+                    if sparse.read_only {
+                        return Err(Error::ReadOnly);
+                    }
+                    match &sparse.kind {
+                        VmdkKind::Sparse(state) => {
+                            let mut guard = state.lock().expect("VMDK state poisoned");
+                            sparse.write_sparse_bytes(
+                                within,
+                                &input[..n],
+                                &mut guard,
+                                self.parent.as_deref(),
+                                extent.start,
+                            )?;
+                        }
+                        VmdkKind::Descriptor(_) => {
+                            return Err(Error::invalid("VMDK: nested descriptor extent"))
+                        }
+                    }
+                }
+            }
+            pos += n as u64;
+            input = &input[n..];
+        }
+        Ok(())
+    }
+}
+
+fn resolve_extent(base_dir: &Path, name: &str) -> PathBuf {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
     }
 }
 
@@ -285,8 +798,13 @@ impl BlockDevice for VmdkBackend {
         if buf.is_empty() {
             return Ok(());
         }
-        let guard = self.state.lock().expect("VMDK state poisoned");
-        self.read_bytes(offset, buf, &guard)
+        match &self.kind {
+            VmdkKind::Sparse(state) => {
+                let guard = state.lock().expect("VMDK state poisoned");
+                self.read_sparse_bytes(&*self.inner, offset, buf, &guard, self.parent.as_deref(), 0)
+            }
+            VmdkKind::Descriptor(extents) => self.read_extent(extents, offset, buf),
+        }
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
@@ -297,12 +815,29 @@ impl BlockDevice for VmdkBackend {
         if buf.is_empty() {
             return Ok(());
         }
-        let mut guard = self.state.lock().expect("VMDK state poisoned");
-        self.write_bytes(offset, buf, &mut guard)
+        match &self.kind {
+            VmdkKind::Sparse(state) => {
+                let mut guard = state.lock().expect("VMDK state poisoned");
+                self.write_sparse_bytes(offset, buf, &mut guard, self.parent.as_deref(), 0)
+            }
+            VmdkKind::Descriptor(extents) => self.write_extent(extents, offset, buf),
+        }
     }
 
     fn flush(&self) -> Result<()> {
-        self.inner.flush()
+        match &self.kind {
+            VmdkKind::Sparse(_) => self.inner.flush(),
+            VmdkKind::Descriptor(extents) => {
+                for extent in extents {
+                    match &extent.kind {
+                        ExtentKind::Flat { dev, .. } => dev.flush()?,
+                        ExtentKind::Sparse(sparse) => sparse.flush()?,
+                        ExtentKind::Zero => {}
+                    }
+                }
+                self.inner.flush()
+            }
+        }
     }
 
     fn discard(&self, offset: u64, len: u64) -> Result<()> {

@@ -2,8 +2,8 @@
 //!
 //! Assembles an array from its member [`BlockDevice`]s by reading the on-disk
 //! md metadata (version 0.90 and 1.0/1.1/1.2). Supported personalities are
-//! linear, RAID-0, RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 (near layout);
-//! writes to parity levels update parity in place. Missing members are
+//! linear, RAID-0, RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 (near, far,
+//! offset and far-sets layouts); writes to parity levels update parity in place. Missing members are
 //! tolerated for RAID-1/4/5/6/10 when the remaining members can still serve
 //! or reconstruct the data.
 
@@ -315,7 +315,7 @@ fn validate_level(level: i32, raid_disks: usize, chunk_sectors: u64, layout: u32
                     "md: invalid RAID10 layout {layout:#x} for {raid_disks} devices"
                 )));
             }
-            if !matches!(far_sets, 0 | 2) {
+            if !(0..=2).contains(&far_sets) {
                 return Err(Error::unsupported(format!(
                     "md: RAID10 far-sets mode {far_sets} is not supported"
                 )));
@@ -513,6 +513,8 @@ impl MdDevice {
             let far_sets = first.layout >> 17;
             let far_set_size = match far_sets {
                 0 => first.raid_disks,
+                1 => usize::try_from((first.raid_disks as u64) / far)
+                    .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
                 2 => usize::try_from(near * far)
                     .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
                 _ => unreachable!("validated"),

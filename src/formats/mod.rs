@@ -6,6 +6,7 @@
 //! Formats that need scratch space allocate clusters through the underlying
 //! device (`resize`).
 
+mod deflate;
 mod qcow2;
 mod vhd;
 mod vhdx;
@@ -33,20 +34,21 @@ enum DetectedFormat {
 }
 
 fn detect(dev: &dyn BlockDevice) -> Result<Option<DetectedFormat>> {
-    let mut magic = [0u8; 8];
-    if dev.size() >= 8 {
-        dev.read_at(0, &mut magic)?;
+    let mut magic = [0u8; 64];
+    if dev.size() >= 4 {
+        let n = magic.len().min(dev.size() as usize);
+        dev.read_at(0, &mut magic[..n])?;
     }
-    if magic == *b"vhdxfile" {
+    if magic[0..8] == *b"vhdxfile" {
         return Ok(Some(DetectedFormat::Vhdx));
     }
     if magic[0..4] == *b"QFI\xfb" {
         return Ok(Some(DetectedFormat::Qcow2));
     }
-    if magic[0..4] == *b"KDMV" {
+    if magic[0..4] == *b"KDMV" || magic.starts_with(b"# Disk DescriptorFile") {
         return Ok(Some(DetectedFormat::Vmdk));
     }
-    if magic == *b"conectix" {
+    if magic[0..8] == *b"conectix" {
         return Ok(Some(DetectedFormat::Vhd));
     }
     if let Some(cookie) = footer_cookie(dev)? {
@@ -78,10 +80,10 @@ fn open_detected(
         )));
     }
     match format {
-        DetectedFormat::Vhd => Ok(Box::new(VhdBackend::open(dev)?)),
-        DetectedFormat::Vhdx => Ok(Box::new(VhdxBackend::open(dev)?)),
+        DetectedFormat::Vhd => Ok(Box::new(VhdBackend::open_depth(dev, depth)?)),
+        DetectedFormat::Vhdx => Ok(Box::new(VhdxBackend::open_depth(dev, depth)?)),
         DetectedFormat::Qcow2 => Ok(Box::new(Qcow2Backend::open_depth(dev, depth)?)),
-        DetectedFormat::Vmdk => Ok(Box::new(VmdkBackend::open(dev)?)),
+        DetectedFormat::Vmdk => Ok(Box::new(VmdkBackend::open_depth(dev, depth)?)),
     }
 }
 

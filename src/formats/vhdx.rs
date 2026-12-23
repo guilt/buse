@@ -2,8 +2,11 @@
 //!
 //! Reads the VHDX headers, region table, metadata items and BAT, and supports
 //! full-block payload allocation on write (states 0/2/3 read as zero, state 6
-//! is fully present and writable). Partial-sector-bitmap blocks (state 7) and
-//! differencing/log-replay corner cases are rejected with a clear error.
+//! is fully present and writable). Partially present blocks (state 7) are read
+//! through their chunk sector bitmap (LSB-first) and materialized to state 6 on
+//! write. Differencing disks resolve their parent through the parent locator
+//! metadata item and inherit parent blocks/sectors for unallocated ranges.
+//! Log replay is rejected with a clear error.
 
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
@@ -32,6 +35,12 @@ const LOGICAL_SECTOR_SIZE_GUID: [u8; 16] = [
 ];
 const PHYSICAL_SECTOR_SIZE_GUID: [u8; 16] = [
     0xc7, 0x48, 0xa3, 0xcd, 0x5d, 0x44, 0x71, 0x44, 0x9c, 0xc9, 0xe9, 0x88, 0x52, 0x51, 0xc5, 0x56,
+];
+const PARENT_LOCATOR_GUID: [u8; 16] = [
+    0x2d, 0x5f, 0xd3, 0xa8, 0x0b, 0xb3, 0x4d, 0x45, 0xab, 0xf7, 0xd3, 0xd8, 0x48, 0x34, 0xab, 0x0c,
+];
+const PARENT_LOCATOR_TYPE_GUID: [u8; 16] = [
+    0xb7, 0xef, 0x4a, 0xb0, 0x9e, 0xd1, 0x81, 0x4a, 0xb7, 0x89, 0x25, 0xb8, 0xe9, 0x44, 0x59, 0x13,
 ];
 
 fn crc32c(data: &[u8]) -> u32 {
@@ -73,12 +82,76 @@ struct State {
 /// VHDX image exposed as a [`BlockDevice`].
 pub struct VhdxBackend {
     inner: Arc<dyn BlockDevice>,
+    parent: Option<Box<dyn BlockDevice>>,
     read_only: bool,
     state: Mutex<State>,
 }
 
+fn decode_utf16le(raw: &[u8]) -> String {
+    let mut end = raw.len();
+    while end >= 2 && raw[end - 2] == 0 && raw[end - 1] == 0 {
+        end -= 2;
+    }
+    let units: Vec<u16> = raw[..end - end % 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes(*p))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn parse_parent_locator(data: &[u8]) -> Result<Option<String>> {
+    if data.len() < 20 || data[0..16] != PARENT_LOCATOR_TYPE_GUID {
+        return Err(Error::invalid("VHDX: invalid parent locator metadata item"));
+    }
+    let count = le_u16(&data[18..20]) as usize;
+    if 20 + count * 12 > data.len() {
+        return Err(Error::invalid(
+            "VHDX: parent locator entry count is invalid",
+        ));
+    }
+    let mut relative = None;
+    let mut absolute = None;
+    for i in 0..count {
+        let entry = &data[20 + i * 12..32 + i * 12];
+        let key_off = le_u32(&entry[0..4]) as usize;
+        let val_off = le_u32(&entry[4..8]) as usize;
+        let key_len = le_u16(&entry[8..10]) as usize;
+        let val_len = le_u16(&entry[10..12]) as usize;
+        let key_end = key_off
+            .checked_add(key_len)
+            .ok_or_else(|| Error::invalid("VHDX: parent locator key overflows"))?;
+        let val_end = val_off
+            .checked_add(val_len)
+            .ok_or_else(|| Error::invalid("VHDX: parent locator value overflows"))?;
+        if key_end > data.len() || val_end > data.len() {
+            return Err(Error::invalid(
+                "VHDX: parent locator entry extends beyond metadata",
+            ));
+        }
+        let key = decode_utf16le(&data[key_off..key_end]);
+        let value = decode_utf16le(&data[val_off..val_end]);
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        if key == "relative_path" {
+            relative = Some(value);
+        } else if key == "absolute_win32_path" || key == "volume_path" {
+            absolute = Some(value);
+        }
+    }
+    Ok(relative.or(absolute))
+}
+
 impl VhdxBackend {
     pub fn open(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        Self::open_depth(inner, 0)
+    }
+
+    pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
         if inner.size() < 2 * ONE_MB {
             return Err(Error::invalid("VHDX: image is too small"));
         }
@@ -183,6 +256,8 @@ impl VhdxBackend {
         let mut block_size = None;
         let mut virtual_size = None;
         let mut logical_sector_size = None;
+        let mut has_parent = false;
+        let mut parent_hint: Option<String> = None;
         for i in 0..item_count {
             let entry = &md[32 + i * 32..32 + (i + 1) * 32];
             let guid = &entry[0..16];
@@ -194,6 +269,9 @@ impl VhdxBackend {
             let data = &md[offset..offset + length];
             if guid == FILE_PARAMETERS_GUID && length >= 8 {
                 block_size = Some(u64::from(le_u32(&data[0..4])));
+                has_parent = le_u32(&data[4..8]) & 2 != 0;
+            } else if guid == PARENT_LOCATOR_GUID {
+                parent_hint = parse_parent_locator(data)?;
             } else if guid == VIRTUAL_DISK_SIZE_GUID && length >= 8 {
                 virtual_size = Some(le_u64(&data[0..8]));
             } else if guid == LOGICAL_SECTOR_SIZE_GUID && length >= 4 {
@@ -227,6 +305,31 @@ impl VhdxBackend {
                 "VHDX: invalid payload block size {block_size}"
             )));
         }
+        let parent = if has_parent {
+            let hint = parent_hint
+                .ok_or_else(|| Error::invalid("VHDX: differencing disk has no parent locator"))?;
+            let image_path = inner.path().ok_or_else(|| {
+                Error::unsupported(
+                    "VHDX: differencing disks require the image to be opened from a file path",
+                )
+            })?;
+            let cleaned = if cfg!(windows) {
+                hint.clone()
+            } else {
+                hint.replace('\\', "/")
+            };
+            let path = if std::path::Path::new(&cleaned).is_absolute() {
+                std::path::PathBuf::from(&cleaned)
+            } else {
+                image_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(&cleaned)
+            };
+            Some(super::open_backing(&path, depth + 1)?)
+        } else {
+            None
+        };
         let chunk_ratio = (1u64 << 23) * u64::from(logical_sector_size) / block_size;
         if chunk_ratio == 0 || !chunk_ratio.is_power_of_two() {
             return Err(Error::invalid(format!(
@@ -246,11 +349,15 @@ impl VhdxBackend {
             return Err(Error::invalid("VHDX: BAT region out of range"));
         }
         let payload_blocks = virtual_size.div_ceil(block_size);
-        let bitmap_blocks = payload_blocks.div_ceil(chunk_ratio).max(1);
-        let needed_entries = payload_blocks
-            .checked_add(bitmap_blocks)
+        let chunks = payload_blocks.div_ceil(chunk_ratio).max(1);
+        let bat_entries = chunks
+            .checked_mul(
+                chunk_ratio
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("VHDX: chunk ratio overflows"))?,
+            )
             .ok_or_else(|| Error::invalid("VHDX: BAT entry count overflows"))?;
-        let bat_entries_bytes = needed_entries
+        let bat_entries_bytes = bat_entries
             .checked_mul(8)
             .ok_or_else(|| Error::invalid("VHDX: BAT size overflows"))?;
         if bat_entries_bytes > u64::from(bat_region.length) {
@@ -269,6 +376,7 @@ impl VhdxBackend {
         let read_only = inner.read_only();
         Ok(Self {
             inner,
+            parent,
             read_only,
             state: Mutex::new(State {
                 virtual_size,
@@ -289,6 +397,88 @@ impl VhdxBackend {
         (entry >> 20) << 20
     }
 
+    fn sector_bitmap_entry_index(state: &State, payload_block: u64) -> Result<usize> {
+        let chunk = payload_block / state.chunk_ratio;
+        let entries_per_chunk = state
+            .chunk_ratio
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("VHDX: chunk ratio overflows"))?;
+        let idx = chunk
+            .checked_mul(entries_per_chunk)
+            .and_then(|v| v.checked_add(state.chunk_ratio))
+            .ok_or_else(|| Error::invalid("VHDX: sector bitmap index overflows"))?;
+        usize::try_from(idx).map_err(|_| Error::invalid("VHDX: sector bitmap index is too large"))
+    }
+
+    /// Returns the file offset of the sector bitmap block for `payload_block`'s
+    /// chunk, or `None` if no bitmap is allocated (all sectors absent).
+    fn sector_bitmap_offset(&self, state: &State, payload_block: u64) -> Result<Option<u64>> {
+        let idx = Self::sector_bitmap_entry_index(state, payload_block)?;
+        let entry = *state
+            .bat
+            .get(idx)
+            .ok_or_else(|| Error::invalid("VHDX: sector bitmap BAT entry out of range"))?;
+        match entry & 0x7 {
+            0 | 2 | 3 => Ok(None),
+            6 => {
+                let offset = Self::entry_data_offset(entry);
+                let end = offset
+                    .checked_add(ONE_MB)
+                    .ok_or_else(|| Error::invalid("VHDX: sector bitmap offset overflows"))?;
+                if end > self.inner.size() {
+                    return Err(Error::invalid(
+                        "VHDX: sector bitmap block exceeds image size",
+                    ));
+                }
+                Ok(Some(offset))
+            }
+            state => Err(Error::invalid(format!(
+                "VHDX: invalid sector bitmap BAT entry state {state}"
+            ))),
+        }
+    }
+
+    fn sector_present(
+        &self,
+        bitmap_offset: Option<u64>,
+        sectors_per_block: u64,
+        payload_block: u64,
+        sector_in_block: u64,
+        chunk_ratio: u64,
+    ) -> Result<bool> {
+        let Some(bitmap_offset) = bitmap_offset else {
+            return Ok(false);
+        };
+        let block_in_chunk = payload_block % chunk_ratio;
+        let bit = block_in_chunk
+            .checked_mul(sectors_per_block)
+            .and_then(|v| v.checked_add(sector_in_block))
+            .ok_or_else(|| Error::invalid("VHDX: sector bitmap bit index overflows"))?;
+        if bit >= ONE_MB * 8 {
+            return Err(Error::invalid("VHDX: sector bitmap bit index out of range"));
+        }
+        let mut byte = [0u8; 1];
+        self.inner.read_at(bitmap_offset + bit / 8, &mut byte)?;
+        Ok(byte[0] & (1 << (bit % 8)) != 0)
+    }
+
+    fn read_parent_range(
+        parent: Option<&dyn BlockDevice>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        buf.fill(0);
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        let size = parent.size();
+        if offset >= size {
+            return Ok(());
+        }
+        let take = ((size - offset) as usize).min(buf.len());
+        parent.read_at(offset, &mut buf[..take])
+    }
+
     fn read_bytes(&self, offset: u64, buf: &mut [u8], state: &State) -> Result<()> {
         let mut pos = offset;
         let mut out = buf;
@@ -303,7 +493,11 @@ impl VhdxBackend {
                 .ok_or_else(|| Error::invalid("VHDX: BAT index out of range"))?;
             let entry_state = entry & 0x7;
             match entry_state {
-                0 | 2 | 3 => out[..n].fill(0),
+                0 => {
+                    let virtual_block = block * state.block_size + in_block;
+                    Self::read_parent_range(self.parent.as_deref(), virtual_block, &mut out[..n])?;
+                }
+                2 | 3 => out[..n].fill(0),
                 6 => {
                     let abs = Self::entry_data_offset(entry) + in_block;
                     if abs + n as u64 > self.inner.size() {
@@ -312,9 +506,49 @@ impl VhdxBackend {
                     self.inner.read_at(abs, &mut out[..n])?;
                 }
                 7 => {
-                    return Err(Error::unsupported(
-                        "VHDX: partially present blocks (sector bitmap) are not supported",
-                    ));
+                    let data_offset = Self::entry_data_offset(entry);
+                    if data_offset
+                        .checked_add(state.block_size)
+                        .is_none_or(|end| end > self.inner.size())
+                    {
+                        return Err(Error::invalid(
+                            "VHDX: partially present payload block exceeds image size",
+                        ));
+                    }
+                    let bitmap_offset = self.sector_bitmap_offset(state, block)?;
+                    let sector_size = u64::from(state.logical_sector_size);
+                    let sectors_per_block = state.block_size / sector_size;
+                    let mut done = 0usize;
+                    while done < n {
+                        let abs_in_block = in_block + done as u64;
+                        let sector_in_block = abs_in_block / sector_size;
+                        let sector_off = (abs_in_block % sector_size) as usize;
+                        let take = (sector_size as usize - sector_off).min(n - done);
+                        let mut sector = vec![0u8; sector_size as usize];
+                        if self.sector_present(
+                            bitmap_offset,
+                            sectors_per_block,
+                            block,
+                            sector_in_block,
+                            state.chunk_ratio,
+                        )? {
+                            self.inner.read_at(
+                                data_offset + sector_in_block * sector_size,
+                                &mut sector,
+                            )?;
+                        } else {
+                            let virtual_sector =
+                                block * state.block_size + sector_in_block * sector_size;
+                            Self::read_parent_range(
+                                self.parent.as_deref(),
+                                virtual_sector,
+                                &mut sector,
+                            )?;
+                        }
+                        out[done..done + take]
+                            .copy_from_slice(&sector[sector_off..sector_off + take]);
+                        done += take;
+                    }
                 }
                 1 | 4 | 5 => {
                     return Err(Error::invalid(format!(
@@ -329,6 +563,68 @@ impl VhdxBackend {
         Ok(())
     }
 
+    fn materialize_partial_block(&self, state: &mut State, payload_block: u64) -> Result<u64> {
+        let idx = Self::bat_entry_index(state, payload_block);
+        let entry = *state
+            .bat
+            .get(idx)
+            .ok_or_else(|| Error::invalid("VHDX: BAT index out of range"))?;
+        let data_offset = Self::entry_data_offset(entry);
+        let block_len = usize::try_from(state.block_size)
+            .map_err(|_| Error::invalid("VHDX: payload block is too large for this platform"))?;
+        if data_offset
+            .checked_add(state.block_size)
+            .is_none_or(|end| end > self.inner.size())
+        {
+            return Err(Error::invalid(
+                "VHDX: partially present payload block exceeds image size",
+            ));
+        }
+        let bitmap_offset = self.sector_bitmap_offset(state, payload_block)?;
+        let bitmap = match bitmap_offset {
+            Some(offset) => {
+                let len = usize::try_from(ONE_MB)
+                    .map_err(|_| Error::invalid("VHDX: sector bitmap is too large"))?;
+                let mut bitmap = vec![0u8; len];
+                self.inner.read_at(offset, &mut bitmap)?;
+                bitmap
+            }
+            None => Vec::new(),
+        };
+        let mut child = vec![0u8; block_len];
+        self.inner.read_at(data_offset, &mut child)?;
+        let mut data = vec![0u8; block_len];
+        if let Some(parent) = self.parent.as_deref() {
+            let virtual_block = payload_block
+                .checked_mul(state.block_size)
+                .ok_or_else(|| Error::invalid("VHDX: payload block offset overflows"))?;
+            Self::read_parent_range(Some(parent), virtual_block, &mut data)?;
+        }
+        let sector_size = u64::from(state.logical_sector_size) as usize;
+        let sectors_per_block = (state.block_size / state.logical_sector_size as u64) as usize;
+        let block_in_chunk = (payload_block % state.chunk_ratio) as usize;
+        let base_bit = block_in_chunk * sectors_per_block;
+        if !bitmap.is_empty() {
+            for sector in 0..sectors_per_block {
+                let bit = base_bit + sector;
+                let present = bitmap
+                    .get(bit / 8)
+                    .is_some_and(|byte| byte & (1 << (bit % 8)) != 0);
+                if present {
+                    let start = sector * sector_size;
+                    data[start..start + sector_size]
+                        .copy_from_slice(&child[start..start + sector_size]);
+                }
+            }
+        }
+        self.inner.write_at(data_offset, &data)?;
+        let new_entry = (entry & !0x7) | 6;
+        state.bat[idx] = new_entry;
+        self.inner
+            .write_at(state.bat_offset + idx as u64 * 8, &new_entry.to_le_bytes())?;
+        Ok(data_offset)
+    }
+
     fn ensure_full_block(&self, state: &mut State, payload_block: u64) -> Result<u64> {
         let idx = Self::bat_entry_index(state, payload_block);
         let entry = *state
@@ -338,9 +634,7 @@ impl VhdxBackend {
         let entry_state = entry & 0x7;
         match entry_state {
             6 => Ok(Self::entry_data_offset(entry)),
-            7 => Err(Error::unsupported(
-                "VHDX: writing partially present blocks (sector bitmap) is not supported",
-            )),
+            7 => self.materialize_partial_block(state, payload_block),
             0 | 2 | 3 => {
                 let current = self.inner.size();
                 let aligned = current.div_ceil(ONE_MB) * ONE_MB;
@@ -348,6 +642,20 @@ impl VhdxBackend {
                     .checked_add(state.block_size)
                     .ok_or_else(|| Error::invalid("VHDX: image size overflows"))?;
                 self.inner.resize(end)?;
+                if entry_state == 0 {
+                    if let Some(parent) = self.parent.as_deref() {
+                        let len = usize::try_from(state.block_size).map_err(|_| {
+                            Error::invalid("VHDX: payload block is too large for this platform")
+                        })?;
+                        let mut data = vec![0u8; len];
+                        let virtual_block =
+                            payload_block.checked_mul(state.block_size).ok_or_else(|| {
+                                Error::invalid("VHDX: payload block offset overflows")
+                            })?;
+                        Self::read_parent_range(Some(parent), virtual_block, &mut data)?;
+                        self.inner.write_at(aligned, &data)?;
+                    }
+                }
                 let offset_mb = aligned / ONE_MB;
                 if offset_mb > (u64::MAX >> 20) {
                     return Err(Error::invalid("VHDX: file offset too large"));

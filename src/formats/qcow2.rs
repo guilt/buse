@@ -1,11 +1,13 @@
-//! QCOW2 disk image backend (v2/v3, uncompressed sparse clusters).
+//! QCOW2 disk image backend (v2/v3).
 //!
-//! Supported: standard uncompressed qcow2 images, including read-only backing
-//! file chains (relative paths resolved from the image directory) and COW
-//! writes. Refcount maintenance is implemented. Compressed clusters, internal
-//! snapshots, external data files and internal encryption are rejected with a
-//! clear error.
+//! Supported: standard and deflate-compressed clusters, 1–64-bit refcounts,
+//! read-only backing file chains (relative paths resolved from the image
+//! directory), COW writes, and images with internal snapshots (the active L1
+//! table is exposed and shared L2/data clusters are COW-preserved on write),
+//! and external data files. Internal encryption is rejected with a clear
+//! error.
 
+use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
 use crate::volumes::{be_u32, be_u64};
@@ -35,10 +37,19 @@ struct State {
     refcount_block_entries: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ClusterMap {
+    Unallocated,
+    Zero(u64),
+    Standard(u64),
+    Compressed { offset: u64, csize: u64 },
+}
+
 /// QCOW2 image exposed as a [`BlockDevice`].
 pub struct Qcow2Backend {
     inner: Arc<dyn BlockDevice>,
     backing: Option<Box<dyn BlockDevice>>,
+    data_file: Option<Arc<dyn BlockDevice>>,
     read_only: bool,
     state: Mutex<State>,
 }
@@ -49,9 +60,6 @@ impl State {
     }
     fn l2_index(&self, cluster: u64) -> usize {
         (cluster as usize) % self.l2_entries
-    }
-    fn refcount_width(&self) -> usize {
-        (self.refcount_bits / 8) as usize
     }
 }
 
@@ -151,11 +159,7 @@ impl Qcow2Backend {
             (0, 4, 72)
         };
         if incompatible
-            & (INCOMPAT_DIRTY
-                | INCOMPAT_CORRUPT
-                | INCOMPAT_DATA_FILE
-                | INCOMPAT_COMPRESSION
-                | INCOMPAT_EXTL2)
+            & (INCOMPAT_DIRTY | INCOMPAT_CORRUPT | INCOMPAT_COMPRESSION | INCOMPAT_EXTL2)
             != 0
         {
             return Err(Error::unsupported(format!(
@@ -167,14 +171,97 @@ impl Qcow2Backend {
                 "qcow2: invalid header length {header_length}"
             )));
         }
-        if nb_snapshots != 0 || snapshots_offset != 0 {
-            return Err(Error::unsupported(
-                "qcow2: internal snapshots are not supported",
-            ));
+        if (nb_snapshots == 0) != (snapshots_offset == 0) {
+            return Err(Error::invalid("qcow2: inconsistent snapshot table fields"));
         }
-        if !(3..=4).contains(&refcount_order) {
+        // Parse header extensions (notably the external data file name).
+        let mut data_file_name: Option<String> = None;
+        let ext_end = cluster_size.min(inner.size());
+        if (header_length as u64) < ext_end {
+            let ext_len = (ext_end - header_length as u64) as usize;
+            let mut ext = vec![0u8; ext_len];
+            inner.read_at(header_length as u64, &mut ext)?;
+            let mut pos = 0usize;
+            while pos + 8 <= ext.len() {
+                let typ = be_u32(&ext[pos..pos + 4]);
+                let len = be_u32(&ext[pos + 4..pos + 8]) as usize;
+                let start = pos + 8;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| Error::invalid("qcow2: header extension overflows"))?;
+                if end > ext.len() {
+                    return Err(Error::invalid(
+                        "qcow2: header extension extends beyond first cluster",
+                    ));
+                }
+                if typ == 0 {
+                    break;
+                }
+                if typ == 0x4441_5441 {
+                    let mut raw = ext[start..end].to_vec();
+                    while raw.last() == Some(&0) {
+                        raw.pop();
+                    }
+                    let name = String::from_utf8(raw).map_err(|_| {
+                        Error::invalid("qcow2: external data file name is not UTF-8")
+                    })?;
+                    if name.is_empty() {
+                        return Err(Error::invalid("qcow2: empty external data file name"));
+                    }
+                    data_file_name = Some(name);
+                }
+                let padded = start
+                    .checked_add((len + 7) & !7)
+                    .ok_or_else(|| Error::invalid("qcow2: header extension padding overflows"))?;
+                if padded > ext.len() {
+                    return Err(Error::invalid(
+                        "qcow2: header extension padding extends beyond first cluster",
+                    ));
+                }
+                pos = padded;
+            }
+        }
+        let external_data = incompatible & INCOMPAT_DATA_FILE != 0;
+        let data_file = if external_data {
+            if nb_snapshots != 0 {
+                return Err(Error::unsupported(
+                    "qcow2: internal snapshots with an external data file are not supported",
+                ));
+            }
+            let name = data_file_name
+                .ok_or_else(|| Error::invalid("qcow2: missing external data file name"))?;
+            let image_path = inner.path().ok_or_else(|| {
+                Error::unsupported(
+                    "qcow2: external data files require the image to be opened from a file path",
+                )
+            })?;
+            let cleaned = if cfg!(windows) {
+                name.clone()
+            } else {
+                name.replace('\\', "/")
+            };
+            let data_path: PathBuf = if Path::new(&cleaned).is_absolute() {
+                PathBuf::from(&cleaned)
+            } else {
+                image_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&cleaned)
+            };
+            let file = FileBackend::open(&data_path, inner.read_only())?;
+            if file.size() < virtual_size {
+                return Err(Error::invalid(format!(
+                    "qcow2: external data file {} is smaller than the virtual disk",
+                    data_path.display()
+                )));
+            }
+            Some(Arc::new(file) as Arc<dyn BlockDevice>)
+        } else {
+            None
+        };
+        if refcount_order > 6 {
             return Err(Error::unsupported(format!(
-                "qcow2: unsupported refcount_order {refcount_order} (refcount_bits must be 8, 16 or 32)"
+                "qcow2: unsupported refcount_order {refcount_order} (refcount_bits must be 1..=64)"
             )));
         }
         let refcount_bits = 1u32 << refcount_order;
@@ -235,6 +322,7 @@ impl Qcow2Backend {
         Ok(Self {
             inner,
             backing,
+            data_file,
             read_only,
             state: Mutex::new(State {
                 virtual_size,
@@ -250,14 +338,14 @@ impl Qcow2Backend {
         })
     }
 
-    fn lookup(&self, state: &State, cluster: u64) -> Result<Option<u64>> {
+    fn lookup(&self, state: &State, cluster: u64) -> Result<ClusterMap> {
         let l1_idx = state.l1_index(cluster);
         let Some(&l1_entry) = state.l1.get(l1_idx) else {
-            return Ok(None);
+            return Ok(ClusterMap::Unallocated);
         };
         let l2_offset = l1_entry & OFFSET_MASK;
         if l2_offset == 0 {
-            return Ok(None);
+            return Ok(ClusterMap::Unallocated);
         }
         let l2_idx = state.l2_index(cluster);
         let mut raw = [0u8; 8];
@@ -267,20 +355,72 @@ impl Qcow2Backend {
         }
         self.inner.read_at(off, &mut raw)?;
         let entry = be_u64(&raw);
+        if self.data_file.is_some() {
+            if entry & COMPRESSED_FLAG != 0 {
+                return Err(Error::unsupported(
+                    "qcow2: compressed clusters with an external data file are not supported",
+                ));
+            }
+            let data_offset = entry & OFFSET_MASK;
+            if entry & 1 != 0 {
+                return Ok(ClusterMap::Zero(data_offset));
+            }
+            if entry & COPIED_FLAG != 0 || data_offset != 0 {
+                return Ok(ClusterMap::Standard(data_offset));
+            }
+            return Ok(ClusterMap::Unallocated);
+        }
         if entry & COMPRESSED_FLAG != 0 {
-            return Err(Error::unsupported(
-                "qcow2: compressed clusters are not supported",
-            ));
+            let cluster_bits = state.cluster_size.trailing_zeros();
+            if !(8..=62).contains(&cluster_bits) {
+                return Err(Error::invalid(
+                    "qcow2: invalid cluster size for compressed cluster",
+                ));
+            }
+            let csize_bits = cluster_bits - 8;
+            let csize_shift = 62 - csize_bits;
+            let offset_mask = (1u64 << csize_shift) - 1;
+            let offset = entry & offset_mask;
+            let nb_sectors = ((entry >> csize_shift) & ((1u64 << csize_bits) - 1)) + 1;
+            let csize = nb_sectors * 512 - (offset & 511);
+            return Ok(ClusterMap::Compressed { offset, csize });
         }
         let data_offset = entry & OFFSET_MASK;
+        if entry & 1 != 0 {
+            return Ok(ClusterMap::Zero(data_offset));
+        }
         if data_offset == 0 {
-            Ok(None)
+            Ok(ClusterMap::Unallocated)
         } else {
-            Ok(Some(data_offset))
+            Ok(ClusterMap::Standard(data_offset))
         }
     }
 
-    fn read_refcount(&self, state: &State, cluster: u64) -> Result<u32> {
+    fn read_compressed_cluster(&self, state: &State, offset: u64, csize: u64) -> Result<Vec<u8>> {
+        if csize == 0 {
+            return Err(Error::invalid("qcow2: empty compressed cluster"));
+        }
+        let end = offset
+            .checked_add(csize)
+            .ok_or_else(|| Error::invalid("qcow2: compressed cluster offset overflows"))?;
+        if end > self.inner.size() {
+            return Err(Error::invalid(
+                "qcow2: compressed cluster data exceeds image size",
+            ));
+        }
+        let mut raw = vec![0u8; csize as usize];
+        self.inner.read_at(offset, &mut raw)?;
+        let cluster_size = state.cluster_size as usize;
+        let data = super::deflate::inflate_raw(&raw, cluster_size)?;
+        if data.len() != cluster_size {
+            return Err(Error::invalid(
+                "qcow2: compressed cluster did not decompress to a full cluster",
+            ));
+        }
+        Ok(data)
+    }
+
+    fn read_refcount(&self, state: &State, cluster: u64) -> Result<u64> {
         let table_idx = (cluster as usize) / state.refcount_block_entries;
         let Some(&entry) = state.refcount_table.get(table_idx) else {
             return Ok(0);
@@ -290,14 +430,25 @@ impl Qcow2Backend {
             return Ok(0);
         }
         let slot = (cluster as usize) % state.refcount_block_entries;
-        let width = state.refcount_width();
-        let mut raw = [0u8; 8];
-        self.inner
-            .read_at(block_offset + (slot * width) as u64, &mut raw[..width])?;
-        Ok(read_be_uint(&raw[..width]))
+        let bits = state.refcount_bits;
+        if bits < 8 {
+            let bit_offset = slot * bits as usize;
+            let mut raw = [0u8; 1];
+            self.inner
+                .read_at(block_offset + (bit_offset / 8) as u64, &mut raw)?;
+            let shift = bit_offset % 8;
+            let mask = (1u64 << bits) - 1;
+            Ok((u64::from(raw[0]) >> shift) & mask)
+        } else {
+            let width = (bits / 8) as usize;
+            let mut raw = [0u8; 8];
+            self.inner
+                .read_at(block_offset + (slot * width) as u64, &mut raw[..width])?;
+            Ok(read_be_uint(&raw[..width]))
+        }
     }
 
-    fn write_refcount(&self, state: &State, cluster: u64, value: u32) -> Result<()> {
+    fn write_refcount(&self, state: &State, cluster: u64, value: u64) -> Result<()> {
         let table_idx = (cluster as usize) / state.refcount_block_entries;
         let Some(&entry) = state.refcount_table.get(table_idx) else {
             return Err(Error::invalid("qcow2: refcount table too small"));
@@ -307,20 +458,30 @@ impl Qcow2Backend {
             return Err(Error::invalid("qcow2: missing refcount block"));
         }
         let slot = (cluster as usize) % state.refcount_block_entries;
-        let width = state.refcount_width();
-        let max = if width == 1 {
-            u8::MAX as u32
-        } else if width == 2 {
-            u16::MAX as u32
+        let bits = state.refcount_bits;
+        let max = if bits == 64 {
+            u64::MAX
         } else {
-            u32::MAX
+            (1u64 << bits) - 1
         };
         if value > max {
             return Err(Error::invalid("qcow2: refcount overflow"));
         }
-        let bytes = (value as u64).to_be_bytes();
-        self.inner
-            .write_at(block_offset + (slot * width) as u64, &bytes[8 - width..])?;
+        if bits < 8 {
+            let bit_offset = slot * bits as usize;
+            let off = block_offset + (bit_offset / 8) as u64;
+            let mut raw = [0u8; 1];
+            self.inner.read_at(off, &mut raw)?;
+            let shift = bit_offset % 8;
+            let mask = ((1u16 << bits) - 1) as u8;
+            raw[0] = (raw[0] & !(mask << shift)) | ((value as u8) << shift);
+            self.inner.write_at(off, &raw)?;
+        } else {
+            let width = (bits / 8) as usize;
+            let bytes = value.to_be_bytes();
+            self.inner
+                .write_at(block_offset + (slot * width) as u64, &bytes[8 - width..])?;
+        }
         Ok(())
     }
 
@@ -365,10 +526,8 @@ impl Qcow2Backend {
                 .ok_or_else(|| Error::invalid("qcow2: image size overflows"))?;
             self.inner.resize(new_end)?;
             let mut block = vec![0u8; state.cluster_size as usize];
-            let width = state.refcount_width();
             let slot = (rb_cluster as usize) % state.refcount_block_entries;
-            let bytes = 1u32.to_be_bytes();
-            block[slot * width..(slot + 1) * width].copy_from_slice(&bytes[8 - width..]);
+            set_refcount_in_buffer(&mut block, slot, state.refcount_bits, 1);
             self.inner.write_at(rb_offset, &block)?;
             self.write_refcount_table_entry(state, table_idx, rb_offset)?;
             idx += 1;
@@ -436,14 +595,29 @@ impl Qcow2Backend {
             let in_cluster = pos % state.cluster_size;
             let n = ((state.cluster_size - in_cluster) as usize).min(out.len());
             match self.lookup(state, cluster)? {
-                Some(data_offset) => {
+                ClusterMap::Standard(data_offset) => {
                     let abs = data_offset + in_cluster;
-                    if abs + n as u64 > self.inner.size() {
-                        return Err(Error::invalid("qcow2: data cluster exceeds image size"));
+                    if let Some(data_file) = &self.data_file {
+                        if abs + n as u64 > data_file.size() {
+                            return Err(Error::invalid(
+                                "qcow2: data cluster exceeds external data file size",
+                            ));
+                        }
+                        data_file.read_at(abs, &mut out[..n])?;
+                    } else {
+                        if abs + n as u64 > self.inner.size() {
+                            return Err(Error::invalid("qcow2: data cluster exceeds image size"));
+                        }
+                        self.inner.read_at(abs, &mut out[..n])?;
                     }
-                    self.inner.read_at(abs, &mut out[..n])?;
                 }
-                None => {
+                ClusterMap::Compressed { offset, csize } => {
+                    let data = self.read_compressed_cluster(state, offset, csize)?;
+                    let start = in_cluster as usize;
+                    out[..n].copy_from_slice(&data[start..start + n]);
+                }
+                ClusterMap::Zero(_) => out[..n].fill(0),
+                ClusterMap::Unallocated => {
                     if let Some(backing) = &self.backing {
                         let avail = backing.size().saturating_sub(pos);
                         let take = (n as u64).min(avail) as usize;
@@ -464,6 +638,43 @@ impl Qcow2Backend {
         Ok(())
     }
 
+    fn free_compressed(&self, state: &State, offset: u64, csize: u64) -> Result<()> {
+        let start = offset / state.cluster_size;
+        let end = (offset + csize - 1) / state.cluster_size;
+        for cluster in start..=end {
+            self.free_cluster(state, cluster)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_l2_writable(&self, state: &mut State, cluster: u64) -> Result<()> {
+        let l1_idx = state.l1_index(cluster);
+        let entry = state.l1[l1_idx];
+        let l2_offset = entry & OFFSET_MASK;
+        if l2_offset == 0 {
+            self.ensure_l2(state, cluster)?;
+            return Ok(());
+        }
+        let l2_cluster = l2_offset / state.cluster_size;
+        let rc = self.read_refcount(state, l2_cluster)?;
+        if rc <= 1 {
+            return Ok(());
+        }
+        let new_cluster = self.alloc_cluster(state)?;
+        let new_offset = new_cluster * state.cluster_size;
+        let mut table = vec![0u8; state.cluster_size as usize];
+        self.inner.read_at(l2_offset, &mut table)?;
+        self.inner.write_at(new_offset, &table)?;
+        let new_entry = new_offset | COPIED_FLAG;
+        state.l1[l1_idx] = new_entry;
+        self.inner.write_at(
+            state.l1_table_offset + l1_idx as u64 * 8,
+            &new_entry.to_be_bytes(),
+        )?;
+        self.free_cluster(state, l2_cluster)?;
+        Ok(())
+    }
+
     fn write_virtual(&self, offset: u64, buf: &[u8], state: &mut State) -> Result<()> {
         let mut pos = offset;
         let mut input = buf;
@@ -472,66 +683,128 @@ impl Qcow2Backend {
             let in_cluster = pos % state.cluster_size;
             let n = ((state.cluster_size - in_cluster) as usize).min(input.len());
             let existing = self.lookup(state, cluster)?;
+            let external = self.data_file.is_some();
             let data_offset = match existing {
-                Some(old_offset) => {
-                    let old_cluster = old_offset / state.cluster_size;
-                    let rc = self.read_refcount(state, old_cluster)?;
-                    if rc > 1 {
-                        // Shared cluster: copy-on-write.
-                        let new_cluster = self.alloc_cluster(state)?;
-                        let new_offset = new_cluster * state.cluster_size;
-                        let mut copy = vec![0u8; state.cluster_size as usize];
-                        self.inner.read_at(old_offset, &mut copy)?;
-                        self.inner.write_at(new_offset, &copy)?;
-                        self.free_cluster(state, old_cluster)?;
-                        self.ensure_l2_for_set(state, cluster)?;
-                        self.set_l2_entry(state, cluster, new_offset)?;
-                        new_offset
-                    } else {
+                ClusterMap::Standard(old_offset) => {
+                    if external {
                         old_offset
+                    } else {
+                        let old_cluster = old_offset / state.cluster_size;
+                        let rc = self.read_refcount(state, old_cluster)?;
+                        if rc > 1 {
+                            // Shared cluster: copy-on-write.
+                            let new_cluster = self.alloc_cluster(state)?;
+                            let new_offset = new_cluster * state.cluster_size;
+                            let mut copy = vec![0u8; state.cluster_size as usize];
+                            self.inner.read_at(old_offset, &mut copy)?;
+                            self.inner.write_at(new_offset, &copy)?;
+                            self.free_cluster(state, old_cluster)?;
+                            self.ensure_l2_writable(state, cluster)?;
+                            self.set_l2_entry(state, cluster, new_offset)?;
+                            new_offset
+                        } else {
+                            old_offset
+                        }
                     }
                 }
-                None => {
+                ClusterMap::Compressed {
+                    offset: old_offset,
+                    csize,
+                } => {
+                    let data = self.read_compressed_cluster(state, old_offset, csize)?;
                     let new_cluster = self.alloc_cluster(state)?;
                     let new_offset = new_cluster * state.cluster_size;
-                    if let Some(backing) = &self.backing {
-                        // Preserve the inherited backing data for unwritten
-                        // parts of the freshly allocated cluster.
-                        let mut copy = vec![0u8; state.cluster_size as usize];
-                        let virtual_cluster_start = cluster * state.cluster_size;
-                        let avail = backing.size().saturating_sub(virtual_cluster_start);
-                        let take = (state.cluster_size).min(avail) as usize;
-                        if take > 0 {
-                            backing.read_at(virtual_cluster_start, &mut copy[..take])?;
-                        }
-                        self.inner.write_at(new_offset, &copy)?;
-                    }
-                    self.ensure_l2_for_set(state, cluster)?;
+                    self.inner.write_at(new_offset, &data)?;
+                    self.ensure_l2_writable(state, cluster)?;
                     self.set_l2_entry(state, cluster, new_offset)?;
+                    self.free_compressed(state, old_offset, csize)?;
                     new_offset
                 }
+                ClusterMap::Zero(old_offset) => {
+                    if external {
+                        let guest_offset = cluster * state.cluster_size;
+                        if let Some(data_file) = &self.data_file {
+                            let zeros = vec![0u8; state.cluster_size as usize];
+                            data_file.write_at(guest_offset, &zeros)?;
+                        }
+                        self.ensure_l2_writable(state, cluster)?;
+                        self.set_l2_entry(state, cluster, guest_offset)?;
+                        guest_offset
+                    } else {
+                        let new_cluster = self.alloc_cluster(state)?;
+                        let new_offset = new_cluster * state.cluster_size;
+                        self.ensure_l2_writable(state, cluster)?;
+                        self.set_l2_entry(state, cluster, new_offset)?;
+                        if old_offset != 0 {
+                            self.free_cluster(state, old_offset / state.cluster_size)?;
+                        }
+                        new_offset
+                    }
+                }
+                ClusterMap::Unallocated => {
+                    if external {
+                        let guest_offset = cluster * state.cluster_size;
+                        if let Some(data_file) = &self.data_file {
+                            let zeros = vec![0u8; state.cluster_size as usize];
+                            data_file.write_at(guest_offset, &zeros)?;
+                        }
+                        self.ensure_l2_writable(state, cluster)?;
+                        self.set_l2_entry(state, cluster, guest_offset)?;
+                        guest_offset
+                    } else {
+                        let new_cluster = self.alloc_cluster(state)?;
+                        let new_offset = new_cluster * state.cluster_size;
+                        if let Some(backing) = &self.backing {
+                            // Preserve the inherited backing data for unwritten
+                            // parts of the freshly allocated cluster.
+                            let mut copy = vec![0u8; state.cluster_size as usize];
+                            let virtual_cluster_start = cluster * state.cluster_size;
+                            let avail = backing.size().saturating_sub(virtual_cluster_start);
+                            let take = (state.cluster_size).min(avail) as usize;
+                            if take > 0 {
+                                backing.read_at(virtual_cluster_start, &mut copy[..take])?;
+                            }
+                            self.inner.write_at(new_offset, &copy)?;
+                        }
+                        self.ensure_l2_writable(state, cluster)?;
+                        self.set_l2_entry(state, cluster, new_offset)?;
+                        new_offset
+                    }
+                }
             };
-            self.inner.write_at(data_offset + in_cluster, &input[..n])?;
+            if let Some(data_file) = &self.data_file {
+                data_file.write_at(data_offset + in_cluster, &input[..n])?;
+            } else {
+                self.inner.write_at(data_offset + in_cluster, &input[..n])?;
+            }
             pos += n as u64;
             input = &input[n..];
         }
         Ok(())
     }
-
-    fn ensure_l2_for_set(&self, state: &mut State, cluster: u64) -> Result<()> {
-        if state.l1[state.l1_index(cluster)] & OFFSET_MASK == 0 {
-            self.ensure_l2(state, cluster)?;
-        }
-        Ok(())
-    }
 }
 
-fn read_be_uint(bytes: &[u8]) -> u32 {
-    let mut v = 0u32;
+fn read_be_uint(bytes: &[u8]) -> u64 {
+    let mut v = 0u64;
     for &b in bytes {
-        v = (v << 8) | b as u32;
+        v = (v << 8) | u64::from(b);
     }
     v
+}
+
+fn set_refcount_in_buffer(block: &mut [u8], slot: usize, bits: u32, value: u64) {
+    if bits < 8 {
+        let bit_offset = slot * bits as usize;
+        let byte_idx = bit_offset / 8;
+        let shift = bit_offset % 8;
+        let mask = ((1u16 << bits) - 1) as u8;
+        block[byte_idx] = (block[byte_idx] & !(mask << shift)) | ((value as u8) << shift);
+    } else {
+        let width = (bits / 8) as usize;
+        let bytes = value.to_be_bytes();
+        let at = slot * width;
+        block[at..at + width].copy_from_slice(&bytes[8 - width..]);
+    }
 }
 
 impl BlockDevice for Qcow2Backend {
@@ -572,6 +845,9 @@ impl BlockDevice for Qcow2Backend {
     }
 
     fn flush(&self) -> Result<()> {
+        if let Some(data_file) = &self.data_file {
+            data_file.flush()?;
+        }
         self.inner.flush()
     }
 
