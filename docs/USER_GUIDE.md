@@ -166,7 +166,7 @@ Serves any backend over NBD.
 ### `iscsi`
 
 ```text
-buse iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only]
+buse iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
 ```
 
 Serves any backend as an iSCSI target (`iscsi` feature). One LUN (LUN 0) is
@@ -176,17 +176,17 @@ networks: there is no CHAP or ACL configuration.
 | Option | Default | Meaning |
 |---|---|---|
 | `--listen ADDR` (alias `--bind`) | `127.0.0.1:3260` | TCP listen address. |
-| `--target IQN` | `iqn.2026-12.guilt.buse:disk` | iSCSI target IQN. |
+| `--target IQN` | `iqn.2026-12.buse:disk` | iSCSI target IQN. |
 | `--log-file PATH` | — | Append debug logs to a file (`BUSE_ISCSI_LOG=1` enables debug logging, to stderr when `--log-file` is omitted). |
 | `--read-only`, `--readonly` | off | Reject writes and expose a read-only LUN. |
+| `--quiet`, `-q` | off | Suppress the startup line (used by Windows `attach`). |
 
 ```sh
 buse iscsi 'raid1:(file:a.img),(file:b.img)' \
-  --listen 127.0.0.1:3260 --target iqn.2026-12.guilt.buse:disk
+  --listen 127.0.0.1:3260 --target iqn.2026-12.buse:disk
 ```
 
-The internal `buse __iscsi-serve` helper used by Windows `attach` shares the
-same target implementation.
+Windows `buse attach` launches `buse iscsi --quiet` as its detached helper.
 
 ### `attach`
 
@@ -664,10 +664,10 @@ buse attach 'raid1:(vhd:disk-a.vhd),(vhd:disk-b.vhd)'   # RAID1 over two VHDs
 buse attach --read-only 'md:file:d1.img,file:d2.img,file:d3.img'
 buse detach mem:64M                                     # by backend spec
 buse detach \\.\PhysicalDrive4                        # by physical drive
-buse detach iqn.2026-12.guilt.buse:...                  # by target IQN
+buse detach iqn.2026-12.buse:...                  # by target IQN
 ```
 
-For non-VHD specs, `attach` starts a detached `buse __iscsi-serve` helper on
+For non-VHD specs, `attach` starts a detached `buse iscsi --quiet` helper on
 a random loopback port, connects the iSCSI session, waits for the disk, and
 records it under `%ProgramData%\buse\iscsi`. `detach` disconnects, removes
 the portal, stops the helper, and deletes the state file. No kernel driver is
@@ -698,16 +698,16 @@ device only; it does not create a host `/dev/diskN`.
 
 With the `iscsi` feature, `buse iscsi <backend>` serves any backend as an
 iSCSI target over TCP (`--listen`, default `127.0.0.1:3260`; `--target`,
-default `iqn.2026-12.guilt.buse:disk`; `--log-file`; `--read-only`):
+default `iqn.2026-12.buse:disk`; `--log-file`; `--read-only`):
 
 ```sh
 buse iscsi 'raid1:(file:a.img),(file:b.img)' \
-  --listen 127.0.0.1:3260 --target iqn.2026-12.guilt.buse:disk
+  --listen 127.0.0.1:3260 --target iqn.2026-12.buse:disk
 ```
 
 It exposes a single 512-byte-block LUN (LUN 0) with no CHAP/ACL configuration,
-intended for loopback or trusted networks. Windows `buse attach` uses the
-internal `__iscsi-serve` helper with the same target implementation.
+intended for loopback or trusted networks. Windows `buse attach` uses the same
+command (with `--quiet`) as its detached helper.
 
 ## 8. Troubleshooting
 

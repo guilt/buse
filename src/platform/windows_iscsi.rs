@@ -2,7 +2,7 @@
 //!
 //! Arbitrary buse backends (RAID, md, encrypted volumes, composed drivers,
 //! raw images, memory disks) are exposed as real Windows disks by running a
-//! local iSCSI target helper process (`buse __iscsi-serve`) and connecting
+//! local iSCSI target helper process (`buse iscsi`) and connecting
 //! Windows' built-in iSCSI Initiator to it. No kernel driver is required.
 
 use crate::backends::BackendSpec;
@@ -355,7 +355,7 @@ fn make_target_name() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let mixed = nanos ^ (u64::from(std::process::id()) << 17);
-    format!("iqn.2026-12.guilt.buse:{:08x}", mixed as u32)
+    format!("iqn.2026-12.buse:{:08x}", mixed as u32)
 }
 
 fn wait_for_server(child: &DetachedChild, port: u16, log: &Path) -> Result<()> {
@@ -408,13 +408,14 @@ pub fn attach(spec: &BackendSpec, read_only: bool) -> Result<()> {
     let log_path = path.with_extension("log");
 
     let mut helper_args = vec![
-        "__iscsi-serve".to_string(),
+        "iscsi".to_string(),
         "--spec".to_string(),
         spec.to_string(),
-        "--bind".to_string(),
+        "--listen".to_string(),
         format!("{ISCSI_PORTAL_ADDRESS}:{port}"),
         "--target".to_string(),
         target.clone(),
+        "--quiet".to_string(),
     ];
     if read_only {
         helper_args.push("--read-only".to_string());

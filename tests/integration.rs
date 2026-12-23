@@ -391,7 +391,7 @@ fn cli_iscsi_serves_backend_read_write() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     drop(listener);
-    let target = "iqn.2026-12.guilt.buse:disk";
+    let target = "iqn.2026-12.buse:disk";
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
         .args(["iscsi", "mem:1M", "--listen", &addr])
         .stdout(Stdio::null())
@@ -419,9 +419,7 @@ fn cli_iscsi_serves_backend_read_write() {
     }
 
     let mut client = iscsi_target::IscsiClient::connect(&addr).unwrap();
-    client
-        .login("iqn.2026-12.guilt.buse:cli-test", target)
-        .unwrap();
+    client.login("iqn.2026-12.buse:cli-test", target).unwrap();
     let data: Vec<u8> = (0..1024).map(|i| (i * 37 + 0x5a) as u8).collect();
     let response = client.send_write(2, &data).unwrap();
     assert_eq!(response.version_or_reserved & 0xff, 0, "WRITE(10) failed");

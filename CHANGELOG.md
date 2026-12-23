@@ -52,11 +52,18 @@ All notable changes to `buse` are documented here. The format follows
   partial and extended-KDF volumes).
 
 - Public `buse iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH]
-  [--read-only]` command (requires the `iscsi` feature), exposing any backend
-  as an iSCSI target like `buse nbd`. The internal `__iscsi-serve` helper used
-  by Windows attach remains available.
+  [--read-only] [--quiet]` command (requires the `iscsi` feature), exposing any
+  backend as an iSCSI target like `buse nbd`. Windows `attach` now uses this
+  command (with `--quiet`) as its detached helper; the old hidden
+  `__iscsi-serve` command was removed. Default/target IQNs use the `buse`
+  namespace (`iqn.2026-12.buse:...`).
 
 ### Documentation
+- Cleaned up test harness naming and CI mechanisms: renamed the Linux VM
+  harness to `scripts/vm-test-linux-platform.sh` (ublk + open-iscsi), Windows
+  attach tests now exercise the public `buse iscsi` helper through `MSiSCSI`,
+  and added Linux `open-iscsi` platform coverage alongside the portable iSCSI
+  client integration test.
 - Documented Apple Virtualization.framework guest NBD storage
   (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+), which consumes
   `buse nbd` exports as virtio-blk disks inside VMs, and clarified that it is

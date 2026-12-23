@@ -2,13 +2,15 @@
 //!
 //! These need root, the `ublk_drv` kernel module, and the `ublk` tool from
 //! ublksrv on `PATH` (plus `mkfs.ext4`/`mount` for the filesystem test), so
-//! they are `#[ignore]`d for ordinary `cargo test` runs. Run them with:
+//! they are `#[ignore]`d for ordinary `cargo test` runs. The iSCSI test also
+//! needs `--features iscsi`, `open-iscsi` (`iscsiadm`), and the `iscsi_tcp`
+//! module. Run them with:
 //!
 //! ```sh
-//! sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1
+//! sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1
 //! ```
 //!
-//! or use `scripts/vm-test-linux.sh`, which boots an Ubuntu cloud image
+//! or use `scripts/vm-test-linux-platform.sh`, which boots an Ubuntu cloud image
 //! under QEMU and runs this file against a real kernel. The `BUSE_BIN`
 //! environment variable can point at a prebuilt `buse` binary (useful inside
 //! a VM where the build directory does not exist).
@@ -204,13 +206,17 @@ fn read_dev(dev: &str, offset: u64, len: usize) -> Vec<u8> {
     buf
 }
 
-fn require_root_ublk() {
+fn require_root() {
     let uid = Command::new("id").arg("-u").output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&uid.stdout).trim(),
         "0",
         "platform_linux tests must run as root"
     );
+}
+
+fn require_root_ublk() {
+    require_root();
     // Load ublk_drv on demand (Ubuntu ships it as a module).
     let _ = Command::new("modprobe").arg("ublk_drv").output();
     let list = Command::new("ublk").arg("list").output();
@@ -222,6 +228,245 @@ fn require_root_ublk() {
         ),
         Err(e) => panic!("`ublk` tool not found on PATH: {e}"),
     }
+}
+
+#[cfg(feature = "iscsi")]
+fn iscsiadm(args: &[&str]) -> Output {
+    Command::new("iscsiadm")
+        .args(args)
+        .output()
+        .expect("failed to run iscsiadm")
+}
+
+#[cfg(feature = "iscsi")]
+fn require_root_iscsi() -> bool {
+    require_root();
+    let modprobe = Command::new("modprobe")
+        .arg("iscsi_tcp")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !modprobe {
+        eprintln!("skipping iSCSI test: unable to load iscsi_tcp");
+        return false;
+    }
+    match Command::new("iscsiadm").arg("--version").output() {
+        Ok(out) if out.status.success() => true,
+        _ => {
+            eprintln!("skipping iSCSI test: iscsiadm (open-iscsi) is not installed");
+            false
+        }
+    }
+}
+
+#[cfg(feature = "iscsi")]
+struct IscsiServer {
+    child: Child,
+    addr: String,
+    target: String,
+}
+
+#[cfg(feature = "iscsi")]
+impl IscsiServer {
+    fn spawn(read_only: bool) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let target = format!("iqn.2026-12.buse:linux-test-{}-{n}", std::process::id());
+        let mut cmd = Command::new(buse_bin());
+        cmd.args([
+            "iscsi", "mem:1M", "--listen", &addr, "--target", &target, "--quiet",
+        ]);
+        if read_only {
+            cmd.arg("--read-only");
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn buse iscsi");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::net::TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!("buse iscsi exited early ({status}): {stderr}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "buse iscsi did not listen on {addr}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self {
+            child,
+            addr,
+            target,
+        }
+    }
+}
+
+#[cfg(feature = "iscsi")]
+impl Drop for IscsiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(feature = "iscsi")]
+struct IscsiSession {
+    addr: String,
+    target: String,
+}
+
+#[cfg(feature = "iscsi")]
+impl Drop for IscsiSession {
+    fn drop(&mut self) {
+        let _ = iscsiadm(&[
+            "-m",
+            "node",
+            "-T",
+            &self.target,
+            "-p",
+            &self.addr,
+            "--logout",
+        ]);
+        let _ = iscsiadm(&[
+            "-m",
+            "node",
+            "-T",
+            &self.target,
+            "-p",
+            &self.addr,
+            "-o",
+            "delete",
+        ]);
+    }
+}
+
+#[cfg(feature = "iscsi")]
+fn find_iscsi_device(target: &str) -> Option<String> {
+    if Path::new("/dev/disk/by-path").is_dir() {
+        if let Ok(entries) = fs::read_dir("/dev/disk/by-path") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(&format!("iscsi-{target}-lun-0")) {
+                    if let Ok(path) = fs::canonicalize(entry.path()) {
+                        return Some(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let out = iscsiadm(&["-m", "session", "-P", "3"]);
+    if out.status.success() {
+        let text = stdout(&out);
+        for line in text.lines() {
+            if line.contains("Attached scsi disk") {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                if let Some(pos) = words.iter().position(|w| *w == "disk") {
+                    if let Some(dev) = words.get(pos + 1) {
+                        let path = format!("/dev/{dev}");
+                        if Path::new(&path).exists() {
+                            return Some(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "iscsi")]
+fn open_dev_wait(dev: &str) -> File {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new().read(true).write(true).open(dev) {
+            Ok(file) => return file,
+            Err(e) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = e;
+            }
+            Err(e) => panic!("open {dev}: {e}"),
+        }
+    }
+}
+
+#[cfg(feature = "iscsi")]
+#[test]
+#[ignore = "requires root, open-iscsi (iscsiadm), and the iscsi_tcp module"]
+fn linux_iscsi_open_iscsi_initiator_roundtrip() {
+    if !require_root_iscsi() {
+        return;
+    }
+    let server = IscsiServer::spawn(false);
+    let _session = IscsiSession {
+        addr: server.addr.clone(),
+        target: server.target.clone(),
+    };
+
+    let out = iscsiadm(&["-m", "discovery", "-t", "sendtargets", "-p", &server.addr]);
+    assert!(
+        out.status.success(),
+        "iSCSI discovery failed: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains(&server.target),
+        "discovery did not report target {}: {}",
+        server.target,
+        stdout(&out)
+    );
+
+    let out = iscsiadm(&[
+        "-m",
+        "node",
+        "-T",
+        &server.target,
+        "-p",
+        &server.addr,
+        "--login",
+    ]);
+    assert!(
+        out.status.success(),
+        "iSCSI login failed: {}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let dev = loop {
+        if let Some(dev) = find_iscsi_device(&server.target) {
+            if Path::new(&dev).exists() {
+                break dev;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "iSCSI block device did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let data = pattern(0x77, 4096);
+    let mut file = open_dev_wait(&dev);
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&data).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let mut file = open_dev_wait(&dev);
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut got = vec![0u8; data.len()];
+    file.read_exact(&mut got).unwrap();
+    assert_eq!(got, data);
 }
 
 #[test]

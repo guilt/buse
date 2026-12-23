@@ -112,7 +112,7 @@ jobs:
         run: cargo test --release --locked --features crypto,iscsi
 
   windows-platform:
-    name: Windows virtdisk platform tests (${{ matrix.os }})
+    name: Windows platform tests (VHD + MSiSCSI) (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -128,7 +128,7 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Test (real VHD and iSCSI attach/detach)
+      - name: Test (VHD and MSiSCSI attach/detach)
         run: cargo test --release --locked --features iscsi --test platform_windows -- --ignored --test-threads=1 --nocapture
 
   cross-targets:
@@ -319,3 +319,53 @@ jobs:
           set -euo pipefail
           sudo env BUSE_BIN="$PWD/target/release/buse" \
             "$(cat /tmp/platform_linux_bin)" --ignored --test-threads=1 --nocapture
+
+  # Real iSCSI initiator tests on Linux: open-iscsi (iscsiadm + iscsi_tcp)
+  # connects to `buse iscsi` and exercises /dev/sdX I/O. Windows uses the
+  # built-in MSiSCSI Initiator; other hosts use the portable Rust test client
+  # in tests/integration.rs (`cli_iscsi_serves_backend_read_write`).
+  linux-iscsi:
+    name: Linux open-iscsi platform tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04, ubuntu-26.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install open-iscsi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends open-iscsi
+
+      - name: Load iSCSI TCP transport
+        run: |
+          set -euo pipefail
+          if ! sudo modprobe iscsi_tcp 2>/dev/null; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe iscsi_tcp
+          fi
+          lsmod | grep iscsi_tcp
+
+      - name: Build release binary and platform test
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --features iscsi
+          cargo test --release --locked --features iscsi --test platform_linux --no-run --message-format=json \
+            | python3 -c 'import sys, json; [print(m["executable"]) for l in sys.stdin for m in [json.loads(l)] if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "platform_linux" and m.get("executable")]' \
+            > /tmp/platform_linux_bin
+          cat /tmp/platform_linux_bin
+
+      - name: Run open-iscsi tests as root
+        run: |
+          set -euo pipefail
+          sudo env BUSE_BIN="$PWD/target/release/buse" \
+            "$(cat /tmp/platform_linux_bin)" --ignored --test-threads=1 --nocapture linux_iscsi

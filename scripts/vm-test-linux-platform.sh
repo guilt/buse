@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Boot an Ubuntu 26.04 cloud image under QEMU and run tests/platform_linux.rs
-# against a real Linux kernel (ublk_drv + the `ublk` tool built from ublksrv).
+# against a real Linux kernel: ublk (ublk_drv + the `ublk` tool built from
+# ublksrv) and iSCSI (open-iscsi `iscsiadm` + `iscsi_tcp`).
 #
 # Usage:
-#   scripts/vm-test-linux.sh
+#   scripts/vm-test-linux-platform.sh
 #
 # Environment:
 #   BUSE_VM_DIR   where the VM disk, base image and SSH key live
 #                 (default: <repo>/target/vm/linux)
 #   BUSE_VM_PORT  host TCP port forwarded to the guest's SSH (default: 2222)
 #   BUSE_VM_KEEP  set to 1 to leave the VM running after the tests
-#   BUSE_VM_FRESH set to 1 to delete the overlay disk and re-provision ublksrv
+#   BUSE_VM_FRESH set to 1 to delete the overlay disk and re-provision ublksrv/open-iscsi
 #
 # Host requirements: QEMU (macOS: `brew install qemu`), Rust with rustup,
 # curl, ssh/scp. On macOS arm64 QEMU uses HVF acceleration; on Linux x86_64
@@ -80,9 +81,9 @@ if [ "$HOST_OS" = Darwin ]; then
 fi
 
 echo "==> building static buse and platform_linux tests for $TARGET"
-RUSTFLAGS="$LINKER_FLAGS" cargo build --manifest-path "$ROOT/Cargo.toml" --release --target "$TARGET"
+RUSTFLAGS="$LINKER_FLAGS" cargo build --manifest-path "$ROOT/Cargo.toml" --release --features iscsi --target "$TARGET"
 RUSTFLAGS="$LINKER_FLAGS" cargo test --manifest-path "$ROOT/Cargo.toml" \
-  --target "$TARGET" --test platform_linux --no-run
+  --features iscsi --target "$TARGET" --test platform_linux --no-run
 BUSE_BIN="$ROOT/target/$TARGET/release/buse"
 TEST_BIN=$(ls -t "$ROOT"/target/"$TARGET"/debug/build/buse/*/out/platform_linux-* 2>/dev/null \
   | grep -v '\.d$' | head -n 1 || true)
@@ -280,6 +281,12 @@ autoreconf -i
 make -j"$(nproc)"
 sudo make install
 REMOTE
+fi
+
+if ! vm_ssh 'command -v iscsiadm >/dev/null 2>&1' 2>/dev/null; then
+  echo "==> installing open-iscsi inside the VM (first run only)"
+  vm_ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi'
 fi
 
 echo "==> copying test binaries into the VM"

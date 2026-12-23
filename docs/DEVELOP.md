@@ -111,7 +111,7 @@ flowchart TB
 | `tests/` | unit-style driver/parser tests and CLI integration tests |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
 | `docs/` | hand-written user guide and generated CLI reference |
-| `scripts/` | docs generator, Linux QEMU test runner, FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script |
+| `scripts/` | docs generator, Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script |
 | `CHANGELOG.md` | release history |
 | `Makefile` | build/test/check/docs/fuzz convenience targets |
 | `.github/workflows/ci.yml`, `release.yml`, `fuzz.yml` | CI matrix, release packaging, scheduled fuzzing |
@@ -142,7 +142,7 @@ is not implemented yet.
 | Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | Tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach. Requires the external `ublk` CLI; buse does not link `libublksrv` (direct integration is optional optimization, not needed for live attach). |
 | macOS host | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | Tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel`, and `xcode-27` CI images (`tests/platform_macos.rs`). Produces a local `/dev/diskN` device. Only a single raw/sparse file can be attached; macOS has no built-in host NBD block client or modern `vnconfig`. |
 | macOS VM guest | **Apple Virtualization.framework NBD storage**: `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+) connects a `VZVirtioBlockDeviceConfiguration` to `nbd://HOST:PORT/EXPORT` | Uses Apple's built-in NBD client inside a VM; no buse-side code or kernel extension, and the app needs the `com.apple.security.network.client` entitlement. The NBD export appears as a virtio-blk disk in the guest, not as a host `/dev/diskN`; works with Linux/macOS guests under Virtualization.framework. |
-| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX. **iSCSI** (`iscsi` feature): detached `buse __iscsi-serve` helper + built-in `MSiSCSI` Initiator for any other backend | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). iSCSI attach needs an Administrator prompt and the `MSiSCSI` service; state lives in `%ProgramData%\buse\iscsi`. No buse Windows service is required (`MSiSCSI` is the only service dependency; a service/scheduler wrapper is optional for reboot persistence). VHD platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`; iSCSI tests pass on `windows-2022`/`windows-2025` and skip when `MSiSCSI` is unavailable (the `windows-11-arm` image). |
+| Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX. **iSCSI** (`iscsi` feature): detached `buse iscsi --quiet` helper + built-in `MSiSCSI` Initiator for any other backend | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). iSCSI attach needs an Administrator prompt and the `MSiSCSI` service; state lives in `%ProgramData%\buse\iscsi`. No buse Windows service is required (`MSiSCSI` is the only service dependency; a service/scheduler wrapper is optional for reboot persistence). VHD platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`; iSCSI tests pass on `windows-2022`/`windows-2025` and skip when `MSiSCSI` is unavailable (the `windows-11-arm` image). |
 | Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients, including Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment` (matching export name in the NBD URL). |
 
 ### Driver layouts and capacity
@@ -280,7 +280,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | Suite | Scope | How to run |
 |---|---|---|
 | `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar | `cargo test --test drivers` |
-| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help | `cargo test --test integration` |
+| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client | `cargo test --test integration`, or `cargo test --features iscsi --test integration` |
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
 | `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
@@ -290,32 +290,35 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/snapshot selection/external data/backing COW, VHD/VHDX/VMDK differencing and VHD `MacX` locators, VHDX partial blocks, VMDK flat/split/VMFS/stream-optimized, layering, `qemu-img check` | `cargo test --test formats` |
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
-| `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount | `scripts/vm-test-linux.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux -- --ignored --test-threads=1` |
+| `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount; with `--features iscsi`: real open-iscsi (`iscsiadm` + `iscsi_tcp`) discovery/login, `/dev/sdX` write/read | `scripts/vm-test-linux-platform.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error; with `--features iscsi`: `mem:` round-trip, read-only, and RAID1-over-two-VHDs persistence/mirroring | elevated PowerShell: `cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1` |
 
-Platform tests require their native environment (Linux `ublk` + root, Windows
-Administrator + `virtdisk.dll`). CI runs them on the corresponding runners.
+Platform tests require their native environment (Linux `ublk`/`open-iscsi` +
+root, Windows Administrator + `virtdisk.dll`/`MSiSCSI`). CI runs them on the
+corresponding runners.
 
 ### Linux platform tests in QEMU
 
-`scripts/vm-test-linux.sh` boots an Ubuntu 26.04 cloud image under QEMU
-(HVF on macOS arm64, KVM on Linux), installs build tools and builds the `ublk`
-tool from [ublksrv](https://github.com/ublk-org/ublksrv) on first run, then
-copies in statically linked (`musl`) `buse` and `platform_linux` test binaries
-and runs them against the guest kernel's `ublk_drv`. The cloud image (~900 MB),
-overlay disk, and SSH key are cached in `target/vm/linux/`.
+`scripts/vm-test-linux-platform.sh` boots an Ubuntu 26.04 cloud image under QEMU
+(HVF on macOS arm64, KVM on Linux), installs build tools, builds the `ublk`
+tool from [ublksrv](https://github.com/ublk-org/ublksrv), and installs
+`open-iscsi` on first run, then copies in statically linked (`musl`) `buse`
+and `platform_linux` test binaries (with `--features iscsi`) and runs the ublk
+and open-iscsi (`iscsiadm` + `iscsi_tcp`) tests against the guest kernel. The
+cloud image (~900 MB), overlay disk, and SSH key are cached in
+`target/vm/linux/`.
 
 ```sh
 brew install qemu          # macOS host (Linux host: qemu-system-x86_64 + KVM)
-./scripts/vm-test-linux.sh
+./scripts/vm-test-linux-platform.sh
 ```
 
-Useful knobs: `BUSE_VM_FRESH=1` discards the overlay and re-provisions ublksrv,
-`BUSE_VM_KEEP=1` leaves the VM running (prints the SSH command), and
-`BUSE_VM_PORT` / `BUSE_VM_DIR` override the forwarded SSH port and cache dir.
-Inside the guest the suite runs in ~1.5 s; the tests call `modprobe ublk_drv`
-themselves. On a real Linux machine the only extra requirements are root,
-`ublk_drv`, the `ublk` tool on `PATH`, `mkfs.ext4`, and `mount`.
+Useful knobs: `BUSE_VM_FRESH=1` discards the overlay and re-provisions ublksrv
+and open-iscsi, `BUSE_VM_KEEP=1` leaves the VM running (prints the SSH
+command), and `BUSE_VM_PORT` / `BUSE_VM_DIR` override the forwarded SSH port
+and cache dir. On a real Linux machine the extra requirements are root,
+`ublk_drv`, the `ublk` tool on `PATH`, `mkfs.ext4`, `mount`, and for the iSCSI
+test `open-iscsi` (`iscsiadm`) plus the `iscsi_tcp` module.
 
 ### Windows platform tests
 
@@ -368,11 +371,15 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * macOS: `macos-15` and `macos-26` (arm64 and Intel) plus `xcode-27`
     (macOS 27 arm64); the DiskImages platform tests run on every macOS image.
   * Windows: `windows-2022`, `windows-2025`, and `windows-11-arm`, with the
-    elevated platform tests (`--features iscsi`; iSCSI cases skip when
-    `MSiSCSI` is unavailable).
+    elevated platform tests; VHD tests use the Virtual Disk API and iSCSI
+    tests (`--features iscsi`) use the built-in `MSiSCSI` Initiator (skipping
+    when `MSiSCSI` is unavailable).
   * Linux `ublk`: real `ublk_drv` tests on `ubuntu-24.04` and `ubuntu-26.04`
     (x64 and arm64), building `ublksrv` and running `tests/platform_linux.rs`
     as root. Ubuntu 22.04 (kernel 5.15, pre-ublk) runs the generic suite.
+  * Linux iSCSI: real `open-iscsi` tests on `ubuntu-24.04` and `ubuntu-26.04`
+    (x64 and arm64) using `iscsiadm` + `iscsi_tcp` against `buse iscsi` and
+    `/dev/sdX` I/O.
   * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
     x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
     against them, and runs `scripts/windows-legacy-smoke.ps1`.
@@ -383,7 +390,11 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * Crypto / iSCSI: `tests/keys.rs` runs everywhere; a `crypto` job runs
     `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
     and Windows, and the lint job runs clippy/tests with all features plus
-    separate `crypto` and `iscsi` feature test runs.
+    separate `crypto` and `iscsi` feature test runs. The portable Rust iSCSI
+    client integration test (`cli_iscsi_serves_backend_read_write`) runs in
+    these feature test jobs everywhere, including macOS (which has no
+    built-in host iSCSI initiator); native initiator tests run on Linux
+    (`open-iscsi`) and Windows (`MSiSCSI`).
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds
   release packages (with `--features crypto,iscsi` for the standard
   Linux/macOS/Windows targets) for Linux (amd64/arm64, plus experimental
@@ -485,9 +496,9 @@ specifications:
   [guilt/r9xrsrt](https://github.com/guilt/r9xrsrt/tree/x86_64-support) and
   proposed upstream as [rust9x/r9xrsrt#1](https://github.com/rust9x/r9xrsrt/pull/1).
 * **QEMU** (Fabrice Bellard and contributors) — used by
-  `scripts/vm-test-linux.sh` to boot the Linux test VM and by the optional
-  qcow2/VMDK/VHD/VHDX compatibility checks in `tests/formats.rs`; **Ubuntu cloud
-  images** (Canonical) provide the guest root filesystem.
+  `scripts/vm-test-linux-platform.sh` to boot the Linux test VM and by the
+  optional qcow2/VMDK/VHD/VHDX compatibility checks in `tests/formats.rs`;
+  **Ubuntu cloud images** (Canonical) provide the guest root filesystem.
 * **mingw-w64** — used for cross-linking the Windows GNU targets during local
   development.
 * **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
