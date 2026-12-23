@@ -357,3 +357,40 @@ fn ciphers_cli_lists_registry() {
     assert!(stdout.contains("audited"));
     assert!(stdout.contains("yes"));
 }
+
+#[test]
+fn nested_enc_cascade_roundtrip() {
+    let key_a = key_bytes(0x31, 64);
+    let key_b = key_bytes(0x52, 32);
+    let raw = mem(64 * 1024);
+    let inner: Arc<dyn BlockDevice> = Arc::new(Enc::new(as_dev(&raw), "chacha20", &key_b).unwrap());
+    let outer = Enc::new(inner, "aes-256-xts", &key_a).unwrap();
+    assert_eq!(outer.size(), 64 * 1024);
+    let data = pattern(0xCA5CADE, 8192);
+    outer.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    outer.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    // The backing store is encrypted (not plaintext), and reopening the same
+    // cascade decrypts it again.
+    let stored = read_raw(&raw, 0, data.len());
+    assert_ne!(stored, data);
+    let reopened_inner: Arc<dyn BlockDevice> =
+        Arc::new(Enc::new(as_dev(&raw), "chacha20", &key_b).unwrap());
+    let reopened = Enc::new(reopened_inner, "aes-256-xts", &key_a).unwrap();
+    let mut again = vec![0u8; data.len()];
+    reopened.read_at(0, &mut again).unwrap();
+    assert_eq!(again, data);
+    cross_boundary(&outer, 512);
+
+    // The nested spec grammar round-trips too.
+    let spec = format!(
+        "enc@aes-256-xts:hex:{}:(enc@chacha20:hex:{}:(mem:64K))",
+        key_hex(0x31, 64),
+        key_hex(0x52, 32)
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let printed = parsed.to_string();
+    assert_eq!(BackendSpec::parse(&printed).unwrap(), parsed);
+    assert_eq!(parsed.open(false).unwrap().size(), 64 * 1024);
+}

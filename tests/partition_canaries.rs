@@ -1,0 +1,484 @@
+//! Golden "canary" fixtures for the partition-table and LVM parsers.
+//!
+//! These fixtures are intentionally committed as bytes so a parser change
+//! cannot silently drift from the expected on-disk interpretation. They are
+//! paired with malformed-input checks to make sure hostile or truncated
+//! images fail cleanly instead of panicking.
+
+use buse::backends::{BackendSpec, MemoryBackend};
+use buse::volumes::{self, LvmDevice, PartitionScheme};
+use buse::BlockDevice;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/partitions")
+        .join(name)
+}
+
+fn open_fixture(name: &str) -> Arc<dyn BlockDevice> {
+    let path = fixture(name);
+    let spec = BackendSpec::parse(&format!("file:{}", path.display())).unwrap();
+    spec.open(true).unwrap()
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    std::fs::read(fixture(name)).unwrap()
+}
+
+fn mem(bytes: Vec<u8>) -> Arc<dyn BlockDevice> {
+    Arc::new(MemoryBackend::from_bytes(bytes, false))
+}
+
+#[test]
+fn canary_disklabel_le_and_be() {
+    let le = open_fixture("disklabel-le.img");
+    let table = volumes::parse_disklabel(&*le).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("canary-le"));
+    assert_eq!(table.partitions.len(), 3);
+    let a = table.find(1).unwrap();
+    assert_eq!(a.name.as_deref(), Some("a"));
+    assert_eq!(a.start, 8 * 512);
+    assert_eq!(a.len, 32 * 512);
+    assert_eq!(a.type_name.as_deref(), Some("4.3BSD"));
+    let b = table.find(2).unwrap();
+    assert_eq!(b.name.as_deref(), Some("b"));
+    assert_eq!(b.start, 48 * 512);
+    assert_eq!(b.len, 16 * 512);
+    assert_eq!(b.type_name.as_deref(), Some("swap"));
+    let c = table.find(3).unwrap();
+    assert_eq!(c.start, 0);
+    assert_eq!(c.len, 64 * 1024);
+    assert_eq!(c.type_name.as_deref(), Some("unused"));
+    assert_eq!(volumes::probe(&*le).unwrap(), table);
+
+    let slice = volumes::open_partition(le.clone(), PartitionScheme::Disklabel, 1).unwrap();
+    let mut tag = [0u8; 11];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LE-A");
+    let slice_b = volumes::open_partition(le, PartitionScheme::Disklabel, 2).unwrap();
+    let mut tag = [0u8; 11];
+    slice_b.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LE-B");
+
+    let be = open_fixture("disklabel-be.img");
+    let table = volumes::parse_disklabel(&*be).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel);
+    assert_eq!(table.disk_id.as_deref(), Some("canary-be"));
+    assert_eq!(table.partitions.len(), 2);
+    let a = table.find(1).unwrap();
+    assert_eq!(a.name.as_deref(), Some("a"));
+    assert_eq!(a.start, 16 * 512);
+    assert_eq!(a.len, 24 * 512);
+    assert_eq!(a.type_name.as_deref(), Some("4.3BSD"));
+    let b = table.find(2).unwrap();
+    assert_eq!(b.name.as_deref(), Some("b"));
+    assert_eq!(b.start, 64 * 512);
+    assert_eq!(b.len, 32 * 512);
+    assert_eq!(b.type_name.as_deref(), Some("ISO9660"));
+    assert_eq!(volumes::probe(&*be).unwrap(), table);
+}
+
+#[test]
+fn canary_freebsd_native_disklabel() {
+    // Generated inside a FreeBSD 15.2 arm64 cloud guest with `gpart create -s
+    // BSD`, `gpart add -t freebsd-ufs/freebsd-swap`, and raw tags written to
+    // each slice.  This is the native FreeBSD encoding (not hand-built).
+    let dev = open_fixture("freebsd-disklabel.img");
+    let table = volumes::parse_disklabel(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id, None);
+    assert_eq!(table.partitions.len(), 3);
+    let a = table.find(1).unwrap();
+    assert_eq!(a.name.as_deref(), Some("a"));
+    assert_eq!(a.start, 16 * 512);
+    assert_eq!(a.len, 32768 * 512);
+    assert_eq!(a.type_name.as_deref(), Some("4.3BSD"));
+    let b = table.find(2).unwrap();
+    assert_eq!(b.name.as_deref(), Some("b"));
+    assert_eq!(b.start, 32784 * 512);
+    assert_eq!(b.len, 16384 * 512);
+    assert_eq!(b.type_name.as_deref(), Some("swap"));
+    let c = table.find(3).unwrap();
+    assert_eq!(c.start, 0);
+    assert_eq!(c.len, 64 * 1024 * 1024);
+    assert_eq!(c.type_name.as_deref(), Some("unused"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Disklabel, 1).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-FBSD-A");
+    let slice = volumes::open_partition(dev, PartitionScheme::Disklabel, 2).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-FBSD-B");
+}
+
+#[test]
+fn canary_disklabel64() {
+    let dev = open_fixture("disklabel64.img");
+    let table = volumes::parse_disklabel64(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel64);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("canary64"));
+    assert_eq!(table.partitions.len(), 2);
+    let a = table.find(1).unwrap();
+    assert_eq!(a.name.as_deref(), Some("a"));
+    assert_eq!(a.start, 32768);
+    assert_eq!(a.len, 16384);
+    assert_eq!(a.type_name.as_deref(), Some("4.3BSD"));
+    let b = table.find(2).unwrap();
+    assert_eq!(b.name.as_deref(), Some("b"));
+    assert_eq!(b.start, 49152);
+    assert_eq!(b.len, 16384);
+    assert_eq!(b.type_name.as_deref(), Some("swap"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Disklabel64, 1).unwrap();
+    let mut tag = [0u8; 11];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-64-A");
+    let slice = volumes::open_partition(dev, PartitionScheme::Disklabel64, 2).unwrap();
+    let mut tag = [0u8; 11];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-64-B");
+}
+
+#[test]
+fn canary_dragonfly_native_disklabel64() {
+    // Generated inside a DragonFly BSD 6.4.2 guest with vnconfig and
+    // disklabel64, with packid "canary" and raw tags written to slices a/b.
+    let dev = open_fixture("dragonfly-disklabel64.img");
+    let table = volumes::parse_disklabel64(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel64);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("canary"));
+    assert_eq!(table.partitions.len(), 2);
+    let a = table.find(1).unwrap();
+    assert_eq!(a.name.as_deref(), Some("a"));
+    assert_eq!(a.start, 2 * 1024 * 1024);
+    assert_eq!(a.len, 16 * 1024 * 1024);
+    assert_eq!(a.type_id, "0x07");
+    assert_eq!(a.type_name.as_deref(), Some("4.3BSD"));
+    let b = table.find(2).unwrap();
+    assert_eq!(b.name.as_deref(), Some("b"));
+    assert_eq!(b.start, 18 * 1024 * 1024);
+    assert_eq!(b.len, 8 * 1024 * 1024);
+    assert_eq!(b.type_id, "0x01");
+    assert_eq!(b.type_name.as_deref(), Some("swap"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Disklabel64, 1).unwrap();
+    let mut tag = [0u8; 12];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-D64-A");
+    let slice = volumes::open_partition(dev, PartitionScheme::Disklabel64, 2).unwrap();
+    let mut tag = [0u8; 12];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-D64-B");
+}
+
+#[test]
+fn canary_vtoc() {
+    let dev = open_fixture("vtoc.img");
+    let table = volumes::parse_vtoc(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Vtoc);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("CANARY"));
+    assert_eq!(table.partitions.len(), 3);
+    let s0 = table.find(1).unwrap();
+    assert_eq!(s0.name.as_deref(), Some("s0"));
+    assert_eq!(s0.start, 16 * 1024);
+    assert_eq!(s0.len, 8 * 1024);
+    assert_eq!(s0.type_id, "0x0002");
+    assert_eq!(s0.type_name.as_deref(), Some("root"));
+    let s1 = table.find(2).unwrap();
+    assert_eq!(s1.name.as_deref(), Some("s1"));
+    assert_eq!(s1.start, 32 * 1024);
+    assert_eq!(s1.len, 16 * 1024);
+    assert_eq!(s1.type_name.as_deref(), Some("swap"));
+    let s2 = table.find(3).unwrap();
+    assert_eq!(s2.name.as_deref(), Some("s2"));
+    assert_eq!(s2.start, 0);
+    assert_eq!(s2.len, 64 * 1024);
+    assert_eq!(s2.type_name.as_deref(), Some("backup (whole disk)"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Vtoc, 1).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-VTOC-A");
+    let slice = volumes::open_partition(dev, PartitionScheme::Vtoc, 2).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-VTOC-B");
+}
+
+#[test]
+fn canary_openindiana_native_vtoc() {
+    // Generated inside an OpenIndiana Hipster cloud guest with
+    // `lofiadm -l -a`, `fmthard`, and raw tags written to slices s0/s1. This
+    // is the native x86/illumos VTOC_16 layout (little-endian, sector 1).
+    let dev = open_fixture("openindiana-vtoc.img");
+    let table = volumes::parse_vtoc(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Vtoc);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("CANARY"));
+    assert_eq!(table.partitions.len(), 3);
+    let s0 = table.find(1).unwrap();
+    assert_eq!(s0.name.as_deref(), Some("s0"));
+    assert_eq!(s0.start, 2048 * 512);
+    assert_eq!(s0.len, 32768 * 512);
+    assert_eq!(s0.type_id, "0x0002");
+    assert_eq!(s0.type_name.as_deref(), Some("root"));
+    let s1 = table.find(2).unwrap();
+    assert_eq!(s1.name.as_deref(), Some("s1"));
+    assert_eq!(s1.start, 34816 * 512);
+    assert_eq!(s1.len, 16384 * 512);
+    assert_eq!(s1.type_id, "0x0003");
+    assert_eq!(s1.type_name.as_deref(), Some("swap"));
+    let s2 = table.find(3).unwrap();
+    assert_eq!(s2.name.as_deref(), Some("s2"));
+    assert_eq!(s2.start, 0);
+    assert_eq!(s2.len, 126976 * 512);
+    assert_eq!(s2.type_name.as_deref(), Some("backup (whole disk)"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Vtoc, 1).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-VTOC-A");
+    let slice = volumes::open_partition(dev, PartitionScheme::Vtoc, 2).unwrap();
+    let mut tag = [0u8; 13];
+    slice.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-VTOC-B");
+}
+
+#[test]
+fn canary_lvm_linear_lv() {
+    let pa = fixture("lvm-a.pv");
+    let pb = fixture("lvm-b.pv");
+    let raw_a = std::fs::read(&pa).unwrap();
+    let raw_b = std::fs::read(&pb).unwrap();
+    let dev_a = open_fixture("lvm-a.pv");
+    let dev_b = open_fixture("lvm-b.pv");
+    let lv = LvmDevice::open(vec![dev_a.clone(), dev_b.clone()], "vg0/lv0").unwrap();
+    assert_eq!(lv.size(), 24 * 1024);
+    assert!(lv.read_only());
+
+    // First segment: pv0 starting at PE 2, 4 extents of 8 sectors each.
+    let pv0_data = 128 * 512 + 2 * 8 * 512;
+    let seg1 = &raw_a[pv0_data..pv0_data + 16 * 1024];
+    let mut got = vec![0u8; 16 * 1024];
+    lv.read_at(0, &mut got).unwrap();
+    assert_eq!(got, seg1);
+
+    // Second segment: pv1 starting at PE 1, 2 extents.
+    let pv1_data = 128 * 512 + 8 * 512;
+    let seg2 = &raw_b[pv1_data..pv1_data + 8 * 1024];
+    let mut got = vec![0u8; 8 * 1024];
+    lv.read_at(16 * 1024, &mut got).unwrap();
+    assert_eq!(got, seg2);
+
+    // Cross-segment read.
+    let mut got = vec![0u8; 24 * 1024];
+    lv.read_at(0, &mut got).unwrap();
+    assert_eq!(&got[..16 * 1024], seg1);
+    assert_eq!(&got[16 * 1024..], seg2);
+
+    let spec = format!("lvm@vg0/lv0:file:{},file:{}", pa.display(), pb.display());
+    let via_spec = BackendSpec::parse(&spec).unwrap().open(true).unwrap();
+    assert_eq!(via_spec.size(), 24 * 1024);
+    let mut got = vec![0u8; 24 * 1024];
+    via_spec.read_at(0, &mut got).unwrap();
+    assert_eq!(&got[..16 * 1024], seg1);
+    assert_eq!(&got[16 * 1024..], seg2);
+}
+
+#[test]
+fn cli_parts_canaries() {
+    for (name, expected) in [
+        (
+            "disklabel-le.img",
+            [
+                "scheme: disklabel",
+                "disk_id: canary-le",
+                "name=a start=4096",
+            ],
+        ),
+        (
+            "disklabel-be.img",
+            [
+                "scheme: disklabel",
+                "disk_id: canary-be",
+                "name=a start=8192",
+            ],
+        ),
+        (
+            "disklabel64.img",
+            [
+                "scheme: disklabel64",
+                "disk_id: canary64",
+                "name=a start=32768",
+            ],
+        ),
+        (
+            "dragonfly-disklabel64.img",
+            [
+                "scheme: disklabel64",
+                "disk_id: canary",
+                "name=a start=2097152",
+            ],
+        ),
+        (
+            "freebsd-disklabel.img",
+            [
+                "scheme: disklabel",
+                "name=a start=8192",
+                "name=b start=16785408",
+            ],
+        ),
+        (
+            "vtoc.img",
+            ["scheme: vtoc", "disk_id: CANARY", "name=s0 start=16384"],
+        ),
+        (
+            "openindiana-vtoc.img",
+            [
+                "scheme: vtoc",
+                "name=s0 start=1048576",
+                "name=s1 start=17825792",
+            ],
+        ),
+    ] {
+        let path = fixture(name);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(["parts", &format!("file:{}", path.display())])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        for needle in expected {
+            assert!(
+                text.contains(needle),
+                "{name}: missing {needle:?} in:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn partition_canaries_reject_corruption() {
+    // BSD disklabel: bad second magic and out-of-range partition.
+    let mut bytes = fixture_bytes("disklabel-le.img");
+    bytes[512 + 132] ^= 0xFF;
+    assert!(volumes::parse_disklabel(&*mem(bytes)).is_err());
+
+    let mut bytes = fixture_bytes("disklabel-le.img");
+    bytes[512 + 148..512 + 152].copy_from_slice(&1000u32.to_le_bytes());
+    assert!(volumes::parse_disklabel(&*mem(bytes)).is_err());
+
+    // disklabel64: bad CRC, bad partition count, out-of-range partition.
+    let mut bytes = fixture_bytes("disklabel64.img");
+    bytes[516] ^= 0xFF;
+    assert!(volumes::parse_disklabel64(&*mem(bytes)).is_err());
+
+    let mut bytes = fixture_bytes("disklabel64.img");
+    bytes[524..528].copy_from_slice(&17u32.to_le_bytes());
+    assert!(volumes::parse_disklabel64(&*mem(bytes)).is_err());
+
+    let mut bytes = fixture_bytes("disklabel64.img");
+    bytes[712 + 8..712 + 16].copy_from_slice(&(1024u64 * 1024).to_le_bytes());
+    let end = 712 + 2 * 64;
+    let mut crc_buf = bytes[512..end].to_vec();
+    crc_buf[4..8].fill(0);
+    let crc = crc32(&crc_buf);
+    bytes[516..520].copy_from_slice(&crc.to_le_bytes());
+    assert!(volumes::parse_disklabel64(&*mem(bytes)).is_err());
+
+    // Sun VTOC: bad checksum, bad magic, and a checksum-correct out-of-range slice.
+    let mut bytes = fixture_bytes("vtoc.img");
+    bytes[510] ^= 0xFF;
+    assert!(volumes::parse_vtoc(&*mem(bytes)).is_err());
+
+    let mut bytes = fixture_bytes("vtoc.img");
+    bytes[508] ^= 0xFF;
+    assert!(volumes::parse_vtoc(&*mem(bytes)).unwrap().is_none());
+
+    let mut bytes = fixture_bytes("vtoc.img");
+    bytes[444 + 4..444 + 8].copy_from_slice(&1000u32.to_be_bytes());
+    let csum = vtoc_checksum(&bytes[..512]);
+    bytes[510..512].copy_from_slice(&csum.to_be_bytes());
+    assert!(volumes::parse_vtoc(&*mem(bytes)).is_err());
+
+    // x86 VTOC_16 label at sector 1: bad checksum and out-of-range slice.
+    let mut bytes = fixture_bytes("openindiana-vtoc.img");
+    bytes[512 + 510] ^= 0xFF;
+    assert!(volumes::parse_vtoc(&*mem(bytes)).is_err());
+
+    let mut bytes = fixture_bytes("openindiana-vtoc.img");
+    let base = 512 + 72;
+    bytes[base + 8..base + 12].copy_from_slice(&1_000_000u32.to_le_bytes());
+    let mut csum = 0u16;
+    for chunk in bytes[512..1024].as_chunks::<2>().0 {
+        csum ^= u16::from_le_bytes(*chunk);
+    }
+    bytes[512 + 510..512 + 512].copy_from_slice(&csum.to_le_bytes());
+    assert!(volumes::parse_vtoc(&*mem(bytes)).is_err());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn vtoc_checksum(label: &[u8]) -> u16 {
+    let mut csum = 0u16;
+    for chunk in label[..510].as_chunks::<2>().0 {
+        csum ^= u16::from_be_bytes(*chunk);
+    }
+    csum
+}
+
+#[test]
+fn partition_parsers_survive_truncated_and_random_inputs() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for len in [0usize, 1, 511, 512, 1023, 2048, 4096, 65536] {
+        let mut bytes = vec![0u8; len];
+        for b in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = seed as u8;
+        }
+        let dev = mem(bytes.clone());
+        let _ = volumes::parse_disklabel(&*dev);
+        let _ = volumes::parse_disklabel64(&*dev);
+        let _ = volumes::parse_vtoc(&*dev);
+        let _ = volumes::probe(&*dev);
+    }
+    // Magic bytes with otherwise garbage payloads must not panic either.
+    for (off, magic) in [(0usize, 0x8256_4557u32), (512usize, 0xc446_4c59u32)] {
+        let mut bytes = vec![0u8; 4096];
+        bytes[off..off + 4].copy_from_slice(&magic.to_le_bytes());
+        let dev = mem(bytes);
+        let _ = volumes::parse_disklabel(&*dev);
+        let _ = volumes::parse_disklabel64(&*dev);
+    }
+}

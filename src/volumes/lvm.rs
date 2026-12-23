@@ -1,0 +1,743 @@
+//! Linux LVM2 physical volume metadata parser and linear logical volume
+//! device.
+//!
+//! Supports standard LVM2 labels (`LABELONE` in the first four sectors), the
+//! PV header UUID/data/metadata locations, the MDA metadata area, and linear
+//! logical volumes (`type = "striped"`, `stripe_count = 1`) across one or
+//! more physical volumes. Striped/mirrored/thin/snapshot LVs are rejected
+//! with a clear unsupported error.
+
+use super::{le_u32, le_u64};
+use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
+use crate::error::{Error, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const LVM_LABEL: &[u8; 8] = b"LABELONE";
+const LVM2_TYPE: &[u8; 8] = b"LVM2 001";
+const MDA_MAGIC: &[u8; 16] = b" LVM2 x[AE%r0N*>";
+const LVM2_LABEL_SECTORS: u64 = 4;
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// A linear LVM logical volume mapped onto one or more physical volumes.
+pub struct LvmDevice {
+    segments: Vec<Segment>,
+    members: Vec<Arc<dyn BlockDevice>>,
+    size: u64,
+    read_only: bool,
+}
+
+struct Segment {
+    start: u64,
+    len: u64,
+    dev: Arc<dyn BlockDevice>,
+    dev_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+enum Value {
+    Scalar(String),
+    Array(Vec<String>),
+    Block(Vec<(String, Value)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word(String),
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Eq,
+    Comma,
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            b'[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            b']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
+            b'=' => {
+                tokens.push(Token::Eq);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let mut out = String::new();
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(Error::invalid("lvm: unterminated metadata string"));
+                }
+                i += 1;
+                tokens.push(Token::Word(out));
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'{' | b'}' | b'[' | b']' | b'=' | b',' | b'#')
+                {
+                    i += 1;
+                }
+                if start == i {
+                    return Err(Error::invalid(format!(
+                        "lvm: unexpected metadata character '{}'",
+                        bytes[i] as char
+                    )));
+                }
+                tokens.push(Token::Word(input[start..i].to_string()));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+struct MetadataParser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl MetadataParser {
+    fn parse(input: &str) -> Result<Vec<(String, Value)>> {
+        let mut parser = Self {
+            tokens: tokenize(input)?,
+            pos: 0,
+        };
+        let entries = parser.parse_entries(false)?;
+        if parser.pos != parser.tokens.len() {
+            return Err(Error::invalid("lvm: trailing metadata tokens"));
+        }
+        Ok(entries)
+    }
+
+    fn parse_entries(&mut self, expect_brace: bool) -> Result<Vec<(String, Value)>> {
+        let mut entries = Vec::new();
+        loop {
+            if self.pos >= self.tokens.len() {
+                if expect_brace {
+                    return Err(Error::invalid("lvm: unterminated metadata block"));
+                }
+                break;
+            }
+            if matches!(self.tokens[self.pos], Token::RBrace) {
+                if expect_brace {
+                    self.pos += 1;
+                    break;
+                }
+                return Err(Error::invalid("lvm: unexpected '}' in metadata"));
+            }
+            if matches!(self.tokens[self.pos], Token::Comma) {
+                self.pos += 1;
+                continue;
+            }
+            let key = match &self.tokens[self.pos] {
+                Token::Word(word) => word.clone(),
+                _ => return Err(Error::invalid("lvm: expected metadata key")),
+            };
+            self.pos += 1;
+            match self.tokens.get(self.pos) {
+                Some(Token::Eq) => {
+                    self.pos += 1;
+                    let value = self.parse_value()?;
+                    entries.push((key, value));
+                }
+                Some(Token::LBrace) => {
+                    self.pos += 1;
+                    let block = self.parse_entries(true)?;
+                    entries.push((key, Value::Block(block)));
+                }
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "lvm: expected '=' or '{{' after '{key}'"
+                    )));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    fn parse_value(&mut self) -> Result<Value> {
+        match self.tokens.get(self.pos) {
+            Some(Token::Word(word)) => {
+                let value = word.clone();
+                self.pos += 1;
+                Ok(Value::Scalar(value))
+            }
+            Some(Token::LBracket) => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    match self.tokens.get(self.pos) {
+                        Some(Token::RBracket) => {
+                            self.pos += 1;
+                            break;
+                        }
+                        Some(Token::Comma) => self.pos += 1,
+                        Some(Token::Word(word)) => {
+                            items.push(word.clone());
+                            self.pos += 1;
+                        }
+                        _ => return Err(Error::invalid("lvm: malformed metadata array")),
+                    }
+                }
+                Ok(Value::Array(items))
+            }
+            _ => Err(Error::invalid("lvm: expected metadata value")),
+        }
+    }
+}
+
+fn scalar<'a>(entries: &'a [(String, Value)], key: &str) -> Option<&'a str> {
+    entries.iter().find(|(k, _)| k == key).and_then(|(_, v)| {
+        if let Value::Scalar(value) = v {
+            Some(value.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn block<'a>(entries: &'a [(String, Value)], key: &str) -> Option<&'a [(String, Value)]> {
+    entries.iter().find(|(k, _)| k == key).and_then(|(_, v)| {
+        if let Value::Block(block) = v {
+            Some(block.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+fn array<'a>(entries: &'a [(String, Value)], key: &str) -> Option<&'a [String]> {
+    entries.iter().find(|(k, _)| k == key).and_then(|(_, v)| {
+        if let Value::Array(items) = v {
+            Some(items.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_u64(entries: &[(String, Value)], key: &str) -> Result<u64> {
+    let value = scalar(entries, key)
+        .ok_or_else(|| Error::invalid(format!("lvm: metadata is missing '{key}'")))?;
+    value
+        .parse::<u64>()
+        .map_err(|_| Error::invalid(format!("lvm: invalid number '{value}' for '{key}'")))
+}
+
+fn normalize_uuid(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| *c != '-' && *c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+struct PvHeader {
+    uuid: String,
+    metadata_locations: Vec<(u64, u64)>,
+}
+
+fn read_pv_header(dev: &dyn BlockDevice, index: usize) -> Result<PvHeader> {
+    for sector in 0..LVM2_LABEL_SECTORS {
+        let label_offset = sector * SECTOR_SIZE;
+        if label_offset + 512 > dev.size() {
+            break;
+        }
+        let mut label = [0u8; 512];
+        dev.read_at(label_offset, &mut label)?;
+        if &label[0..8] != LVM_LABEL {
+            continue;
+        }
+        let sector_xl = le_u64(&label[8..16]);
+        if sector_xl != sector {
+            continue;
+        }
+        if &label[24..32] != LVM2_TYPE {
+            continue;
+        }
+        let offset_xl = u64::from(le_u32(&label[20..24]));
+        let pvh_offset = label_offset
+            .checked_add(offset_xl)
+            .ok_or_else(|| Error::invalid("lvm: PV header offset overflows"))?;
+        if pvh_offset
+            .checked_add(512)
+            .is_none_or(|end| end > dev.size())
+        {
+            return Err(Error::invalid(format!(
+                "lvm: member {index} PV header extends past the device"
+            )));
+        }
+        let mut pvh = [0u8; 512];
+        dev.read_at(pvh_offset, &mut pvh)?;
+        let uuid = normalize_uuid(&String::from_utf8_lossy(&pvh[0..32]));
+        if uuid.is_empty() {
+            return Err(Error::invalid(format!(
+                "lvm: member {index} has an empty PV UUID"
+            )));
+        }
+        let mut pos = 40usize;
+        // First NULL-terminated list: data areas.
+        loop {
+            if pos + 16 > pvh.len() {
+                return Err(Error::invalid(format!(
+                    "lvm: member {index} PV data area list is malformed"
+                )));
+            }
+            let offset = le_u64(&pvh[pos..pos + 8]);
+            pos += 16;
+            if offset == 0 {
+                break;
+            }
+        }
+        // Second NULL-terminated list: metadata area locations.
+        let mut metadata_locations = Vec::new();
+        loop {
+            if pos + 16 > pvh.len() {
+                return Err(Error::invalid(format!(
+                    "lvm: member {index} PV metadata area list is malformed"
+                )));
+            }
+            let offset = le_u64(&pvh[pos..pos + 8]);
+            let size = le_u64(&pvh[pos + 8..pos + 16]);
+            pos += 16;
+            if offset == 0 {
+                break;
+            }
+            if size > 0 {
+                metadata_locations.push((offset, size));
+            }
+        }
+        return Ok(PvHeader {
+            uuid,
+            metadata_locations,
+        });
+    }
+    Err(Error::invalid(format!(
+        "lvm: member {index} has no LVM2 physical volume label"
+    )))
+}
+
+fn read_metadata_text(
+    dev: &dyn BlockDevice,
+    pv: &PvHeader,
+    index: usize,
+) -> Result<Option<String>> {
+    for &(mda_start, _mda_size) in &pv.metadata_locations {
+        if mda_start
+            .checked_add(512)
+            .is_none_or(|end| end > dev.size())
+        {
+            continue;
+        }
+        let mut header = [0u8; 512];
+        dev.read_at(mda_start, &mut header)?;
+        if &header[4..20] != MDA_MAGIC {
+            continue;
+        }
+        let version = le_u32(&header[20..24]);
+        if version != 1 {
+            return Err(Error::invalid(format!(
+                "lvm: member {index} has unsupported MDA version {version}"
+            )));
+        }
+        let mut pos = 40usize;
+        while pos + 24 <= header.len() {
+            let offset = le_u64(&header[pos..pos + 8]);
+            let size = le_u64(&header[pos + 8..pos + 16]);
+            pos += 24;
+            if offset == 0 {
+                break;
+            }
+            if size == 0 {
+                continue;
+            }
+            let text_offset = mda_start
+                .checked_add(offset)
+                .ok_or_else(|| Error::invalid("lvm: metadata text offset overflows"))?;
+            let text_end = text_offset
+                .checked_add(size)
+                .ok_or_else(|| Error::invalid("lvm: metadata text size overflows"))?;
+            if text_end > dev.size() {
+                return Err(Error::invalid(format!(
+                    "lvm: member {index} metadata text exceeds device size"
+                )));
+            }
+            if size > MAX_METADATA_BYTES {
+                return Err(Error::invalid(format!(
+                    "lvm: member {index} metadata text is too large ({size} bytes)"
+                )));
+            }
+            let mut text = vec![0u8; size as usize];
+            dev.read_at(text_offset, &mut text)?;
+            let text = String::from_utf8_lossy(&text);
+            let text = text.split('\0').next().unwrap_or("");
+            if !text.trim().is_empty() {
+                return Ok(Some(text.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct PvEntry {
+    uuid: String,
+    pe_start: u64,
+    pe_count: u64,
+}
+
+fn lv_block<'a>(vg_entries: &'a [(String, Value)], lv_name: &str) -> Option<&'a [(String, Value)]> {
+    let lvs = block(vg_entries, "logical_volumes")?;
+    block(lvs, lv_name)
+}
+
+impl LvmDevice {
+    /// Open a linear logical volume selected by `<vg>/<lv>` (or `<lv>` when
+    /// unambiguous) from the provided physical volume devices.
+    pub fn open(members: Vec<Arc<dyn BlockDevice>>, selector: &str) -> Result<Self> {
+        if members.is_empty() {
+            return Err(Error::invalid(
+                "lvm: at least one physical volume device is required",
+            ));
+        }
+        let selector = selector.trim();
+        let (want_vg, want_lv) = match selector.split_once('/') {
+            Some((vg, lv)) => (Some(vg.trim()), lv.trim()),
+            None => (None, selector),
+        };
+        if want_lv.is_empty() || want_vg == Some("") {
+            return Err(Error::invalid(
+                "lvm: selector must be '<vg>/<lv>' or '<lv>'",
+            ));
+        }
+
+        let mut pv_devices: HashMap<String, Arc<dyn BlockDevice>> = HashMap::new();
+        let mut vgs: Vec<(String, Vec<(String, Value)>)> = Vec::new();
+        for (index, dev) in members.iter().enumerate() {
+            let pv = read_pv_header(&**dev, index)?;
+            pv_devices
+                .entry(pv.uuid.clone())
+                .or_insert_with(|| dev.clone());
+            if let Some(text) = read_metadata_text(&**dev, &pv, index)? {
+                let root = MetadataParser::parse(&text)?;
+                for (name, value) in root {
+                    let Value::Block(entries) = value else {
+                        continue;
+                    };
+                    if scalar(&entries, "extent_size").is_none() {
+                        continue;
+                    }
+                    if !vgs.iter().any(|(existing, _)| existing == &name) {
+                        vgs.push((name, entries));
+                    }
+                }
+            }
+        }
+        if vgs.is_empty() {
+            return Err(Error::invalid(
+                "lvm: no volume group metadata found on the provided PVs",
+            ));
+        }
+
+        let (vg_name, vg_entries) = if let Some(vg_name) = want_vg {
+            vgs.iter()
+                .find(|(name, _)| name == vg_name)
+                .ok_or_else(|| {
+                    let available: Vec<&str> = vgs.iter().map(|(n, _)| n.as_str()).collect();
+                    Error::invalid(format!(
+                        "lvm: volume group '{vg_name}' not found (available: {})",
+                        available.join(", ")
+                    ))
+                })?
+        } else {
+            let mut matches = vgs
+                .iter()
+                .filter(|(_, entries)| lv_block(entries, want_lv).is_some());
+            let first = matches.next().ok_or_else(|| {
+                Error::invalid(format!("lvm: logical volume '{want_lv}' not found"))
+            })?;
+            if matches.next().is_some() {
+                return Err(Error::invalid(format!(
+                    "lvm: logical volume '{want_lv}' exists in multiple volume groups; use '<vg>/<lv>'"
+                )));
+            }
+            first
+        };
+        let _ = vg_name;
+        let extent_size = parse_u64(vg_entries, "extent_size")?;
+        let extent_bytes = extent_size
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| Error::invalid("lvm: extent size overflows"))?;
+        if extent_bytes == 0 {
+            return Err(Error::invalid("lvm: zero extent size"));
+        }
+
+        let pvs_block = block(vg_entries, "physical_volumes").ok_or_else(|| {
+            Error::invalid("lvm: volume group metadata has no physical_volumes block")
+        })?;
+        let mut pv_map: HashMap<String, PvEntry> = HashMap::new();
+        for (pv_name, value) in pvs_block {
+            let Value::Block(pv_entries) = value else {
+                continue;
+            };
+            let id = scalar(pv_entries, "id")
+                .ok_or_else(|| Error::invalid(format!("lvm: PV '{pv_name}' has no id")))?;
+            let pe_start = parse_u64(pv_entries, "pe_start")?;
+            let pe_count = scalar(pv_entries, "pe_count")
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        Error::invalid(format!(
+                            "lvm: invalid pe_count '{value}' for PV '{pv_name}'"
+                        ))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(0);
+            pv_map.insert(
+                pv_name.clone(),
+                PvEntry {
+                    uuid: normalize_uuid(id),
+                    pe_start,
+                    pe_count,
+                },
+            );
+        }
+
+        let lv_entries = lv_block(vg_entries, want_lv).ok_or_else(|| {
+            let available: Vec<&str> = block(vg_entries, "logical_volumes")
+                .map(|lvs| lvs.iter().map(|(name, _)| name.as_str()).collect())
+                .unwrap_or_default();
+            Error::invalid(format!(
+                "lvm: logical volume '{want_lv}' not found in volume group (available: {})",
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                }
+            ))
+        })?;
+
+        let mut segments = Vec::new();
+        for (key, value) in lv_entries {
+            if !key.starts_with("segment") {
+                continue;
+            }
+            let Value::Block(seg) = value else {
+                continue;
+            };
+            let start_extent = parse_u64(seg, "start_extent")?;
+            let extent_count = parse_u64(seg, "extent_count")?;
+            if extent_count == 0 {
+                return Err(Error::invalid("lvm: segment has zero extents"));
+            }
+            let segment_type = scalar(seg, "type").unwrap_or("striped");
+            if segment_type != "striped" && segment_type != "linear" {
+                return Err(Error::unsupported(format!(
+                    "lvm: unsupported segment type '{segment_type}' (only linear LVs are supported)"
+                )));
+            }
+            let stripe_count = scalar(seg, "stripe_count")
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| Error::invalid(format!("lvm: invalid stripe_count '{value}'")))
+                })
+                .transpose()?
+                .unwrap_or(1);
+            if stripe_count != 1 {
+                return Err(Error::unsupported(
+                    "lvm: striped LVs with more than one stripe are not supported yet",
+                ));
+            }
+            let stripes = array(seg, "stripes")
+                .ok_or_else(|| Error::invalid("lvm: segment has no stripes array"))?;
+            if stripes.len() != 2 {
+                return Err(Error::unsupported(
+                    "lvm: only one-stripe linear segments are supported",
+                ));
+            }
+            let pv_name = &stripes[0];
+            let start_pe = stripes[1].parse::<u64>().map_err(|_| {
+                Error::invalid(format!("lvm: invalid starting PE '{}'", stripes[1]))
+            })?;
+            let pv_entry = pv_map.get(pv_name).ok_or_else(|| {
+                Error::invalid(format!("lvm: segment references unknown PV '{pv_name}'"))
+            })?;
+            if pv_entry.pe_count > 0
+                && start_pe
+                    .checked_add(extent_count)
+                    .is_none_or(|end| end > pv_entry.pe_count)
+            {
+                return Err(Error::invalid(format!(
+                    "lvm: segment on PV '{pv_name}' exceeds pe_count {}",
+                    pv_entry.pe_count
+                )));
+            }
+            let dev = pv_devices.get(&pv_entry.uuid).ok_or_else(|| {
+                Error::invalid(format!(
+                    "lvm: PV '{pv_name}' ({}) is not among the provided member devices",
+                    pv_entry.uuid
+                ))
+            })?;
+            let start = start_extent
+                .checked_mul(extent_bytes)
+                .ok_or_else(|| Error::invalid("lvm: segment start overflows"))?;
+            let len = extent_count
+                .checked_mul(extent_bytes)
+                .ok_or_else(|| Error::invalid("lvm: segment length overflows"))?;
+            let dev_offset = pv_entry
+                .pe_start
+                .checked_mul(SECTOR_SIZE)
+                .and_then(|base| {
+                    start_pe
+                        .checked_mul(extent_bytes)
+                        .and_then(|rel| base.checked_add(rel))
+                })
+                .ok_or_else(|| Error::invalid("lvm: segment physical offset overflows"))?;
+            let end = dev_offset
+                .checked_add(len)
+                .ok_or_else(|| Error::invalid("lvm: segment physical end overflows"))?;
+            if end > dev.size() {
+                return Err(Error::invalid(format!(
+                    "lvm: segment on PV '{pv_name}' ({dev_offset}..{end}) exceeds device size {}",
+                    dev.size()
+                )));
+            }
+            segments.push(Segment {
+                start,
+                len,
+                dev: dev.clone(),
+                dev_offset,
+            });
+        }
+        if segments.is_empty() {
+            return Err(Error::invalid(format!(
+                "lvm: logical volume '{want_lv}' has no segments"
+            )));
+        }
+        segments.sort_by_key(|segment| segment.start);
+        let mut size = 0u64;
+        for segment in &segments {
+            if segment.start != size {
+                return Err(Error::invalid(
+                    "lvm: logical volume segments are not contiguous",
+                ));
+            }
+            size = size
+                .checked_add(segment.len)
+                .ok_or_else(|| Error::invalid("lvm: logical volume size overflows"))?;
+        }
+        if size == 0 {
+            return Err(Error::invalid("lvm: logical volume has zero size"));
+        }
+        let read_only = members.iter().any(|member| member.read_only());
+        Ok(Self {
+            segments,
+            members,
+            size,
+            read_only,
+        })
+    }
+
+    fn segment_at(&self, offset: u64) -> Result<(&Segment, u64)> {
+        let segment = self
+            .segments
+            .iter()
+            .find(|segment| offset >= segment.start && offset < segment.start + segment.len)
+            .ok_or_else(|| Error::invalid(format!("lvm: offset {offset} is outside the LV")))?;
+        Ok((segment, offset - segment.start))
+    }
+}
+
+impl BlockDevice for LvmDevice {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn block_size(&self) -> u32 {
+        SECTOR_SIZE as u32
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(self.size, offset, buf.len() as u64)?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let (segment, within) = self.segment_at(pos)?;
+            let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
+            segment
+                .dev
+                .read_at(segment.dev_offset + within, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        check_bounds(self.size, offset, buf.len() as u64)?;
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let (segment, within) = self.segment_at(pos)?;
+            let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
+            segment
+                .dev
+                .write_at(segment.dev_offset + within, &buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        for member in &self.members {
+            member.flush()?;
+        }
+        Ok(())
+    }
+}

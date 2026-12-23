@@ -330,6 +330,10 @@ fn volume_driver_grammar_roundtrip_and_open() {
     for s in [
         "mbr@5:(raid1:mem:64K,mem:64K)",
         "apm@3:(qcow2:disk.qcow2)",
+        "disklabel@1:(mem:64K)",
+        "disklabel64@1:(mem:64K)",
+        "vtoc@1:(mem:64K)",
+        "lvm@vg0/lv0:mem:64K,mem:64K",
         "slice@4K+8K:(mem:64K)",
         "vhd:disk.vhd",
         "vhdx:(file:disk.vhdx)",
@@ -358,6 +362,8 @@ fn volume_driver_grammar_roundtrip_and_open() {
         "gpt@0:mem:64K",
         "gpt@x:mem:64K",
         "gpt@1:mem:64K,mem:64K",
+        "lvm:mem:64K",
+        "lvm@vg0/lv0:",
         "slice@4K:mem:64K",
         "slice@4K+0:mem:64K",
         "qcow2@1:disk.qcow2",
@@ -432,4 +438,486 @@ fn volume_drivers_open_real_filesystem_slices() {
     assert!(stdout.contains("part-two"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn put_u16_endian(buf: &mut [u8], off: usize, value: u16, big_endian: bool) {
+    let bytes = if big_endian {
+        value.to_be_bytes()
+    } else {
+        value.to_le_bytes()
+    };
+    buf[off..off + 2].copy_from_slice(&bytes);
+}
+
+fn put_u32_endian(buf: &mut [u8], off: usize, value: u32, big_endian: bool) {
+    let bytes = if big_endian {
+        value.to_be_bytes()
+    } else {
+        value.to_le_bytes()
+    };
+    buf[off..off + 4].copy_from_slice(&bytes);
+}
+
+fn write_disklabel(dev: &dyn BlockDevice, label_offset: u64, big_endian: bool) {
+    let mut buf = [0u8; 404];
+    put_u32_endian(&mut buf, 0, 0x8256_4557, big_endian);
+    buf[24..32].copy_from_slice(b"testdisk");
+    put_u32_endian(&mut buf, 40, 512, big_endian);
+    put_u32_endian(&mut buf, 60, 2048, big_endian);
+    put_u32_endian(&mut buf, 132, 0x8256_4557, big_endian);
+    put_u16_endian(&mut buf, 138, 3, big_endian);
+    let entries = [(100u32, 16u32, 7u8), (64, 128, 1), (2048, 0, 0)];
+    for (i, (size, offset, fstype)) in entries.iter().enumerate() {
+        let base = 148 + i * 16;
+        put_u32_endian(&mut buf, base, *size, big_endian);
+        put_u32_endian(&mut buf, base + 4, *offset, big_endian);
+        buf[base + 12] = *fstype;
+    }
+    dev.write_at(label_offset, &buf).unwrap();
+}
+
+#[test]
+fn disklabel_parse_and_slicing() {
+    for (label_offset, big_endian) in [(512u64, false), (0, true)] {
+        let dev = mem(1024 * 1024);
+        write_disklabel(&*dev, label_offset, big_endian);
+        let table = volumes::parse_disklabel(&*dev).unwrap().unwrap();
+        assert_eq!(table.scheme, PartitionScheme::Disklabel);
+        assert_eq!(table.sector_size, 512);
+        assert_eq!(table.disk_id.as_deref(), Some("testdisk"));
+        assert_eq!(table.partitions.len(), 3);
+        let p1 = table.find(1).unwrap();
+        assert_eq!(p1.name.as_deref(), Some("a"));
+        assert_eq!(p1.start, 16 * 512);
+        assert_eq!(p1.len, 100 * 512);
+        assert_eq!(p1.type_name.as_deref(), Some("4.3BSD"));
+        let p2 = table.find(2).unwrap();
+        assert_eq!(p2.name.as_deref(), Some("b"));
+        assert_eq!(p2.type_name.as_deref(), Some("swap"));
+        let p3 = table.find(3).unwrap();
+        assert_eq!(p3.start, 0);
+        assert_eq!(p3.len, 1024 * 1024);
+
+        assert_eq!(volumes::probe(&*dev).unwrap(), table);
+        assert_eq!(
+            PartitionScheme::parse("bsdlabel"),
+            Some(PartitionScheme::Disklabel)
+        );
+        let slice = volumes::open_partition(dev.clone(), PartitionScheme::Disklabel, 1).unwrap();
+        assert_eq!(slice.size(), 100 * 512);
+        slice.write_at(7, b"bsd").unwrap();
+        let mut raw = [0u8; 3];
+        dev.read_at(16 * 512 + 7, &mut raw).unwrap();
+        assert_eq!(&raw, b"bsd");
+
+        let mut bad = [0u8; 4];
+        dev.read_at(label_offset + 132, &mut bad).unwrap();
+        bad[0] ^= 0xFF;
+        dev.write_at(label_offset + 132, &bad).unwrap();
+        assert!(volumes::parse_disklabel(&*dev).is_err());
+    }
+}
+
+fn write_vtoc(dev: &dyn BlockDevice) {
+    let mut label = [0u8; 512];
+    label[132..136].copy_from_slice(b"VOL1");
+    put_u32_endian(&mut label, 128, 1, true);
+    put_u16_endian(&mut label, 140, 3, true);
+    for (i, tag) in [2u16, 3, 5].iter().enumerate() {
+        put_u16_endian(&mut label, 142 + i * 4, *tag, true);
+    }
+    put_u32_endian(&mut label, 188, 0x600D_DEEE, true);
+    put_u16_endian(&mut label, 438, 8, true);
+    put_u16_endian(&mut label, 440, 32, true);
+    let parts = [(1u32, 128u32), (2, 256), (0, 2048)];
+    for (i, (cyl, sectors)) in parts.iter().enumerate() {
+        let base = 444 + i * 8;
+        put_u32_endian(&mut label, base, *cyl, true);
+        put_u32_endian(&mut label, base + 4, *sectors, true);
+    }
+    put_u16_endian(&mut label, 508, 0xDABE, true);
+    let mut csum = 0u16;
+    for chunk in label[0..510].as_chunks::<2>().0 {
+        csum ^= u16::from_be_bytes(*chunk);
+    }
+    put_u16_endian(&mut label, 510, csum, true);
+    dev.write_at(0, &label).unwrap();
+}
+
+#[test]
+fn vtoc_parse_and_slicing() {
+    let dev = mem(1024 * 1024);
+    write_vtoc(&*dev);
+    let table = volumes::parse_vtoc(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Vtoc);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("VOL1"));
+    assert_eq!(table.partitions.len(), 3);
+    let p1 = table.find(1).unwrap();
+    assert_eq!(p1.name.as_deref(), Some("s0"));
+    assert_eq!(p1.start, 8 * 32 * 512);
+    assert_eq!(p1.len, 128 * 512);
+    assert_eq!(p1.type_id, "0x0002");
+    assert_eq!(p1.type_name.as_deref(), Some("root"));
+    let p2 = table.find(2).unwrap();
+    assert_eq!(p2.type_name.as_deref(), Some("swap"));
+    let p3 = table.find(3).unwrap();
+    assert_eq!(p3.start, 0);
+    assert_eq!(p3.len, 1024 * 1024);
+    assert_eq!(p3.type_name.as_deref(), Some("backup (whole disk)"));
+
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+    assert_eq!(PartitionScheme::parse("sun"), Some(PartitionScheme::Vtoc));
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Vtoc, 2).unwrap();
+    assert_eq!(slice.size(), 256 * 512);
+    slice.write_at(9, b"vtoc").unwrap();
+    let mut raw = [0u8; 4];
+    dev.read_at(2 * 8 * 32 * 512 + 9, &mut raw).unwrap();
+    assert_eq!(&raw, b"vtoc");
+
+    let mut label = [0u8; 512];
+    dev.read_at(0, &mut label).unwrap();
+    label[510] ^= 0xFF;
+    dev.write_at(0, &label).unwrap();
+    assert!(volumes::parse_vtoc(&*dev).is_err());
+}
+
+fn write_vtoc16(dev: &dyn BlockDevice) {
+    let mut label = [0u8; 512];
+    put_u32_endian(&mut label, 12, 0x600D_DEEE, false);
+    put_u32_endian(&mut label, 16, 1, false);
+    label[20..26].copy_from_slice(b"X86VOL");
+    put_u16_endian(&mut label, 28, 512, false);
+    put_u16_endian(&mut label, 30, 4, false);
+    let parts = [
+        (2u16, 0u16, 16u32, 128u32),
+        (3, 1, 144, 64),
+        (5, 0, 0, 2048),
+        (4, 0, 208, 64),
+    ];
+    for (i, (tag, flag, start, size)) in parts.iter().enumerate() {
+        let base = 72 + i * 12;
+        put_u16_endian(&mut label, base, *tag, false);
+        put_u16_endian(&mut label, base + 2, *flag, false);
+        put_u32_endian(&mut label, base + 4, *start, false);
+        put_u32_endian(&mut label, base + 8, *size, false);
+    }
+    put_u16_endian(&mut label, 508, 0xDABE, false);
+    let mut csum = 0u16;
+    for chunk in label[0..510].as_chunks::<2>().0 {
+        csum ^= u16::from_le_bytes(*chunk);
+    }
+    put_u16_endian(&mut label, 510, csum, false);
+    // The x86/illumos label lives in sector 1, after the MBR.
+    dev.write_at(512, &label).unwrap();
+}
+
+#[test]
+fn vtoc16_x86_parse_and_slicing() {
+    let dev = mem(1024 * 1024);
+    write_vtoc16(&*dev);
+    let table = volumes::parse_vtoc(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Vtoc);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("X86VOL"));
+    assert_eq!(table.partitions.len(), 4);
+    let p1 = table.find(1).unwrap();
+    assert_eq!(p1.name.as_deref(), Some("s0"));
+    assert_eq!(p1.start, 16 * 512);
+    assert_eq!(p1.len, 128 * 512);
+    assert_eq!(p1.type_id, "0x0002");
+    assert_eq!(p1.type_name.as_deref(), Some("root"));
+    let p2 = table.find(2).unwrap();
+    assert_eq!(p2.start, 144 * 512);
+    assert_eq!(p2.len, 64 * 512);
+    assert_eq!(p2.type_name.as_deref(), Some("swap"));
+    let p3 = table.find(3).unwrap();
+    assert_eq!(p3.start, 0);
+    assert_eq!(p3.len, 1024 * 1024);
+    assert_eq!(p3.type_name.as_deref(), Some("backup (whole disk)"));
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Vtoc, 1).unwrap();
+    slice.write_at(7, b"x86vtoc").unwrap();
+    let mut raw = [0u8; 7];
+    dev.read_at(16 * 512 + 7, &mut raw).unwrap();
+    assert_eq!(&raw, b"x86vtoc");
+
+    // Bad checksum on the sector-1 label is rejected.
+    let mut label = [0u8; 512];
+    dev.read_at(512, &mut label).unwrap();
+    label[510] ^= 0xFF;
+    dev.write_at(512, &label).unwrap();
+    assert!(volumes::parse_vtoc(&*dev).is_err());
+}
+
+const LVM_PV_SIZE: usize = 4 * 1024 * 1024;
+
+fn lvm_pv_image(uuid: &str, metadata: &str) -> Vec<u8> {
+    assert_eq!(uuid.len(), 32);
+    let mut img = vec![0u8; LVM_PV_SIZE];
+    let label = 512usize;
+    img[label..label + 8].copy_from_slice(b"LABELONE");
+    img[label + 8..label + 16].copy_from_slice(&1u64.to_le_bytes());
+    img[label + 20..label + 24].copy_from_slice(&32u32.to_le_bytes());
+    img[label + 24..label + 32].copy_from_slice(b"LVM2 001");
+    let pvh = label + 32;
+    img[pvh..pvh + 32].copy_from_slice(uuid.as_bytes());
+    img[pvh + 32..pvh + 40].copy_from_slice(&(LVM_PV_SIZE as u64).to_le_bytes());
+    img[pvh + 40..pvh + 48].copy_from_slice(&1_048_576u64.to_le_bytes());
+    img[pvh + 48..pvh + 56].copy_from_slice(&3_145_728u64.to_le_bytes());
+    let meta_pair = pvh + 72;
+    img[meta_pair..meta_pair + 8].copy_from_slice(&4096u64.to_le_bytes());
+    img[meta_pair + 8..meta_pair + 16].copy_from_slice(&4096u64.to_le_bytes());
+
+    let mda = 4096usize;
+    img[mda + 4..mda + 20].copy_from_slice(b" LVM2 x[AE%r0N*>");
+    img[mda + 20..mda + 24].copy_from_slice(&1u32.to_le_bytes());
+    img[mda + 24..mda + 32].copy_from_slice(&(mda as u64).to_le_bytes());
+    img[mda + 32..mda + 40].copy_from_slice(&4096u64.to_le_bytes());
+    img[mda + 40..mda + 48].copy_from_slice(&512u64.to_le_bytes());
+    img[mda + 48..mda + 56].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+    let text = mda + 512;
+    assert!(text + metadata.len() <= mda + 4096);
+    img[text..text + metadata.len()].copy_from_slice(metadata.as_bytes());
+    img
+}
+
+fn lvm_metadata(uuid_a: &str, uuid_b: &str) -> String {
+    r#"contents = "Text Format Volume Group"
+version = 1
+
+vg0 {
+    extent_size = 128
+    physical_volumes {
+        pv0 {
+            id = "__A__"
+            pe_start = 2048
+            pe_count = 48
+        }
+        pv1 {
+            id = "__B__"
+            pe_start = 2048
+            pe_count = 48
+        }
+    }
+    logical_volumes {
+        lv0 {
+            segment1 {
+                start_extent = 0
+                extent_count = 8
+                type = "striped"
+                stripe_count = 1
+                stripes = [ "pv0", 2 ]
+            }
+            segment2 {
+                start_extent = 8
+                extent_count = 4
+                type = "striped"
+                stripe_count = 1
+                stripes = [ "pv1", 1 ]
+            }
+        }
+    }
+}
+"#
+    .replace("__A__", uuid_a)
+    .replace("__B__", uuid_b)
+}
+
+#[test]
+fn lvm_linear_lv_open_read_write() {
+    let uuid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let uuid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let metadata = lvm_metadata(uuid_a, uuid_b);
+    let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+        lvm_pv_image(uuid_a, &metadata),
+        false,
+    ));
+    let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+        lvm_pv_image(uuid_b, &metadata),
+        false,
+    ));
+    let extent = 128 * 512u64;
+    let lv = volumes::LvmDevice::open(vec![dev_a.clone(), dev_b.clone()], "vg0/lv0").unwrap();
+    assert_eq!(lv.size(), 12 * extent);
+    assert!(!lv.read_only());
+
+    let payload = pattern(0x77, 2000);
+    let start = 8 * extent - 1000;
+    lv.write_at(start, &payload).unwrap();
+    let mut first = vec![0u8; 1000];
+    dev_a
+        .read_at(1_048_576 + 2 * extent + (8 * extent - 1000), &mut first)
+        .unwrap();
+    assert_eq!(first, payload[..1000]);
+    let mut second = vec![0u8; 1000];
+    dev_b.read_at(1_048_576 + extent, &mut second).unwrap();
+    assert_eq!(second, payload[1000..]);
+    let mut got = vec![0u8; payload.len()];
+    lv.read_at(start, &mut got).unwrap();
+    assert_eq!(got, payload);
+    lv.write_at(0, b"lvm-linear").unwrap();
+    let mut head = [0u8; 10];
+    lv.read_at(0, &mut head).unwrap();
+    assert_eq!(&head, b"lvm-linear");
+    assert!(lv.read_at(lv.size() - 1, &mut [0u8; 2]).is_err());
+
+    // Grammar + real file-backed open path.
+    let dir = std::env::temp_dir().join(format!("buse-lvm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pa = dir.join("a.pv");
+    let pb = dir.join("b.pv");
+    std::fs::write(&pa, lvm_pv_image(uuid_a, &metadata)).unwrap();
+    std::fs::write(&pb, lvm_pv_image(uuid_b, &metadata)).unwrap();
+    let spec_text = format!("lvm@vg0/lv0:file:{},file:{}", pa.display(), pb.display());
+    let parsed = BackendSpec::parse(&spec_text).unwrap();
+    let canonical = format!("lvm@vg0/lv0:{},{}", pa.display(), pb.display());
+    assert_eq!(parsed.to_string(), canonical);
+    assert_eq!(BackendSpec::parse(&canonical).unwrap(), parsed);
+    let spec_lv = parsed.open(false).unwrap();
+    assert_eq!(spec_lv.size(), 12 * extent);
+    spec_lv.write_at(0, b"via-spec").unwrap();
+    let mut got = [0u8; 8];
+    spec_lv.read_at(0, &mut got).unwrap();
+    assert_eq!(&got, b"via-spec");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(volumes::LvmDevice::open(vec![dev_a.clone()], "vg0/lv0").is_err());
+    assert!(volumes::LvmDevice::open(vec![dev_a.clone(), dev_b.clone()], "vg0/nope").is_err());
+    assert!(volumes::LvmDevice::open(vec![dev_a, dev_b], "nope/lv0").is_err());
+}
+
+fn write_disklabel64(dev: &dyn BlockDevice) {
+    let mut buf = [0u8; 2048];
+    put_u32_endian(&mut buf, 512, 0xc446_4c59, false);
+    put_u32_endian(&mut buf, 520, 512, false);
+    put_u32_endian(&mut buf, 524, 2, false);
+    let size = dev.size();
+    buf[544..552].copy_from_slice(&size.to_le_bytes());
+    buf[552..560].copy_from_slice(&0u64.to_le_bytes());
+    buf[560..568].copy_from_slice(&32768u64.to_le_bytes());
+    buf[568..576].copy_from_slice(&size.to_le_bytes());
+    buf[576..584].copy_from_slice(&0u64.to_le_bytes());
+    buf[584..590].copy_from_slice(b"test64");
+    let parts = [(32768u64, 65536u64, 7u8), (131072, 131072, 1)];
+    for (i, (offset, len, fstype)) in parts.iter().enumerate() {
+        let base = 712 + i * 64;
+        buf[base..base + 8].copy_from_slice(&offset.to_le_bytes());
+        buf[base + 8..base + 16].copy_from_slice(&len.to_le_bytes());
+        buf[base + 16] = *fstype;
+    }
+    let crc_end = 712 + parts.len() * 64;
+    let mut crc_buf = buf[512..crc_end].to_vec();
+    crc_buf[4..8].fill(0);
+    let crc = crc32(&crc_buf);
+    put_u32_endian(&mut buf, 516, crc, false);
+    dev.write_at(0, &buf).unwrap();
+}
+
+#[test]
+fn disklabel64_parse_and_slicing() {
+    let dev = mem(1024 * 1024);
+    write_disklabel64(&*dev);
+    let table = volumes::parse_disklabel64(&*dev).unwrap().unwrap();
+    assert_eq!(table.scheme, PartitionScheme::Disklabel64);
+    assert_eq!(table.sector_size, 512);
+    assert_eq!(table.disk_id.as_deref(), Some("test64"));
+    assert_eq!(table.partitions.len(), 2);
+    let p1 = table.find(1).unwrap();
+    assert_eq!(p1.name.as_deref(), Some("a"));
+    assert_eq!(p1.start, 32768);
+    assert_eq!(p1.len, 65536);
+    assert_eq!(p1.type_name.as_deref(), Some("4.3BSD"));
+    let p2 = table.find(2).unwrap();
+    assert_eq!(p2.name.as_deref(), Some("b"));
+    assert_eq!(p2.type_name.as_deref(), Some("swap"));
+
+    assert_eq!(volumes::probe(&*dev).unwrap(), table);
+    assert_eq!(
+        PartitionScheme::parse("bsdlabel64"),
+        Some(PartitionScheme::Disklabel64)
+    );
+    let slice = volumes::open_partition(dev.clone(), PartitionScheme::Disklabel64, 1).unwrap();
+    assert_eq!(slice.size(), 65536);
+    slice.write_at(11, b"bsd64").unwrap();
+    let mut raw = [0u8; 5];
+    dev.read_at(32768 + 11, &mut raw).unwrap();
+    assert_eq!(&raw, b"bsd64");
+
+    let mut crc = [0u8; 4];
+    dev.read_at(516, &mut crc).unwrap();
+    crc[0] ^= 0xFF;
+    dev.write_at(516, &crc).unwrap();
+    assert!(volumes::parse_disklabel64(&*dev).is_err());
+}
+
+#[test]
+fn lvm_rejects_unsupported_and_malformed_metadata() {
+    let uuid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let uuid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let base = lvm_metadata(uuid_a, uuid_b);
+    let open_metadata = |metadata: &str| {
+        let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+            lvm_pv_image(uuid_a, metadata),
+            false,
+        ));
+        let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+            lvm_pv_image(uuid_b, metadata),
+            false,
+        ));
+        volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0")
+    };
+
+    let striped = base.replace("stripe_count = 1", "stripe_count = 2");
+    let err = open_metadata(&striped)
+        .err()
+        .expect("striped LV should fail");
+    assert!(err.to_string().contains("striped"), "{err}");
+
+    let gapped = base.replace("start_extent = 8", "start_extent = 9");
+    let err = open_metadata(&gapped).err().expect("gapped LV should fail");
+    assert!(err.to_string().contains("contiguous"), "{err}");
+
+    let unknown_pv = base.replace("\"pv1\", 1", "\"pv9\", 1");
+    let err = open_metadata(&unknown_pv)
+        .err()
+        .expect("unknown PV should fail");
+    assert!(err.to_string().contains("unknown PV"), "{err}");
+
+    let beyond_pv = base.replace("\"pv0\", 2", "\"pv0\", 46");
+    let err = open_metadata(&beyond_pv)
+        .err()
+        .expect("out-of-range PE should fail");
+    assert!(err.to_string().contains("pe_count"), "{err}");
+
+    let malformed = base.replace("logical_volumes {", "logical_volumes ");
+    assert!(open_metadata(&malformed).is_err());
+
+    let mut no_label = lvm_pv_image(uuid_a, &base);
+    no_label[512..520].fill(0);
+    let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(no_label, false));
+    let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(
+        lvm_pv_image(uuid_b, &base),
+        false,
+    ));
+    assert!(volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0").is_err());
+
+    let mut no_mda_a = lvm_pv_image(uuid_a, &base);
+    no_mda_a[4096 + 4..4096 + 20].fill(0);
+    let mut no_mda_b = lvm_pv_image(uuid_b, &base);
+    no_mda_b[4096 + 4..4096 + 20].fill(0);
+    let dev_a: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(no_mda_a, false));
+    let dev_b: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::from_bytes(no_mda_b, false));
+    assert!(volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0").is_err());
+
+    // Read-only members propagate to the assembled LV.
+    let ro_a: Arc<dyn BlockDevice> =
+        Arc::new(MemoryBackend::from_bytes(lvm_pv_image(uuid_a, &base), true));
+    let ro_b: Arc<dyn BlockDevice> =
+        Arc::new(MemoryBackend::from_bytes(lvm_pv_image(uuid_b, &base), true));
+    let lv = volumes::LvmDevice::open(vec![ro_a, ro_b], "vg0/lv0").unwrap();
+    assert!(lv.read_only());
+    assert!(lv.write_at(0, b"x").is_err());
 }

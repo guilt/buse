@@ -111,7 +111,7 @@ flowchart TB
 | `tests/` | unit-style driver/parser tests and CLI integration tests |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
 | `docs/` | hand-written user guide and generated CLI reference |
-| `scripts/` | docs generator, Linux QEMU test runner, Windows legacy smoke script |
+| `scripts/` | docs generator, Linux QEMU test runner, FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script |
 | `CHANGELOG.md` | release history |
 | `Makefile` | build/test/check/docs/fuzz convenience targets |
 | `.github/workflows/ci.yml`, `release.yml`, `fuzz.yml` | CI matrix, release packaging, scheduled fuzzing |
@@ -127,8 +127,8 @@ is not implemented yet.
 |---|---|---|
 | Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | generic image creation for qcow2/VMDK/VHDX/dynamic VHD; TLS NBD; NBD client backend; multipath; caching; Windows service |
 | OS frontends | Linux `ublk` live block device; macOS DiskImages on a raw/sparse file; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | live non-file backends on macOS; direct `libublksrv` integration; filesystems/mounting helpers |
-| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs) | authenticated/kdf native volume formats, PQC key slots, threshold shares, cascades, VeraCrypt |
-| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, arbitrary `slice`, `buse parts` auto-probe | BSD disklabel, Sun VTOC, LVM metadata, filesystem parsing (ext4/APFS/NTFS/etc.) |
+| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares, VeraCrypt |
+| Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts), Linux LVM2 linear LVs across one or more PVs, arbitrary `slice`, `buse parts` auto-probe | Sun extended VTOC features, LVM striped/mirrored/thin/snapshot/RAID LVs, filesystem parsing (ext4/APFS/NTFS/etc.) |
 | md / encrypted volumes | **md** 0.90 and 1.x metadata for linear, RAID-0/1/4/5/6 with parity updates and full member assembly; **LUKS1/LUKS2** (AES-XTS/CBC, PBKDF2/Argon2), **BitLocker** (password/recovery password, AES-CBC/XTS), **CoreStorage/FileVault 2** (passphrase/recovery key, AES-XTS) read/write unlock with safe-write fallback (`crypto` feature for encrypted formats) | degraded md assembly, md RAID-10/reshape/journal/cluster; LUKS integrity/re-encryption; BitLocker TPM/startup-key/clear-key and Elephant diffuser; APFS-native encryption and VeraCrypt; fixtures for every vendor edge case |
 | Image formats | **VHD** fixed + dynamic read/write; **VHDX** basic dynamic read/write for BAT states 0/2/3/6; **qcow2** v2/v3 uncompressed read/write with refcounts/COW and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1 read/write | VHD differencing; VHDX differencing, state-7 partial blocks/sector bitmaps, log replay; qcow2 internal snapshots, compressed clusters, external data files, internal encryption, refcount orders other than 8/16/32-bit; VMDK stream-optimized/split/flat/differencing |
 | OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
@@ -280,8 +280,9 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar | `cargo test --test drivers` |
 | `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help | `cargo test --test integration` |
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
-| `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, CLI info/ciphers | `cargo test --features crypto --test crypto` |
-| `tests/volumes.rs` | GPT/MBR/APM parsing, slicing, `buse parts` | `cargo test --test volumes` |
+| `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
+| `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
+| `tests/partition_canaries.rs` + `tests/fixtures/partitions/` | committed golden disklabel/disklabel64/VTOC/LVM fixture bytes, CLI `parts` canaries, corruption/truncation/random-input robustness | `cargo test --test partition_canaries` |
 | `tests/md.rs` | md 0.90/1.x metadata, linear/RAID-0/1/4/5/6 assembly, parity updates, malformed metadata | `cargo test --test md` |
 | `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2, BitLocker and FileVault fixtures: read/write unlock, wrong keys, grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 backing COW, layering, `qemu-img check` | `cargo test --test formats` |
@@ -333,6 +334,21 @@ elevated prompt on real Windows:
 cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1
 ```
 
+### QEMU canary harnesses
+
+`scripts/vm-canary-freebsd.sh` boots an official FreeBSD cloud image under
+QEMU, creates a native BSD disklabel image inside the guest with `mdconfig` and
+`gpart create -s BSD`, copies it out, and verifies it with `buse parts`.
+`scripts/vm-canary-openindiana.sh` boots the OpenIndiana Hipster cloud image,
+creates a native x86/illumos VTOC_16 image with `lofiadm -l -a` and `fmthard`,
+and verifies it the same way. `scripts/vm-canary-dragonfly.sh` boots the
+anyvm-org DragonFly BSD qcow2 image (sshd + root key auth enabled) and creates a
+native disklabel64 image with `vnconfig` and `disklabel64`. Guest images are
+cached under `target/vm/<guest>`; `BUSE_VM_KEEP=1` leaves a VM running for
+debugging. The generated images are committed as `freebsd-disklabel.img`,
+`openindiana-vtoc.img` and `dragonfly-disklabel64.img` and covered by
+`tests/partition_canaries.rs`.
+
 `BUSE_BIN` can point the tests at a prebuilt `buse.exe`. For legacy Windows
 where a modern Rust test harness cannot run, `scripts/windows-legacy-smoke.ps1`
 takes a `buse.exe` path and exercises `--version`, `info`, VHD creation,
@@ -356,6 +372,10 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * Legacy Windows: a `windows-legacy` matrix builds the rust9x Vista+ x64 and
     x86 binaries on `windows-2022` and `windows-2025`, runs the platform tests
     against them, and runs `scripts/windows-legacy-smoke.ps1`.
+  * Cross-target compile: `cargo check` for `x86_64-unknown-freebsd`,
+    `aarch64-unknown-freebsd`, `x86_64-unknown-netbsd`,
+    `x86_64-unknown-illumos`, and `x86_64-pc-solaris`, both default core and
+    `crypto,iscsi` features.
   * Crypto / iSCSI: `tests/keys.rs` runs everywhere; a `crypto` job runs
     `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
     and Windows, and the lint job runs clippy/tests with all features plus

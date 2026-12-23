@@ -45,8 +45,8 @@ COMMANDS:
         List supported encryption ciphers, key lengths, modes and status.
 
     parts <backend>
-        Probe a backend for GPT, MBR or Apple Partition Map and list its
-        partitions (index, type, name, start offset and size).
+        Probe a backend for GPT, MBR, APM, BSD disklabel/disklabel64 or Sun
+        VTOC and list its partitions (index, type, name, start offset, size).
 
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
@@ -72,6 +72,10 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
     apm@N:(<disk>)                       slice Apple Partition Map entry N
+    disklabel@N:(<disk>)                 slice BSD disklabel partition N
+    disklabel64@N:(<disk>)               slice DragonFly BSD disklabel64 partition N
+    vtoc@N:(<disk>)                      slice Sun VTOC partition N (SPARC/x86)
+    lvm@VG/LV:(<pv>),(<pv>)              Linux LVM2 linear logical volume
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
     qcow2:<image> / vmdk:<image>         qcow2 / VMware sparse image wrappers

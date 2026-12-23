@@ -81,7 +81,7 @@ any order; a plain file is already a valid backend.
 flowchart BT
     SRC["byte sources<br/>file: · mem:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
     FMT --> XFORM["transforms<br/>RAID · escrow · enc"]
-    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · slice"]
+    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · slice"]
     PARTS --> USE["filesystem / application"]
 ```
 
@@ -215,8 +215,8 @@ PowerShell `Get-Disk`/`wmic`). `buse ls` is an alias.
 buse parts <backend>
 ```
 
-Probes GPT, MBR, or Apple Partition Map and prints the scheme, sector size,
-partition index, type, name, start offset, and size.
+Probes GPT, MBR, APM, BSD disklabel/disklabel64, or Sun VTOC and prints the
+scheme, sector size, partition index, type, name, start offset, and size.
 
 ### `ciphers`
 
@@ -247,11 +247,11 @@ leaf   := "file:" path | "mem:" size | quoted-path | path
 
 Rules:
 
-- Multi-member drivers (RAID, escrow) take comma-separated members.
+- Multi-member drivers (RAID, escrow, `lvm`) take comma-separated members.
 - A driver used as a member of another driver must be parenthesized:
   `raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)`.
-- Single-member drivers (`enc`, `gpt`, `mbr`, `apm`, `slice`, image formats)
-  take exactly one member.
+- Single-member drivers (`enc`, `gpt`, `mbr`, `apm`, `disklabel`,
+  `disklabel64`, `vtoc`, `slice`, image formats) take exactly one member.
 - Quote paths containing commas, parentheses, spaces, or quotes with `"..."` or
   `'...'`; `\\` and `\"` escapes are supported.
 - Nesting is limited to 32 levels.
@@ -273,6 +273,10 @@ Rules:
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
+| `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
+| `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
+| `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear logical volume | PV label/PV header/MDA parsing; linear segments across one or more PVs |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6; full member set |
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
@@ -362,8 +366,20 @@ format drivers.
 - **MBR:** protective-MBR detection (defers to GPT), four primaries and
   extended EBR chains as logical partitions 5+, boot flag and common types.
 - **APM:** Apple driver descriptor and partition map entries.
+- **BSD disklabel:** classic 32-bit labels in either byte order at common
+  label offsets; 1-based slots map to letters `a`..`p`.
+- **DragonFly BSD disklabel64:** 64-bit byte-offset labels with CRC32
+  validation, sector-size-agnostic `d_magic` at offset 512, and 1-based slots
+  `a`..`p`.
+- **Sun VTOC:** Sun disk label with embedded VTOC, XOR checksum and common
+  slice tags, in both the SPARC VTOC_8 layout (sector 0, 8 slices, cylinder
+  offsets) and the x86/illumos VTOC_16 layout (sector 1, little-endian, 16
+  slices, sector offsets).
+- **LVM2:** physical volume label, PV header, metadata area (MDA) and linear
+  logical volumes spanning one or more PVs.
 
-Not implemented: BSD disklabel, Sun VTOC, LVM/RAID metadata, filesystem parsing.
+Not implemented: Sun extended VTOC features, LVM striped, mirrored, thin,
+snapshot or RAID LVs, and filesystem parsing.
 
 ## 6. Encryption and key specs
 
@@ -388,6 +404,9 @@ buse info 'enc@chacha20:env:CHACHA_KEY:(mem:64K)'
 # Layering: decrypt a whole disk then parse GPT, or encrypt a partition
 buse info 'gpt@1:(enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))'
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(gpt@1:(qcow2:vm.qcow2))'
+
+# Cascades: nest enc layers (each layer can use its own cipher/key)
+buse info 'enc@aes-256-xts:env:BUSE_KEY:(enc@chacha20:env:CHACHA_KEY:(file:disk.img))'
 
 # Standalone encrypted image over NBD
 buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --export enc
@@ -550,7 +569,8 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 | Symptom | Fix |
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
-| `no supported partition table found` | Disk has no GPT/MBR/APM signature, or the GPT CRC is invalid. |
+| `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear LV (striped/mirror/thin LVs are rejected). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member device; degraded md assembly is not supported. |

@@ -2,17 +2,23 @@
 //!
 //! Volume parsers read metadata from a block device and expose child
 //! [`BlockDevice`]s: partition slices (GPT, MBR with extended/logical
-//! partitions, Apple Partition Map), Linux md RAID arrays, and decrypted
-//! LUKS / BitLocker / Apple CoreStorage (FileVault 2) volumes.
+//! partitions, Apple Partition Map, BSD disklabel, Sun VTOC), Linux LVM2
+//! linear logical volumes, Linux md RAID arrays, and decrypted LUKS /
+//! BitLocker / Apple CoreStorage (FileVault 2) volumes.
 
 mod apm;
+mod disklabel;
+mod disklabel64;
 mod gpt;
+mod lvm;
 mod mbr;
 mod md;
 mod slice;
 #[cfg(feature = "crypto")]
 mod unlock;
+mod vtoc;
 
+pub use lvm::LvmDevice;
 pub use md::MdDevice;
 pub use slice::SliceDevice;
 
@@ -26,6 +32,9 @@ pub enum PartitionScheme {
     Gpt,
     Mbr,
     Apm,
+    Disklabel,
+    Disklabel64,
+    Vtoc,
 }
 
 impl PartitionScheme {
@@ -34,6 +43,9 @@ impl PartitionScheme {
             PartitionScheme::Gpt => "gpt",
             PartitionScheme::Mbr => "mbr",
             PartitionScheme::Apm => "apm",
+            PartitionScheme::Disklabel => "disklabel",
+            PartitionScheme::Disklabel64 => "disklabel64",
+            PartitionScheme::Vtoc => "vtoc",
         }
     }
 
@@ -42,6 +54,9 @@ impl PartitionScheme {
             "gpt" => Some(PartitionScheme::Gpt),
             "mbr" | "msdos" | "dos" => Some(PartitionScheme::Mbr),
             "apm" | "apple" => Some(PartitionScheme::Apm),
+            "disklabel" | "bsdlabel" | "bsd" => Some(PartitionScheme::Disklabel),
+            "disklabel64" | "bsdlabel64" | "bsd64" => Some(PartitionScheme::Disklabel64),
+            "vtoc" | "sun" => Some(PartitionScheme::Vtoc),
             _ => None,
         }
     }
@@ -51,7 +66,7 @@ impl PartitionScheme {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
     /// Scheme-specific partition number (MBR primaries 1-4, logicals 5+;
-    /// GPT/APM 1-based entry numbers).
+    /// GPT/APM/disklabel/VTOC 1-based entry numbers).
     pub index: usize,
     /// Byte offset from the start of the disk.
     pub start: u64,
@@ -93,9 +108,31 @@ pub fn parse_apm(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
     apm::parse(dev)
 }
 
-/// Auto-detect the partition table: GPT, then MBR, then Apple Partition Map.
+pub fn parse_disklabel(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    disklabel::parse(dev)
+}
+
+pub fn parse_disklabel64(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    disklabel64::parse(dev)
+}
+
+pub fn parse_vtoc(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
+    vtoc::parse(dev)
+}
+
+/// Auto-detect the partition table: GPT, BSD disklabel/disklabel64, Sun VTOC,
+/// MBR, APM.
 pub fn probe(dev: &dyn BlockDevice) -> Result<PartitionTable> {
     if let Some(table) = parse_gpt(dev)? {
+        return Ok(table);
+    }
+    if let Some(table) = parse_disklabel(dev)? {
+        return Ok(table);
+    }
+    if let Some(table) = parse_disklabel64(dev)? {
+        return Ok(table);
+    }
+    if let Some(table) = parse_vtoc(dev)? {
         return Ok(table);
     }
     if let Some(table) = parse_mbr(dev)? {
@@ -105,7 +142,7 @@ pub fn probe(dev: &dyn BlockDevice) -> Result<PartitionTable> {
         return Ok(table);
     }
     Err(Error::invalid(
-        "no supported partition table found (tried GPT, MBR and APM)",
+        "no supported partition table found (tried GPT, disklabel, VTOC, MBR and APM)",
     ))
 }
 
@@ -119,6 +156,9 @@ pub fn open_partition(
         PartitionScheme::Gpt => parse_gpt(&*dev)?,
         PartitionScheme::Mbr => parse_mbr(&*dev)?,
         PartitionScheme::Apm => parse_apm(&*dev)?,
+        PartitionScheme::Disklabel => parse_disklabel(&*dev)?,
+        PartitionScheme::Disklabel64 => parse_disklabel64(&*dev)?,
+        PartitionScheme::Vtoc => parse_vtoc(&*dev)?,
     }
     .ok_or_else(|| {
         Error::invalid(format!(

@@ -291,6 +291,10 @@ pub enum DriverKind {
     Gpt,
     Mbr,
     Apm,
+    Disklabel,
+    Disklabel64,
+    Vtoc,
+    Lvm,
     Slice,
     Vhd,
     Vhdx,
@@ -315,6 +319,10 @@ impl DriverKind {
             DriverKind::Gpt => "gpt",
             DriverKind::Mbr => "mbr",
             DriverKind::Apm => "apm",
+            DriverKind::Disklabel => "disklabel",
+            DriverKind::Disklabel64 => "disklabel64",
+            DriverKind::Vtoc => "vtoc",
+            DriverKind::Lvm => "lvm",
             DriverKind::Slice => "slice",
             DriverKind::Vhd => "vhd",
             DriverKind::Vhdx => "vhdx",
@@ -339,6 +347,10 @@ impl DriverKind {
             "gpt" => Some(DriverKind::Gpt),
             "mbr" | "msdos" => Some(DriverKind::Mbr),
             "apm" => Some(DriverKind::Apm),
+            "disklabel" | "bsdlabel" | "bsd" => Some(DriverKind::Disklabel),
+            "disklabel64" | "bsdlabel64" | "bsd64" => Some(DriverKind::Disklabel64),
+            "vtoc" | "sun" => Some(DriverKind::Vtoc),
+            "lvm" => Some(DriverKind::Lvm),
             "slice" => Some(DriverKind::Slice),
             "vhd" => Some(DriverKind::Vhd),
             "vhdx" => Some(DriverKind::Vhdx),
@@ -351,7 +363,13 @@ impl DriverKind {
     pub fn is_partition_scheme(self) -> bool {
         matches!(
             self,
-            DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm | DriverKind::Slice
+            DriverKind::Gpt
+                | DriverKind::Mbr
+                | DriverKind::Apm
+                | DriverKind::Disklabel
+                | DriverKind::Disklabel64
+                | DriverKind::Vtoc
+                | DriverKind::Slice
         )
     }
 
@@ -514,7 +532,12 @@ impl BackendSpec {
                     DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault => {
                         unreachable!("checked above")
                     }
-                    DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm => {
+                    DriverKind::Gpt
+                    | DriverKind::Mbr
+                    | DriverKind::Apm
+                    | DriverKind::Disklabel
+                    | DriverKind::Disklabel64
+                    | DriverKind::Vtoc => {
                         let index: usize = d
                             .selector
                             .as_deref()
@@ -537,9 +560,18 @@ impl BackendSpec {
                             DriverKind::Gpt => volumes::PartitionScheme::Gpt,
                             DriverKind::Mbr => volumes::PartitionScheme::Mbr,
                             DriverKind::Apm => volumes::PartitionScheme::Apm,
+                            DriverKind::Disklabel => volumes::PartitionScheme::Disklabel,
+                            DriverKind::Disklabel64 => volumes::PartitionScheme::Disklabel64,
+                            DriverKind::Vtoc => volumes::PartitionScheme::Vtoc,
                             _ => unreachable!(),
                         };
                         Arc::new(volumes::open_partition(member, scheme, index)?)
+                    }
+                    DriverKind::Lvm => {
+                        let selector = d.selector.as_deref().ok_or_else(|| {
+                            Error::invalid("lvm: missing selector (use lvm@<vg>/<lv>:...)")
+                        })?;
+                        Arc::new(volumes::LvmDevice::open(members, selector)?)
                     }
                     DriverKind::Slice => {
                         let selector = d.selector.as_deref().ok_or_else(|| {
@@ -610,6 +642,23 @@ impl fmt::Display for DriverSpec {
             }
             if let Some(member) = self.members.first() {
                 write!(f, "({member})")?;
+            }
+            return Ok(());
+        }
+        if self.kind == DriverKind::Lvm {
+            write!(f, "{}", self.kind.name())?;
+            if let Some(selector) = &self.selector {
+                write!(f, "@{selector}")?;
+            }
+            write!(f, ":")?;
+            for (i, member) in self.members.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                match member {
+                    BackendSpec::Driver(_) => write!(f, "({member})")?,
+                    _ => write!(f, "{member}")?,
+                }
             }
             return Ok(());
         }
@@ -900,9 +949,40 @@ impl<'a> SpecParser<'a> {
                 members: vec![member],
             }));
         }
+        if kind == DriverKind::Lvm {
+            let raw = param_str
+                .ok_or_else(|| Error::invalid("lvm: expected lvm@<vg>/<lv>:<pv>,<pv>,..."))?;
+            let selector = raw.trim();
+            let valid = !selector.is_empty()
+                && match selector.split_once('/') {
+                    Some((vg, lv)) => {
+                        !vg.trim().is_empty() && !lv.trim().is_empty() && !lv.contains('/')
+                    }
+                    None => !selector.contains('/'),
+                };
+            if !valid {
+                return Err(Error::invalid(format!(
+                    "lvm: invalid selector '{selector}' (use lvm@<vg>/<lv>:...) "
+                )));
+            }
+            let members = self.parse_members(kind, depth)?;
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                selector: Some(selector.to_string()),
+                cipher: None,
+                key: None,
+                members,
+            }));
+        }
         if kind.is_partition_scheme() || kind.is_image_format() {
             let selector = match kind {
-                DriverKind::Gpt | DriverKind::Mbr | DriverKind::Apm => {
+                DriverKind::Gpt
+                | DriverKind::Mbr
+                | DriverKind::Apm
+                | DriverKind::Disklabel
+                | DriverKind::Disklabel64
+                | DriverKind::Vtoc => {
                     let raw = param_str.ok_or_else(|| {
                         Error::invalid(format!(
                             "{}: expected {}@<partition>:<disk>",

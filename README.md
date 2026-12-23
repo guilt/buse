@@ -65,7 +65,7 @@ need. `file:disk.img` is already a usable backend.
 flowchart LR
     SRC["byte sources<br/>file: · mem:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
     FMT --> XFORM["transforms<br/>RAID · escrow · enc"]
-    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · slice"]
+    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · slice"]
     PARTS --> USE["info / parts / nbd / attach"]
 ```
 
@@ -97,7 +97,7 @@ flowchart TB
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
 | `buse list` | List attached volumes using OS tooling. |
-| `buse parts <backend>` | Probe GPT/MBR/APM and list partitions. |
+| `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions. |
 | `buse ciphers` | List encryption ciphers, key sizes, modes, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
 
@@ -124,6 +124,8 @@ command and option.
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX disk image |
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
+| `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear logical volume across physical volumes |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices |
@@ -162,7 +164,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 | VHDX | Basic dynamic read/write |
 | qcow2 | v2/v3 uncompressed read/write with refcounts, COW, and read-only backing-file chains |
 | VMDK | Monolithic/hosted sparse v1 read/write |
-| Partition tables | GPT, MBR (including extended/logical partitions), APM, and arbitrary `slice` |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear LVs, and arbitrary `slice` |
 
 ## Encryption
 
