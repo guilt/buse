@@ -184,6 +184,61 @@ fn filevault_unlock_read_write_and_wrong_password() {
 }
 
 #[test]
+fn veracrypt_unlock_read_write_and_wrong_password() {
+    let spec = fixture_spec("veracrypt", "utf8:veracrypt-TEST", "veracrypt.img");
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    match &parsed {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.kind, DriverKind::VeraCrypt);
+            assert_eq!(d.members.len(), 1);
+        }
+        other => panic!("expected veracrypt driver, got {other:?}"),
+    }
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    // `truecrypt` is an accepted alias.
+    let alias = BackendSpec::parse(&fixture_spec(
+        "truecrypt",
+        "utf8:veracrypt-TEST",
+        "veracrypt.img",
+    ))
+    .unwrap();
+    assert_eq!(alias.to_string(), parsed.to_string());
+
+    let ro = parsed.open(true).unwrap();
+    assert!(ro.read_only());
+    assert_eq!(ro.size(), 262144);
+    let mut tag = [0u8; 16];
+    ro.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-CANARY");
+    let mut second = [0u8; 8];
+    ro.read_at(512, &mut second).unwrap();
+    assert_eq!(&second, b"SECOND!!");
+    assert!(ro.write_at(0, b"x").is_err());
+
+    let member = fixture("veracrypt.img");
+    let rw = buse::volumes::open_veracrypt(member.clone(), b"veracrypt-TEST", false).unwrap();
+    assert!(!rw.read_only());
+    let patch = b"VeraCrypt write test";
+    rw.write_at(1234, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(1234, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_veracrypt(member, b"veracrypt-TEST", true).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(1234, &mut again).unwrap();
+    assert_eq!(again, patch);
+
+    let wrong = BackendSpec::parse(&fixture_spec(
+        "veracrypt",
+        "utf8:wrong password",
+        "veracrypt.img",
+    ))
+    .unwrap()
+    .open(true);
+    assert!(wrong.is_err(), "wrong VeraCrypt password must fail");
+}
+
+#[test]
 fn unlocked_volumes_work_through_memory_backends_and_cli_info() {
     // Passing a MemoryBackend directly through the public unlock helpers.
     let luks = fixture("luks1.img");
@@ -209,5 +264,25 @@ fn unlocked_volumes_work_through_memory_backends_and_cli_info() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("size: 4096 bytes"), "{stdout}");
+    assert!(stdout.contains("read_only: true"), "{stdout}");
+
+    // CLI info on an unlocked VeraCrypt volume.
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/veracrypt.img");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args([
+            "info",
+            &format!("veracrypt:env:BUSE_CLI_VC_KEY:(file:{})", path.display()),
+        ])
+        .env("BUSE_CLI_VC_KEY", "utf8:veracrypt-TEST")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("size: 262144 bytes"), "{stdout}");
     assert!(stdout.contains("read_only: true"), "{stdout}");
 }

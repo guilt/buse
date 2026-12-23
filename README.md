@@ -125,14 +125,15 @@ command and option.
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear or striped logical volume across physical volumes |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped or mirrored logical volume across physical volumes |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
-| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices |
+| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
 | `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
+| `veracrypt:"KEY-SPEC":(image)` | Unlock a standard VeraCrypt volume (`crypto` feature) |
 
 Wrap a nested driver in parentheses:
 
@@ -164,7 +165,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 | VHDX | Basic dynamic read/write |
 | qcow2 | v2/v3 uncompressed read/write with refcounts, COW, and read-only backing-file chains |
 | VMDK | Monolithic/hosted sparse v1 read/write |
-| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped LVs, and arbitrary `slice` |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored LVs, and arbitrary `slice` |
 
 ## Encryption
 
@@ -184,7 +185,7 @@ plain hex/base64. AES-XTS and (X)ChaCha20 are the recommended ciphers. See the
 [user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for more examples.
 
 The `crypto` feature also unlocks existing encrypted volumes, including
-partitions or filesystems inside them:
+partitions inside them:
 
 ```sh
 # LUKS1/LUKS2
@@ -197,6 +198,9 @@ buse info 'bitlocker:"utf8:123456-...":(file:windows.img)'
 
 # Apple CoreStorage / FileVault 2
 buse info 'filevault:"utf8:my password":(file:mac.img)'
+
+# VeraCrypt standard volume (PBKDF2 SHA-512/SHA-256, PIM 0, single XTS cipher)
+buse info 'veracrypt:env:VC_KEY:(file:volume.hc)'
 ```
 
 Linux md arrays can be assembled directly from their members:

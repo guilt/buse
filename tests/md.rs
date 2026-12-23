@@ -355,6 +355,224 @@ fn md_raid4_raid5_raid6_roundtrip_and_parity() {
 }
 
 #[test]
+fn md_raid10_near_roundtrip_and_degraded() {
+    // 4-disk classic RAID10 and 3-disk RAID1E both use near=2 (layout 0x102).
+    for raid_disks in [4usize, 3] {
+        let (dev, members) = build_array(Meta::V12, 10, 0x102, raid_disks, 4, 16);
+        let expected_chunks = (16 / 4) * raid_disks / 2;
+        assert_eq!(dev.size(), (expected_chunks * 4 * 512) as u64);
+        let data = pattern(0x90 + raid_disks as u64, dev.size() as usize);
+        dev.write_at(0, &data).unwrap();
+        let mut got = vec![0u8; data.len()];
+        dev.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+
+        // Drop one member: every chunk still has at least one copy.
+        let present: Vec<Arc<dyn BlockDevice>> = members
+            .iter()
+            .skip(1)
+            .map(|m| m.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let degraded = MdDevice::assemble(present).unwrap();
+        assert_eq!(degraded.size(), dev.size());
+        let mut got = vec![0u8; data.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data);
+        let patch = pattern(0x9A + raid_disks as u64, data.len());
+        degraded.write_at(0, &patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, patch);
+    }
+
+    // Removing both copies of the first chunk makes only that chunk unreadable.
+    let (dev, members) = build_array(Meta::V12, 10, 0x102, 4, 4, 16);
+    let data = pattern(0xBB, dev.size() as usize);
+    dev.write_at(0, &data).unwrap();
+    let present: Vec<Arc<dyn BlockDevice>> = members
+        .iter()
+        .skip(2)
+        .map(|m| m.clone() as Arc<dyn BlockDevice>)
+        .collect();
+    let degraded = MdDevice::assemble(present).unwrap();
+    let mut chunk0 = vec![0u8; 4 * 512];
+    assert!(degraded.read_at(0, &mut chunk0).is_err());
+    let mut chunk1 = vec![0u8; 4 * 512];
+    degraded.read_at(4 * 512, &mut chunk1).unwrap();
+    assert_eq!(chunk1, data[4 * 512..8 * 512]);
+}
+
+#[test]
+fn md_degraded_raid1_raid5_and_raid6() {
+    // RAID1 with one of two mirrors missing.
+    let (dev, members) = build_array(Meta::V12, 1, 0, 2, 0, 16);
+    let data = pattern(0xCC, (16 * 512) as usize);
+    dev.write_at(0, &data).unwrap();
+    let present = vec![members[1].clone() as Arc<dyn BlockDevice>];
+    let degraded = MdDevice::assemble(present).unwrap();
+    assert_eq!(degraded.size(), dev.size());
+    let mut got = vec![0u8; data.len()];
+    degraded.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    let patch = pattern(0xCD, data.len());
+    degraded.write_at(0, &patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    degraded.read_at(0, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let mut raw = vec![0u8; patch.len()];
+    members[1]
+        .read_at(data_offset_bytes(Meta::V12), &mut raw)
+        .unwrap();
+    assert_eq!(raw, patch);
+
+    // RAID5 with one missing member (data or parity depending on stripe).
+    for drop_role in 0..3usize {
+        let (dev, members) = build_array(Meta::V12, 5, 2, 3, 4, 16);
+        let data = pattern(0xDD, dev.size() as usize);
+        dev.write_at(0, &data).unwrap();
+        let present: Vec<Arc<dyn BlockDevice>> = members
+            .iter()
+            .enumerate()
+            .filter(|(role, _)| *role != drop_role)
+            .map(|(_, m)| m.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let degraded = MdDevice::assemble(present).unwrap();
+        let mut got = vec![0u8; data.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data, "RAID5 read with role {drop_role} missing");
+        let patch = pattern(0xE0 + drop_role as u64, data.len());
+        degraded.write_at(0, &patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, patch, "RAID5 write with role {drop_role} missing");
+        // Reassembling the same degraded member set still sees the new data.
+        let present: Vec<Arc<dyn BlockDevice>> = members
+            .iter()
+            .enumerate()
+            .filter(|(role, _)| *role != drop_role)
+            .map(|(_, m)| m.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let again = MdDevice::assemble(present).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        again.read_at(0, &mut got).unwrap();
+        assert_eq!(
+            got, patch,
+            "RAID5 reassembled with role {drop_role} missing"
+        );
+    }
+
+    // RAID6 with any two missing members (up to two data disks reconstructed
+    // from P and Q, or one data disk reconstructed from the remaining parity).
+    for drop in [(0usize, 1usize), (0, 2), (2, 3)] {
+        let (dev, members) = build_array(Meta::V12, 6, 2, 4, 4, 8);
+        let data = pattern(0xEE, dev.size() as usize);
+        dev.write_at(0, &data).unwrap();
+        let present: Vec<Arc<dyn BlockDevice>> = members
+            .iter()
+            .enumerate()
+            .filter(|(role, _)| *role != drop.0 && *role != drop.1)
+            .map(|(_, m)| m.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let degraded = MdDevice::assemble(present).unwrap();
+        let mut got = vec![0u8; data.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, data, "RAID6 read with roles {drop:?} missing");
+        let patch = pattern(0xF0 + drop.0 as u64, data.len());
+        degraded.write_at(0, &patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, patch, "RAID6 write with roles {drop:?} missing");
+        let present: Vec<Arc<dyn BlockDevice>> = members
+            .iter()
+            .enumerate()
+            .filter(|(role, _)| *role != drop.0 && *role != drop.1)
+            .map(|(_, m)| m.clone() as Arc<dyn BlockDevice>)
+            .collect();
+        let again = MdDevice::assemble(present).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        again.read_at(0, &mut got).unwrap();
+        assert_eq!(got, patch, "RAID6 reassembled with roles {drop:?} missing");
+    }
+}
+
+fn fixture(name: &str) -> Arc<MemoryBackend> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/md")
+        .join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    Arc::new(MemoryBackend::from_bytes(bytes, false))
+}
+
+#[test]
+fn md_native_raid10_fixture_full_and_degraded() {
+    // Generated by mdadm 4.5 (metadata 1.2, 64K chunks, near=2) on four
+    // 4 MiB loop devices in a Linux guest, with tags written through /dev/md0.
+    let members: Vec<Arc<dyn BlockDevice>> = (0..4)
+        .map(|i| fixture(&format!("r10-{i}.img")) as Arc<dyn BlockDevice>)
+        .collect();
+    let md = MdDevice::assemble(members.clone()).unwrap();
+    assert_eq!(md.size(), 6 * 1024 * 1024);
+    for (offset, tag) in [
+        (0u64, b"CANARY-MD10-A".as_slice()),
+        (65536, b"CANARY-MD10-B".as_slice()),
+        (131072, b"CANARY-MD10-C".as_slice()),
+    ] {
+        let mut got = [0u8; 13];
+        md.read_at(offset, &mut got).unwrap();
+        assert_eq!(&got, tag, "logical offset {offset}");
+    }
+
+    // Drop role 0: every chunk still has a copy on role 1 or roles 2/3.
+    let degraded_members = vec![members[1].clone(), members[2].clone(), members[3].clone()];
+    let degraded = MdDevice::assemble(degraded_members).unwrap();
+    let mut got = [0u8; 13];
+    degraded.read_at(0, &mut got).unwrap();
+    assert_eq!(&got, b"CANARY-MD10-A");
+    degraded.write_at(0, b"CANARY-MD10-X").unwrap();
+    degraded.read_at(0, &mut got).unwrap();
+    assert_eq!(&got, b"CANARY-MD10-X");
+    // The write went to the surviving copy on role 1.
+    let mut raw = [0u8; 13];
+    members[1].read_at(1024 * 1024, &mut raw).unwrap();
+    assert_eq!(&raw, b"CANARY-MD10-X");
+}
+
+#[test]
+fn md_native_raid10_far_and_offset_fixtures() {
+    // mdadm 4.5 on four 2 MiB loop devices: far=2 (layout 0x201) and
+    // offset=2 (layout 0x10201), metadata 1.2, 64K chunks.
+    let cases: [(&str, &[u8]); 2] = [
+        ("far", b"CANARY-R10-far-A"),
+        ("offset", b"CANARY-R10-offset-A"),
+    ];
+    for (prefix, tag_a) in cases {
+        let members: Vec<Arc<dyn BlockDevice>> = (0..4)
+            .map(|i| fixture(&format!("r10-{prefix}-{i}.img")) as Arc<dyn BlockDevice>)
+            .collect();
+        let md = MdDevice::assemble(members.clone()).unwrap();
+        assert_eq!(md.size(), 2 * 1024 * 1024, "{prefix} array size");
+        for (offset, suffix) in [(0u64, b'A'), (65536, b'B'), (131072, b'C')] {
+            let mut expected = tag_a.to_vec();
+            *expected.last_mut().unwrap() = suffix;
+            let mut got = vec![0u8; expected.len()];
+            md.read_at(offset, &mut got).unwrap();
+            assert_eq!(got, expected, "{prefix} logical offset {offset}");
+        }
+
+        // Drop role 0: far and offset copies remain readable and writable.
+        let degraded = MdDevice::assemble(members.iter().skip(1).cloned().collect()).unwrap();
+        let mut got = vec![0u8; tag_a.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, tag_a);
+        let patch = b"CANARY-R10-DEGRADED";
+        degraded.write_at(0, patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        degraded.read_at(0, &mut got).unwrap();
+        assert_eq!(got, patch);
+    }
+}
+
+#[test]
 fn md_rejects_invalid_metadata_and_grammar() {
     // Grammar and canonical Display.
     let parsed = BackendSpec::parse("md:mem:64K,mem:64K").unwrap();
@@ -381,8 +599,8 @@ fn md_rejects_invalid_metadata_and_grammar() {
     let devs: Vec<Arc<dyn BlockDevice>> = vec![bad_member, good.clone()];
     assert!(MdDevice::assemble(devs).is_err());
 
-    // Missing role 1.
-    let only0 = Arc::new(make_member(Meta::V12, 0, 0, 1, 0, 2, 0, 16));
+    // Missing role for RAID0 (which cannot degrade).
+    let only0 = Arc::new(make_member(Meta::V12, 0, 0, 0, 0, 2, 4, 16));
     let devs: Vec<Arc<dyn BlockDevice>> = vec![only0];
     assert!(MdDevice::assemble(devs).is_err());
 
@@ -396,9 +614,10 @@ fn md_rejects_invalid_metadata_and_grammar() {
     let devs: Vec<Arc<dyn BlockDevice>> = vec![good.clone(), spare];
     assert!(MdDevice::assemble(devs).is_err());
 
-    // Unsupported RAID10.
-    let r10_0 = Arc::new(make_member(Meta::V12, 0, 0, 10, 0, 2, 4, 16));
-    let r10_1 = Arc::new(make_member(Meta::V12, 1, 1, 10, 0, 2, 4, 16));
+    // RAID10 far-sets mode 1 (buggy kernel layout) is rejected.
+    let bad_layout = (1 << 17) | 0x102;
+    let r10_0 = Arc::new(make_member(Meta::V12, 0, 0, 10, bad_layout, 4, 4, 16));
+    let r10_1 = Arc::new(make_member(Meta::V12, 1, 1, 10, bad_layout, 4, 4, 16));
     let devs: Vec<Arc<dyn BlockDevice>> = vec![r10_0, r10_1];
     assert!(MdDevice::assemble(devs).is_err());
 

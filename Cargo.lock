@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "buse"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes",
  "aria",
@@ -146,8 +146,10 @@ dependencies = [
  "iscsi-target",
  "kuznyechik",
  "log",
+ "pbkdf2",
  "rc6",
  "serpent",
+ "sha2",
  "sm4",
  "twofish",
  "xts-mode",

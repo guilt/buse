@@ -344,6 +344,36 @@ fn canary_lvm_striped_lv() {
 }
 
 #[test]
+fn canary_lvm_mirror_lv() {
+    // Native LVM2 mirror LV created with `lvcreate --type mirror -m 1
+    // --mirrorlog core` on two 8 MiB loop devices in a Linux guest. The two
+    // mirror images live on pv0 and pv1 at PE 0.
+    let a = mem(fixture_bytes("lvm-mirror-a.pv"));
+    let b = mem(fixture_bytes("lvm-mirror-b.pv"));
+    let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vg0/lv0").unwrap();
+    assert_eq!(lv.size(), 1024 * 1024);
+    assert!(!lv.read_only());
+
+    let mut tag = [0u8; 19];
+    lv.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LVM-MIRROR-A");
+    let mut tag = [0u8; 19];
+    lv.read_at(512, &mut tag).unwrap();
+    assert_eq!(&tag, b"CANARY-LVM-MIRROR-B");
+
+    let patch = b"LVM mirror write";
+    lv.write_at(1234, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    lv.read_at(1234, &mut got).unwrap();
+    assert_eq!(got, patch);
+    for dev in [&a, &b] {
+        let mut raw = vec![0u8; patch.len()];
+        dev.read_at(1024 * 1024 + 1234, &mut raw).unwrap();
+        assert_eq!(raw, patch, "both mirror images must be updated");
+    }
+}
+
+#[test]
 fn cli_parts_canaries() {
     for (name, expected) in [
         (

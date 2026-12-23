@@ -2,8 +2,10 @@
 //!
 //! Assembles an array from its member [`BlockDevice`]s by reading the on-disk
 //! md metadata (version 0.90 and 1.0/1.1/1.2). Supported personalities are
-//! linear, RAID-0, RAID-1, RAID-4, RAID-5 and RAID-6; writes to parity levels
-//! update parity in place. Degraded assembly and RAID-10 are not implemented.
+//! linear, RAID-0, RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 (near layout);
+//! writes to parity levels update parity in place. Missing members are
+//! tolerated for RAID-1/4/5/6/10 when the remaining members can still serve
+//! or reconstruct the data.
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
@@ -190,7 +192,7 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
     if component_sectors == 0 {
         return Err(Error::invalid("md: member has zero usable size"));
     }
-    validate_level(level, raid_disks, chunk_sectors)?;
+    validate_level(level, raid_disks, chunk_sectors, layout)?;
 
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&buf[16..32]);
@@ -243,7 +245,7 @@ fn parse_v0(buf: &[u8], _offset: u64) -> Result<Superblock> {
             "md: 0.90 chunk size {chunk_bytes} is not a multiple of {SECTOR}"
         )));
     };
-    validate_level(level, raid_disks, chunk_sectors)?;
+    validate_level(level, raid_disks, chunk_sectors, layout)?;
 
     let this_disk = 3968usize;
     let state = le_u32(&buf[this_disk + 16..this_disk + 20]);
@@ -274,7 +276,7 @@ fn parse_v0(buf: &[u8], _offset: u64) -> Result<Superblock> {
     })
 }
 
-fn validate_level(level: i32, raid_disks: usize, chunk_sectors: u64) -> Result<()> {
+fn validate_level(level: i32, raid_disks: usize, chunk_sectors: u64, layout: u32) -> Result<()> {
     match level {
         -1 => {}
         0 | 4 | 5 | 6 => {
@@ -296,7 +298,28 @@ fn validate_level(level: i32, raid_disks: usize, chunk_sectors: u64) -> Result<(
             }
         }
         10 => {
-            return Err(Error::unsupported("md: RAID10 arrays are not supported"));
+            if chunk_sectors == 0 {
+                return Err(Error::invalid("md: RAID10 has zero chunk size"));
+            }
+            if layout >> 19 != 0 {
+                return Err(Error::unsupported(format!(
+                    "md: RAID10 layout {layout:#x} has unsupported high bits"
+                )));
+            }
+            let near = u64::from(layout & 0xff);
+            let far = u64::from((layout >> 8) & 0xff);
+            let far_sets = layout >> 17;
+            let copies = near.checked_mul(far).unwrap_or(0);
+            if near == 0 || far == 0 || copies < 2 || copies > raid_disks as u64 || raid_disks < 2 {
+                return Err(Error::invalid(format!(
+                    "md: invalid RAID10 layout {layout:#x} for {raid_disks} devices"
+                )));
+            }
+            if !matches!(far_sets, 0 | 2) {
+                return Err(Error::unsupported(format!(
+                    "md: RAID10 far-sets mode {far_sets} is not supported"
+                )));
+            }
         }
         other => {
             return Err(Error::unsupported(format!(
@@ -344,13 +367,25 @@ struct Member {
     component_sectors: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Raid10Geom {
+    near: u32,
+    far: u32,
+    far_offset: bool,
+    far_set_size: usize,
+    last_far_set_start: usize,
+    last_far_set_size: usize,
+    stride_sectors: u64,
+}
+
 /// An assembled Linux md array exposed as a [`BlockDevice`].
 pub struct MdDevice {
-    members: Vec<Member>,
+    members: Vec<Option<Member>>,
     level: i32,
     layout: u32,
     chunk_sectors: u64,
     raid_disks: usize,
+    raid10: Raid10Geom,
     size: u64,
     read_only: bool,
     io_lock: Mutex<()>,
@@ -392,7 +427,12 @@ impl MdDevice {
                 )));
             }
         }
-        validate_level(first.level, first.raid_disks, first.chunk_sectors)?;
+        validate_level(
+            first.level,
+            first.raid_disks,
+            first.chunk_sectors,
+            first.layout,
+        )?;
 
         let mut roles: Vec<Option<Member>> = vec![None; first.raid_disks];
         for (idx, sb) in infos {
@@ -414,28 +454,42 @@ impl MdDevice {
             .filter(|(_, m)| m.is_none())
             .map(|(r, _)| r.to_string())
             .collect();
-        if !missing.is_empty() {
+        let present = roles.iter().filter(|m| m.is_some()).count();
+        let max_missing = match first.level {
+            -1 | 0 => 0,
+            1 | 10 => first.raid_disks - 1,
+            4 | 5 => 1,
+            6 => 2,
+            _ => 0,
+        };
+        if present == 0 || missing.len() > max_missing {
             return Err(Error::invalid(format!(
-                "md: missing member role(s) {} (degraded assembly is not supported)",
-                missing.join(", ")
+                "md: missing member role(s) {} (RAID level {} cannot assemble with {} missing)",
+                missing.join(", "),
+                first.level,
+                missing.len()
             )));
         }
-        let members_by_role: Vec<Member> = roles.into_iter().map(|m| m.expect("checked")).collect();
 
         let component_sectors = if first.level == -1 {
-            0
-        } else if first.level == 1 {
-            members_by_role
+            roles
                 .iter()
+                .flatten()
+                .try_fold(0u64, |acc, m| acc.checked_add(m.component_sectors))
+                .ok_or_else(|| Error::invalid("md: linear array size overflows"))?
+        } else if first.level == 1 {
+            roles
+                .iter()
+                .flatten()
                 .map(|m| m.component_sectors)
                 .min()
                 .unwrap_or(0)
         } else {
-            let common = members_by_role[0].component_sectors;
-            if members_by_role
-                .iter()
-                .any(|m| m.component_sectors != common)
-            {
+            let mut sizes = roles.iter().flatten().map(|m| m.component_sectors);
+            let common = sizes
+                .next()
+                .ok_or_else(|| Error::invalid("md: array has no present members"))?;
+            if sizes.any(|size| size != common) {
                 return Err(Error::unsupported(format!(
                     "md: unequal member sizes are not supported for RAID level {}",
                     first.level
@@ -452,11 +506,57 @@ impl MdDevice {
             ));
         }
 
+        let raid10 = if first.level == 10 {
+            let near = u64::from(first.layout & 0xff);
+            let far = u64::from((first.layout >> 8) & 0xff);
+            let far_offset = first.layout & (1 << 16) != 0;
+            let far_sets = first.layout >> 17;
+            let far_set_size = match far_sets {
+                0 => first.raid_disks,
+                2 => usize::try_from(near * far)
+                    .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
+                _ => unreachable!("validated"),
+            };
+            if far_set_size == 0 || far_set_size > first.raid_disks {
+                return Err(Error::invalid("md: invalid RAID10 far-set geometry"));
+            }
+            let last_far_set_start = (first.raid_disks / far_set_size - 1) * far_set_size;
+            let last_far_set_size = far_set_size + (first.raid_disks % far_set_size);
+            let component_chunks = component_sectors / first.chunk_sectors;
+            let mut chunks = component_chunks / far;
+            chunks = chunks
+                .checked_mul(first.raid_disks as u64)
+                .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+            chunks /= near;
+            chunks = chunks
+                .checked_mul(near * far)
+                .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+            chunks = chunks
+                .checked_add(first.raid_disks as u64 - 1)
+                .ok_or_else(|| Error::invalid("md: array size overflows"))?
+                / first.raid_disks as u64;
+            let stride_sectors = if far_offset {
+                first.chunk_sectors
+            } else {
+                (chunks / far)
+                    .checked_mul(first.chunk_sectors)
+                    .ok_or_else(|| Error::invalid("md: RAID10 stride overflows"))?
+            };
+            Raid10Geom {
+                near: near as u32,
+                far: far as u32,
+                far_offset,
+                far_set_size,
+                last_far_set_start,
+                last_far_set_size,
+                stride_sectors,
+            }
+        } else {
+            Raid10Geom::default()
+        };
+
         let array_sectors = match first.level {
-            -1 => members_by_role
-                .iter()
-                .try_fold(0u64, |acc, m| acc.checked_add(m.component_sectors))
-                .ok_or_else(|| Error::invalid("md: linear array size overflows"))?,
+            -1 => component_sectors,
             0 => (first.raid_disks as u64)
                 .checked_mul(component_sectors)
                 .ok_or_else(|| Error::invalid("md: array size overflows"))?,
@@ -467,6 +567,19 @@ impl MdDevice {
             6 => ((first.raid_disks as u64) - 2)
                 .checked_mul(component_sectors)
                 .ok_or_else(|| Error::invalid("md: array size overflows"))?,
+            10 => {
+                let near = u64::from(first.layout & 0xff);
+                let far = u64::from((first.layout >> 8) & 0xff);
+                let chunks = component_sectors / first.chunk_sectors;
+                let array_chunks = chunks
+                    .checked_div(far)
+                    .and_then(|value| value.checked_mul(first.raid_disks as u64))
+                    .and_then(|value| value.checked_div(near))
+                    .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+                array_chunks
+                    .checked_mul(first.chunk_sectors)
+                    .ok_or_else(|| Error::invalid("md: array size overflows"))?
+            }
             _ => unreachable!(),
         };
         let size = array_sectors
@@ -475,21 +588,34 @@ impl MdDevice {
         if size == 0 {
             return Err(Error::invalid("md: array has zero size"));
         }
-        let read_only = members_by_role.iter().any(|m| m.dev.read_only());
+        let read_only = roles.iter().flatten().any(|member| member.dev.read_only());
         Ok(Self {
-            members: members_by_role,
+            members: roles,
             level: first.level,
             layout: first.layout,
             chunk_sectors: first.chunk_sectors,
             raid_disks: first.raid_disks,
+            raid10,
             size,
             read_only,
             io_lock: Mutex::new(()),
         })
     }
 
+    fn has_member(&self, role: usize) -> bool {
+        self.members
+            .get(role)
+            .and_then(|member| member.as_ref())
+            .is_some()
+    }
+
     fn member_offset(&self, role: usize, member_sector: u64) -> Result<u64> {
-        let base = self.members[role]
+        let member = self
+            .members
+            .get(role)
+            .and_then(|member| member.as_ref())
+            .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
+        let base = member
             .data_offset_sectors
             .checked_mul(SECTOR)
             .ok_or_else(|| Error::invalid("md: member data offset overflows"))?;
@@ -502,12 +628,22 @@ impl MdDevice {
 
     fn read_member(&self, role: usize, member_sector: u64, buf: &mut [u8; 512]) -> Result<()> {
         let off = self.member_offset(role, member_sector)?;
-        self.members[role].dev.read_at(off, buf)
+        let member = self
+            .members
+            .get(role)
+            .and_then(|member| member.as_ref())
+            .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
+        member.dev.read_at(off, buf)
     }
 
     fn write_member(&self, role: usize, member_sector: u64, buf: &[u8; 512]) -> Result<()> {
         let off = self.member_offset(role, member_sector)?;
-        self.members[role].dev.write_at(off, buf)
+        let member = self
+            .members
+            .get(role)
+            .and_then(|member| member.as_ref())
+            .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
+        member.dev.write_at(off, buf)
     }
 
     fn map_raid56(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
@@ -607,12 +743,198 @@ impl MdDevice {
         }
     }
 
+    fn raid56_map(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
+        if self.level == 4 {
+            let chunk = sector / self.chunk_sectors;
+            let within = sector % self.chunk_sectors;
+            let data_disks = (self.raid_disks - 1) as u64;
+            let role = (chunk % data_disks) as usize;
+            let stripe = chunk / data_disks;
+            Ok((
+                role,
+                self.raid_disks - 1,
+                0usize,
+                stripe * self.chunk_sectors + within,
+            ))
+        } else {
+            self.map_raid56(sector)
+        }
+    }
+
+    fn read_raid56_data(&self, sector: u64, out: &mut [u8; 512]) -> Result<()> {
+        let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(sector)?;
+        if self.has_member(dd_idx) {
+            return self.read_member(dd_idx, member_sector, out);
+        }
+        if self.level == 4 || self.level == 5 {
+            if !self.has_member(pd_idx) {
+                return Err(Error::invalid(
+                    "md: cannot reconstruct data with both the data disk and parity missing",
+                ));
+            }
+            let mut acc = [0u8; 512];
+            self.read_member(pd_idx, member_sector, &mut acc)?;
+            for role in 0..self.raid_disks {
+                if role == pd_idx || role == dd_idx {
+                    continue;
+                }
+                if !self.has_member(role) {
+                    return Err(Error::invalid(format!(
+                        "md: cannot reconstruct data with member role {role} missing"
+                    )));
+                }
+                let mut buf = [0u8; 512];
+                self.read_member(role, member_sector, &mut buf)?;
+                for i in 0..512 {
+                    acc[i] ^= buf[i];
+                }
+            }
+            *out = acc;
+            return Ok(());
+        }
+
+        let mut missing_data = Vec::new();
+        let mut p_avail = [0u8; 512];
+        let mut q_avail = [0u8; 512];
+        for role in 0..self.raid_disks {
+            if role == pd_idx || role == qd_idx {
+                continue;
+            }
+            if !self.has_member(role) {
+                missing_data.push(role);
+                continue;
+            }
+            let mut buf = [0u8; 512];
+            self.read_member(role, member_sector, &mut buf)?;
+            let coeff = self.raid6_coeff(role, pd_idx, qd_idx);
+            for i in 0..512 {
+                p_avail[i] ^= buf[i];
+                q_avail[i] ^= gf_mul(buf[i], coeff);
+            }
+        }
+        match missing_data.len() {
+            1 => {
+                let missing = missing_data[0];
+                if self.has_member(pd_idx) {
+                    let mut p = [0u8; 512];
+                    self.read_member(pd_idx, member_sector, &mut p)?;
+                    for i in 0..512 {
+                        out[i] = p[i] ^ p_avail[i];
+                    }
+                    Ok(())
+                } else if self.has_member(qd_idx) {
+                    let mut q = [0u8; 512];
+                    self.read_member(qd_idx, member_sector, &mut q)?;
+                    let coeff = self.raid6_coeff(missing, pd_idx, qd_idx);
+                    let inv = gf_inv(coeff)?;
+                    for i in 0..512 {
+                        out[i] = gf_mul(q[i] ^ q_avail[i], inv);
+                    }
+                    Ok(())
+                } else {
+                    Err(Error::invalid(
+                        "md: cannot reconstruct RAID6 data without either parity disk",
+                    ))
+                }
+            }
+            2 => {
+                if !self.has_member(pd_idx) || !self.has_member(qd_idx) {
+                    return Err(Error::invalid(
+                        "md: cannot reconstruct two missing RAID6 data disks without both parities",
+                    ));
+                }
+                let a = missing_data[0];
+                let b = missing_data[1];
+                let ca = self.raid6_coeff(a, pd_idx, qd_idx);
+                let cb = self.raid6_coeff(b, pd_idx, qd_idx);
+                let denom = ca ^ cb;
+                if denom == 0 {
+                    return Err(Error::invalid("md: degenerate RAID6 reconstruction"));
+                }
+                let inv = gf_inv(denom)?;
+                let mut p = [0u8; 512];
+                let mut q = [0u8; 512];
+                self.read_member(pd_idx, member_sector, &mut p)?;
+                self.read_member(qd_idx, member_sector, &mut q)?;
+                let mut da = [0u8; 512];
+                let mut db = [0u8; 512];
+                for i in 0..512 {
+                    let pp = p[i] ^ p_avail[i];
+                    let qq = q[i] ^ q_avail[i];
+                    da[i] = gf_mul(qq ^ gf_mul(cb, pp), inv);
+                    db[i] = pp ^ da[i];
+                }
+                *out = if dd_idx == a { da } else { db };
+                Ok(())
+            }
+            _ => Err(Error::invalid(
+                "md: too many missing RAID6 data disks for this stripe",
+            )),
+        }
+    }
+
+    fn raid10_each_copy<F>(&self, sector: u64, mut f: F) -> Result<()>
+    where
+        F: FnMut(usize, u64) -> Result<()>,
+    {
+        let geom = &self.raid10;
+        let near = u64::from(geom.near);
+        let far = geom.far as usize;
+        let chunk = sector / self.chunk_sectors;
+        let within = sector % self.chunk_sectors;
+        let expanded = chunk
+            .checked_mul(near)
+            .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
+        let mut stripe = expanded / self.raid_disks as u64;
+        let mut dev = (expanded % self.raid_disks as u64) as usize;
+        if geom.far_offset {
+            stripe = stripe
+                .checked_mul(far as u64)
+                .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
+        }
+        let mut member_sector = stripe
+            .checked_mul(self.chunk_sectors)
+            .and_then(|value| value.checked_add(within))
+            .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
+        for _ in 0..geom.near {
+            let mut d = dev;
+            let mut s = member_sector;
+            f(d, s)?;
+            for _ in 1..far {
+                let set = d / geom.far_set_size;
+                d += near as usize;
+                if !self.raid_disks.is_multiple_of(geom.far_set_size) && d > geom.last_far_set_start
+                {
+                    d -= geom.last_far_set_start;
+                    d %= geom.last_far_set_size;
+                    d += geom.last_far_set_start;
+                } else {
+                    d %= geom.far_set_size;
+                    d += geom.far_set_size * set;
+                }
+                s = s
+                    .checked_add(geom.stride_sectors)
+                    .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
+                f(d, s)?;
+            }
+            dev += 1;
+            if dev >= self.raid_disks {
+                dev = 0;
+                member_sector = member_sector
+                    .checked_add(self.chunk_sectors)
+                    .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
+            }
+        }
+        Ok(())
+    }
+
     fn read_sector(&self, sector: u64, out: &mut [u8; 512]) -> Result<()> {
         match self.level {
             -1 => {
                 let mut start = 0u64;
-                for (role, m) in self.members.iter().enumerate() {
-                    let end = start + m.component_sectors;
+                for (role, member) in self.members.iter().enumerate() {
+                    let Some(member) = member else { continue };
+                    let end = start + member.component_sectors;
                     if sector < end {
                         return self.read_member(role, sector - start, out);
                     }
@@ -630,6 +952,9 @@ impl MdDevice {
             1 => {
                 let mut last_err = None;
                 for role in 0..self.raid_disks {
+                    if !self.has_member(role) {
+                        continue;
+                    }
                     match self.read_member(role, sector, out) {
                         Ok(()) => return Ok(()),
                         Err(e) => last_err = Some(e),
@@ -637,17 +962,26 @@ impl MdDevice {
                 }
                 Err(last_err.unwrap_or_else(|| Error::invalid("md: no readable mirror member")))
             }
-            4 => {
-                let chunk = sector / self.chunk_sectors;
-                let within = sector % self.chunk_sectors;
-                let data_disks = (self.raid_disks - 1) as u64;
-                let role = (chunk % data_disks) as usize;
-                let stripe = chunk / data_disks;
-                self.read_member(role, stripe * self.chunk_sectors + within, out)
-            }
-            5 | 6 => {
-                let (dd_idx, _, _, member_sector) = self.map_raid56(sector)?;
-                self.read_member(dd_idx, member_sector, out)
+            4..=6 => self.read_raid56_data(sector, out),
+            10 => {
+                let mut ok = false;
+                let mut last_err = None;
+                self.raid10_each_copy(sector, |role, member_sector| {
+                    if !ok && self.has_member(role) {
+                        match self.read_member(role, member_sector, out) {
+                            Ok(()) => ok = true,
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    Ok(())
+                })?;
+                if ok {
+                    Ok(())
+                } else {
+                    Err(last_err.unwrap_or_else(|| {
+                        Error::invalid("md: no readable RAID10 copy for sector")
+                    }))
+                }
             }
             _ => unreachable!(),
         }
@@ -679,8 +1013,9 @@ impl MdDevice {
         match self.level {
             -1 => {
                 let mut start = 0u64;
-                for (role, m) in self.members.iter().enumerate() {
-                    let end = start + m.component_sectors;
+                for (role, member) in self.members.iter().enumerate() {
+                    let Some(member) = member else { continue };
+                    let end = start + member.component_sectors;
                     if sector < end {
                         return self.write_member(role, sector - start, data);
                     }
@@ -696,43 +1031,44 @@ impl MdDevice {
                 self.write_member(role, member_sector, data)
             }
             1 => {
+                let mut wrote = false;
                 for role in 0..self.raid_disks {
+                    if !self.has_member(role) {
+                        continue;
+                    }
                     self.write_member(role, sector, data)?;
+                    wrote = true;
                 }
-                Ok(())
+                if wrote {
+                    Ok(())
+                } else {
+                    Err(Error::invalid("md: no writable mirror member"))
+                }
             }
             4..=6 => {
-                let (dd_idx, pd_idx, qd_idx, member_sector) = if self.level == 4 {
-                    let chunk = sector / self.chunk_sectors;
-                    let within = sector % self.chunk_sectors;
-                    let data_disks = (self.raid_disks - 1) as u64;
-                    let role = (chunk % data_disks) as usize;
-                    let stripe = chunk / data_disks;
-                    (
-                        role,
-                        self.raid_disks - 1,
-                        0usize,
-                        stripe * self.chunk_sectors + within,
-                    )
-                } else {
-                    self.map_raid56(sector)?
-                };
+                let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(sector)?;
                 let mut old = [0u8; 512];
-                self.read_member(dd_idx, member_sector, &mut old)?;
+                if self.has_member(dd_idx) {
+                    self.read_member(dd_idx, member_sector, &mut old)?;
+                } else {
+                    self.read_raid56_data(sector, &mut old)?;
+                }
                 let mut delta = [0u8; 512];
                 for i in 0..512 {
                     delta[i] = old[i] ^ data[i];
                 }
-                self.write_member(dd_idx, member_sector, data)?;
-
-                let mut p = [0u8; 512];
-                self.read_member(pd_idx, member_sector, &mut p)?;
-                for i in 0..512 {
-                    p[i] ^= delta[i];
+                if self.has_member(dd_idx) {
+                    self.write_member(dd_idx, member_sector, data)?;
                 }
-                self.write_member(pd_idx, member_sector, &p)?;
-
-                if self.level == 6 {
+                if self.has_member(pd_idx) {
+                    let mut p = [0u8; 512];
+                    self.read_member(pd_idx, member_sector, &mut p)?;
+                    for i in 0..512 {
+                        p[i] ^= delta[i];
+                    }
+                    self.write_member(pd_idx, member_sector, &p)?;
+                }
+                if self.level == 6 && self.has_member(qd_idx) {
                     let coeff = self.raid6_coeff(dd_idx, pd_idx, qd_idx);
                     let mut q = [0u8; 512];
                     self.read_member(qd_idx, member_sector, &mut q)?;
@@ -743,9 +1079,41 @@ impl MdDevice {
                 }
                 Ok(())
             }
+            10 => {
+                let mut wrote = false;
+                self.raid10_each_copy(sector, |role, member_sector| {
+                    if self.has_member(role) {
+                        self.write_member(role, member_sector, data)?;
+                        wrote = true;
+                    }
+                    Ok(())
+                })?;
+                if wrote {
+                    Ok(())
+                } else {
+                    Err(Error::invalid("md: no writable RAID10 copy for sector"))
+                }
+            }
             _ => unreachable!(),
         }
     }
+}
+
+fn gf_inv(a: u8) -> Result<u8> {
+    if a == 0 {
+        return Err(Error::invalid("md: division by zero in GF(2^8)"));
+    }
+    let mut base = a;
+    let mut exp = 254u8;
+    let mut result = 1u8;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        exp >>= 1;
+    }
+    Ok(result)
 }
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -827,8 +1195,8 @@ impl BlockDevice for MdDevice {
 
     fn flush(&self) -> Result<()> {
         let _guard = self.io_lock.lock().expect("md lock poisoned");
-        for m in &self.members {
-            m.dev.flush()?;
+        for member in self.members.iter().flatten() {
+            member.dev.flush()?;
         }
         Ok(())
     }

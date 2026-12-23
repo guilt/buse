@@ -4,6 +4,34 @@ All notable changes to `buse` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-23
+
+### Added
+- Linux md RAID-10 arrays (near, far and offset layouts) and degraded
+  assembly for RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10: missing members
+  are reconstructed from mirrors/parity on reads, and degraded writes update
+  the surviving copies and parity. Linear and RAID-0 still require every
+  member; reshape/journal/cluster metadata and RAID-10 far-sets mode 1 remain
+  rejected.
+- Linux LVM2 mirrored logical volumes (`type = "mirror"`): maps mirror
+  images (`_mimage_*` linear/striped sub-LVs) with read failover across images
+  and writes to every image; native mirror PV fixtures included. Thin,
+  snapshot and RAID LVs remain rejected.
+- Native md RAID-10 canary fixtures generated with `mdadm` in a Linux guest
+  (`tests/fixtures/md/r10-*.img`), covering near, far and offset layouts with
+  full and degraded assembly.
+- VeraCrypt standard-volume unlocker (`veracrypt:"KEY-SPEC":(image)`, alias
+  `truecrypt`): PBKDF2-HMAC-SHA512/SHA256 (PIM 0) and single 256-bit XTS
+  ciphers (AES, Serpent, Twofish, Camellia, Kuznyechik), with read/write
+  support and a native cryptsetup-validated fixture. Hidden/system volumes,
+  keyfiles, nonzero PIM, Argon2id and cascades are rejected clearly.
+
+### Changed
+- Scope clarification: filesystem parsing, mounting, and filesystem-level
+  encryption (including APFS-native encryption and FileVault on APFS) are
+  explicitly out of scope; buse remains a block/volume layer and relies on the
+  OS to mount filesystems.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
@@ -151,7 +179,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/guilt/buse/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/guilt/buse/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/guilt/buse/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/guilt/buse/compare/v0.4.0...v0.5.0

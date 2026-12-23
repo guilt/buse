@@ -288,6 +288,7 @@ pub enum DriverKind {
     Luks,
     BitLocker,
     FileVault,
+    VeraCrypt,
     Gpt,
     Mbr,
     Apm,
@@ -316,6 +317,7 @@ impl DriverKind {
             DriverKind::Luks => "luks",
             DriverKind::BitLocker => "bitlocker",
             DriverKind::FileVault => "filevault",
+            DriverKind::VeraCrypt => "veracrypt",
             DriverKind::Gpt => "gpt",
             DriverKind::Mbr => "mbr",
             DriverKind::Apm => "apm",
@@ -344,6 +346,7 @@ impl DriverKind {
             "luks" => Some(DriverKind::Luks),
             "bitlocker" => Some(DriverKind::BitLocker),
             "filevault" | "corestorage" => Some(DriverKind::FileVault),
+            "veracrypt" | "truecrypt" => Some(DriverKind::VeraCrypt),
             "gpt" => Some(DriverKind::Gpt),
             "mbr" | "msdos" => Some(DriverKind::Mbr),
             "apm" => Some(DriverKind::Apm),
@@ -384,7 +387,10 @@ impl DriverKind {
         self == DriverKind::Enc
             || matches!(
                 self,
-                DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault
+                DriverKind::Luks
+                    | DriverKind::BitLocker
+                    | DriverKind::FileVault
+                    | DriverKind::VeraCrypt
             )
             || self.is_partition_scheme()
             || self.is_image_format()
@@ -393,7 +399,10 @@ impl DriverKind {
     fn is_keyed_volume(self) -> bool {
         matches!(
             self,
-            DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault
+            DriverKind::Luks
+                | DriverKind::BitLocker
+                | DriverKind::FileVault
+                | DriverKind::VeraCrypt
         )
     }
 }
@@ -504,7 +513,10 @@ impl BackendSpec {
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Enc => unreachable!("checked above"),
                     #[cfg(feature = "crypto")]
-                    DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault => {
+                    DriverKind::Luks
+                    | DriverKind::BitLocker
+                    | DriverKind::FileVault
+                    | DriverKind::VeraCrypt => {
                         let key = zeroize::Zeroizing::new(
                             d.key
                                 .as_ref()
@@ -525,11 +537,17 @@ impl BackendSpec {
                             DriverKind::FileVault => {
                                 volumes::open_filevault(member, &key, read_only)?
                             }
+                            DriverKind::VeraCrypt => {
+                                volumes::open_veracrypt(member, &key, read_only)?
+                            }
                             _ => unreachable!(),
                         }
                     }
                     #[cfg(not(feature = "crypto"))]
-                    DriverKind::Luks | DriverKind::BitLocker | DriverKind::FileVault => {
+                    DriverKind::Luks
+                    | DriverKind::BitLocker
+                    | DriverKind::FileVault
+                    | DriverKind::VeraCrypt => {
                         unreachable!("checked above")
                     }
                     DriverKind::Gpt

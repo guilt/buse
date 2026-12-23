@@ -4,7 +4,7 @@
 //! [`BlockDevice`]s: partition slices (GPT, MBR with extended/logical
 //! partitions, Apple Partition Map, BSD disklabel, Sun VTOC), Linux LVM2
 //! linear logical volumes, Linux md RAID arrays, and decrypted LUKS /
-//! BitLocker / Apple CoreStorage (FileVault 2) volumes.
+//! BitLocker / Apple CoreStorage (FileVault 2) / VeraCrypt volumes.
 
 mod apm;
 mod disklabel;
@@ -16,6 +16,8 @@ mod md;
 mod slice;
 #[cfg(feature = "crypto")]
 mod unlock;
+#[cfg(feature = "crypto")]
+mod veracrypt;
 mod vtoc;
 
 pub use lvm::LvmDevice;
@@ -226,6 +228,17 @@ pub fn open_filevault(
     read_only: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
     unlock::open_filevault(dev, key, read_only)
+}
+
+/// Unlock a standard VeraCrypt volume (PBKDF2 SHA-512/SHA-256, PIM 0,
+/// single 256-bit XTS cipher).
+#[cfg(feature = "crypto")]
+pub fn open_veracrypt(
+    dev: Arc<dyn BlockDevice>,
+    key: &[u8],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    veracrypt::open(dev, key, read_only)
 }
 
 pub(crate) fn le_u16(b: &[u8]) -> u16 {
