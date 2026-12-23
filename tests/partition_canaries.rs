@@ -344,6 +344,61 @@ fn canary_lvm_striped_lv() {
 }
 
 #[test]
+fn canary_lvm_thin_pool_and_snapshot() {
+    // Native LVM2 thin pool on two 8 MiB loop devices (1 MiB extents, 64 KiB
+    // thin chunks), a 2 MiB thin LV and a snapshot:
+    //   thinlv: chunk 0 = pat(3), chunk 1 unmapped, chunk 2 = pat(2)
+    //   snap:   chunk 0 = pat(1), chunk 1 = pat(4), chunk 2 = pat(2)
+    let pat = |seed: u64| -> Vec<u8> {
+        (0..65536usize)
+            .map(|i| ((i * 31 + seed as usize * 17 + (i >> 8) * 7) & 0xff) as u8)
+            .collect()
+    };
+    let a = mem(fixture_bytes("lvm-thin-a.pv"));
+    let b = mem(fixture_bytes("lvm-thin-b.pv"));
+    let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/thinlv").unwrap();
+    assert_eq!(lv.size(), 2 * 1024 * 1024);
+    assert!(lv.read_only());
+    let mut got = vec![0u8; lv.size() as usize];
+    lv.read_at(0, &mut got).unwrap();
+    assert_eq!(&got[..65536], pat(3).as_slice());
+    assert!(got[65536..2 * 65536].iter().all(|&b| b == 0));
+    assert_eq!(&got[2 * 65536..3 * 65536], pat(2).as_slice());
+    assert!(got[3 * 65536..].iter().all(|&b| b == 0));
+    // Partial read across a chunk boundary (mapped -> unmapped).
+    let mut cross = vec![0xAAu8; 32];
+    lv.read_at(65536 - 16, &mut cross).unwrap();
+    assert_eq!(&cross[..16], &pat(3)[65520..]);
+    assert!(cross[16..].iter().all(|&b| b == 0));
+    assert!(lv.write_at(0, b"x").is_err());
+
+    // Snapshot shares the unchanged blocks and has its own COW blocks.
+    let snap = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/snap").unwrap();
+    assert_eq!(snap.size(), 2 * 1024 * 1024);
+    assert!(snap.read_only());
+    let mut got = vec![0u8; snap.size() as usize];
+    snap.read_at(0, &mut got).unwrap();
+    assert_eq!(&got[..65536], pat(1).as_slice());
+    assert_eq!(&got[65536..2 * 65536], pat(4).as_slice());
+    assert_eq!(&got[2 * 65536..3 * 65536], pat(2).as_slice());
+    assert!(got[3 * 65536..].iter().all(|&b| b == 0));
+
+    // Backend spec selects among VGs/LVs and propagates read-only.
+    let pa = fixture("lvm-thin-a.pv");
+    let pb = fixture("lvm-thin-b.pv");
+    let spec = format!(
+        "lvm@vgthin2/snap:file:{},file:{}",
+        pa.display(),
+        pb.display()
+    );
+    let via_spec = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
+    assert!(via_spec.read_only());
+    let mut tag = vec![0u8; 65536];
+    via_spec.read_at(65536, &mut tag).unwrap();
+    assert_eq!(tag, pat(4));
+}
+
+#[test]
 fn canary_lvm_mirror_lv() {
     // Native LVM2 mirror LV created with `lvcreate --type mirror -m 1
     // --mirrorlog core` on two 8 MiB loop devices in a Linux guest. The two

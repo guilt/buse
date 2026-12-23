@@ -660,6 +660,45 @@ fn md_native_raid10_far_and_offset_fixtures() {
 }
 
 #[test]
+fn md_native_active_reshape_fixture() {
+    // Native mdadm RAID5 reshape from 3 to 4 disks (64K chunk, metadata 1.2)
+    // frozen mid-reshape at reshape_position=1920 sectors. The members were
+    // copied while the kernel had the array paused, so sectors before 1920 use
+    // the new 4-disk geometry and sectors from 1920 on use the old 3-disk
+    // geometry with the old data offset.
+    let members: Vec<Arc<dyn BlockDevice>> = (0..4)
+        .map(|i| fixture(&format!("reshape5-{i}.img")) as Arc<dyn BlockDevice>)
+        .collect();
+    let md = MdDevice::assemble(members).unwrap();
+    let size = 6 * 1024 * 1024u64;
+    assert_eq!(
+        md.size(),
+        size,
+        "capacity remains the old size while reshaping"
+    );
+    let block: Vec<u8> = (0..(1usize << 20))
+        .map(|i| ((i * 73 + (i >> 9) * 13 + 0x5a) & 0xff) as u8)
+        .collect();
+    let mut expected = vec![0u8; size as usize];
+    for (chunk, dst) in expected.chunks_mut(1 << 20).enumerate() {
+        let _ = chunk;
+        dst.copy_from_slice(&block);
+    }
+    let mut got = vec![0u8; size as usize];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected, "reshape maps both old and new geometry");
+
+    // Writes on each side of reshape_position must update the correct layout.
+    for at in [12345u64, 1920 * 512 + 777] {
+        let patch = pattern(at, 900);
+        md.write_at(at, &patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        md.read_at(at, &mut got).unwrap();
+        assert_eq!(got, patch, "write during reshape at offset {at}");
+    }
+}
+
+#[test]
 fn md_rejects_invalid_metadata_and_grammar() {
     // Grammar and canonical Display.
     let parsed = BackendSpec::parse("md:mem:64K,mem:64K").unwrap();

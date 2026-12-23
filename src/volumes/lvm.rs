@@ -6,13 +6,13 @@
 //! (`type = "mirror"` / `"raid1"` with linear/striped images) or RAID5/RAID6
 //! (`type = "raid5"` / `"raid6"`, using LVM's default left-symmetric and
 //! rotating-zero-restart layouts) logical volumes across one or more physical
-//! volumes. Thin and snapshot LVs are rejected with a clear unsupported
-//! error.
+//! volumes. Thin and snapshot LVs are mapped through the pool's dm-thin
+//! metadata (read-only; metadata updates are not performed).
 
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const LVM_LABEL: &[u8; 8] = b"LABELONE";
@@ -99,6 +99,12 @@ enum SegmentKind {
         /// One StripeSet per array member (the `rimage_*` data images).
         members: Vec<StripeSet>,
     },
+    Thin {
+        chunk_bytes: u64,
+        /// Virtual block number to pool data block number.
+        mappings: BTreeMap<u64, u64>,
+        data: Arc<dyn BlockDevice>,
+    },
 }
 
 struct Segment {
@@ -121,6 +127,40 @@ impl Segment {
                 Err(last_err.unwrap_or_else(|| Error::invalid("lvm: mirror has no readable image")))
             }
             SegmentKind::Raid56 { .. } => self.read_raid56(within, out),
+            SegmentKind::Thin {
+                chunk_bytes,
+                mappings,
+                data,
+            } => {
+                let mut pos = 0usize;
+                while pos < out.len() {
+                    let relative = within
+                        .checked_add(pos as u64)
+                        .ok_or_else(|| Error::invalid("lvm: thin logical offset overflows"))?;
+                    let chunk = relative / *chunk_bytes;
+                    let in_chunk = relative % *chunk_bytes;
+                    let n = ((*chunk_bytes - in_chunk).min((out.len() - pos) as u64)) as usize;
+                    if let Some(&block) = mappings.get(&chunk) {
+                        let phys = block
+                            .checked_mul(*chunk_bytes)
+                            .and_then(|base| base.checked_add(in_chunk))
+                            .ok_or_else(|| Error::invalid("lvm: thin data offset overflows"))?;
+                        let end = phys
+                            .checked_add(n as u64)
+                            .ok_or_else(|| Error::invalid("lvm: thin data range overflows"))?;
+                        if end > data.size() {
+                            return Err(Error::invalid(format!(
+                                "lvm: thin mapping data block {block} is outside the pool data LV"
+                            )));
+                        }
+                        data.read_at(phys, &mut out[pos..pos + n])?;
+                    } else {
+                        out[pos..pos + n].fill(0);
+                    }
+                    pos += n;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -145,7 +185,12 @@ impl Segment {
                 }
             }
             SegmentKind::Raid56 { .. } => self.write_raid56(within, buf),
+            SegmentKind::Thin { .. } => Err(Error::ReadOnly),
         }
+    }
+
+    fn requires_read_only(&self) -> bool {
+        matches!(self.kind, SegmentKind::Thin { .. })
     }
 
     fn raid56_map(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
@@ -306,6 +351,476 @@ impl Segment {
         }
         Ok(())
     }
+}
+
+const THIN_META_BLOCK: u64 = 4096;
+const THIN_SUPERBLOCK_XOR: u32 = 160_774;
+const THIN_NODE_XOR: u32 = 121_107;
+const THIN_MAGIC: u64 = 27_022_010;
+
+fn crc32c_raw(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    crc
+}
+
+fn thin_checksum(data: &[u8], salt: u32) -> bool {
+    data.len() >= 4 && (crc32c_raw(&data[4..]) ^ le_u32(&data[..4])) == salt
+}
+
+/// Walk a dm-persistent-data B-tree whose leaf values are little-endian u64
+/// (used for both the pool's device-root tree and a thin device's mapping
+/// tree, where mapping values pack data block and time in one u64).
+fn walk_thin_btree(
+    metadata: &dyn BlockDevice,
+    root: u64,
+    nr_blocks: u64,
+    out: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    let mut visited = HashSet::new();
+    let mut last_key: Option<u64> = None;
+    walk_thin_node(
+        metadata,
+        root,
+        nr_blocks,
+        &mut visited,
+        &mut last_key,
+        out,
+        0,
+    )
+}
+
+fn walk_thin_node(
+    metadata: &dyn BlockDevice,
+    loc: u64,
+    nr_blocks: u64,
+    visited: &mut HashSet<u64>,
+    last_key: &mut Option<u64>,
+    out: &mut Vec<(u64, u64)>,
+    depth: usize,
+) -> Result<()> {
+    if depth > 64 {
+        return Err(Error::invalid("lvm: thin metadata B-tree is too deep"));
+    }
+    if loc == 0 || loc >= nr_blocks {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata block {loc} is outside nr_metadata_blocks {nr_blocks}"
+        )));
+    }
+    if !visited.insert(loc) {
+        return Err(Error::invalid("lvm: thin metadata B-tree contains a cycle"));
+    }
+    let mut node = vec![0u8; THIN_META_BLOCK as usize];
+    metadata.read_at(
+        loc.checked_mul(THIN_META_BLOCK)
+            .ok_or_else(|| Error::invalid("lvm: thin metadata offset overflows"))?,
+        &mut node,
+    )?;
+    if !thin_checksum(&node, THIN_NODE_XOR) {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree block {loc} has a bad checksum"
+        )));
+    }
+    let flags = le_u32(&node[4..8]);
+    let is_leaf = match flags {
+        1 => false,
+        2 => true,
+        _ => {
+            return Err(Error::invalid(format!(
+                "lvm: thin metadata B-tree block {loc} has invalid flags {flags}"
+            )))
+        }
+    };
+    let block = le_u64(&node[8..16]);
+    if block != loc {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree block {loc} claims block number {block}"
+        )));
+    }
+    let nr_entries = le_u32(&node[16..20]) as usize;
+    let max_entries = le_u32(&node[20..24]) as usize;
+    let value_size = le_u32(&node[24..28]) as usize;
+    if max_entries == 0 || nr_entries > max_entries {
+        return Err(Error::invalid(
+            "lvm: thin metadata B-tree node has an invalid entry count",
+        ));
+    }
+    if value_size != 8 {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree node has unexpected value size {value_size}"
+        )));
+    }
+    let keys_end = 32usize
+        .checked_add(
+            max_entries
+                .checked_mul(8)
+                .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?,
+        )
+        .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?;
+    let values_end = keys_end
+        .checked_add(
+            nr_entries
+                .checked_mul(if is_leaf { value_size } else { 8 })
+                .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?,
+        )
+        .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?;
+    if values_end > node.len() {
+        return Err(Error::invalid(
+            "lvm: thin metadata B-tree node does not fit in a block",
+        ));
+    }
+    let mut keys = Vec::with_capacity(nr_entries);
+    for i in 0..nr_entries {
+        let key = le_u64(&node[32 + i * 8..40 + i * 8]);
+        if let Some(prev) = keys.last() {
+            if key <= *prev {
+                return Err(Error::invalid(
+                    "lvm: thin metadata B-tree keys are not strictly increasing",
+                ));
+            }
+        }
+        keys.push(key);
+    }
+    let mut values = Vec::with_capacity(nr_entries);
+    for i in 0..nr_entries {
+        let at = keys_end + i * 8;
+        values.push(le_u64(&node[at..at + 8]));
+    }
+    if is_leaf {
+        for (key, value) in keys.into_iter().zip(values) {
+            if let Some(prev) = *last_key {
+                if key <= prev {
+                    return Err(Error::invalid(
+                        "lvm: thin metadata B-tree leaf keys are out of order",
+                    ));
+                }
+            }
+            *last_key = Some(key);
+            out.push((key, value));
+        }
+    } else {
+        for value in values {
+            walk_thin_node(
+                metadata,
+                value,
+                nr_blocks,
+                visited,
+                last_key,
+                out,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct ThinPool {
+    metadata: Arc<dyn BlockDevice>,
+    data: Arc<dyn BlockDevice>,
+    chunk_bytes: u64,
+    data_chunks: u64,
+    nr_metadata_blocks: u64,
+    mapping_roots: BTreeMap<u64, u64>,
+}
+
+impl ThinPool {
+    fn open(metadata: Arc<dyn BlockDevice>, data: Arc<dyn BlockDevice>) -> Result<Self> {
+        let meta_bytes = metadata.size();
+        let meta_blocks = meta_bytes / THIN_META_BLOCK;
+        if meta_blocks == 0 || meta_bytes < THIN_META_BLOCK {
+            return Err(Error::invalid(
+                "lvm: thin pool metadata device is too small",
+            ));
+        }
+        let mut sb = vec![0u8; THIN_META_BLOCK as usize];
+        metadata.read_at(0, &mut sb)?;
+        if le_u64(&sb[32..40]) != THIN_MAGIC {
+            return Err(Error::invalid("lvm: thin pool metadata has bad magic"));
+        }
+        if !thin_checksum(&sb, THIN_SUPERBLOCK_XOR) {
+            return Err(Error::invalid(
+                "lvm: thin pool metadata superblock has a bad checksum",
+            ));
+        }
+        if le_u64(&sb[8..16]) != 0 {
+            return Err(Error::invalid(
+                "lvm: thin pool metadata superblock is not block zero",
+            ));
+        }
+        let flags = le_u32(&sb[4..8]);
+        if flags & 1 != 0 {
+            return Err(Error::unsupported(
+                "lvm: thin pool metadata is marked NEEDS_CHECK",
+            ));
+        }
+        let version = le_u32(&sb[40..44]);
+        if !(1..=2).contains(&version) {
+            return Err(Error::unsupported(format!(
+                "lvm: unsupported thin pool metadata version {version}"
+            )));
+        }
+        let mapping_root = le_u64(&sb[320..328]);
+        let block_size = le_u32(&sb[336..340]);
+        let metadata_block_size = le_u32(&sb[340..344]);
+        let nr_metadata_blocks = le_u64(&sb[344..352]);
+        let chunk_bytes = u64::from(block_size)
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| Error::invalid("lvm: thin pool block size overflows"))?;
+        if chunk_bytes == 0 || !chunk_bytes.is_power_of_two() {
+            return Err(Error::invalid(format!(
+                "lvm: invalid thin pool block size {block_size} sectors"
+            )));
+        }
+        if metadata_block_size != (THIN_META_BLOCK / SECTOR_SIZE) as u32 {
+            return Err(Error::invalid(format!(
+                "lvm: unsupported thin metadata block size {metadata_block_size} sectors"
+            )));
+        }
+        if nr_metadata_blocks == 0 || nr_metadata_blocks > meta_blocks {
+            return Err(Error::invalid(format!(
+                "lvm: thin metadata nr_metadata_blocks {nr_metadata_blocks} exceeds device blocks {meta_blocks}"
+            )));
+        }
+        let data_size = data.size();
+        if data_size == 0 || !data_size.is_multiple_of(chunk_bytes) {
+            return Err(Error::invalid(
+                "lvm: thin pool data device size is not a multiple of its chunk size",
+            ));
+        }
+        let data_chunks = data_size / chunk_bytes;
+        let mut roots_entries = Vec::new();
+        walk_thin_btree(
+            &*metadata,
+            mapping_root,
+            nr_metadata_blocks,
+            &mut roots_entries,
+        )?;
+        if roots_entries.is_empty() {
+            return Err(Error::invalid(
+                "lvm: thin pool metadata has no thin devices",
+            ));
+        }
+        let mut mapping_roots = BTreeMap::new();
+        for (dev_id, root) in roots_entries {
+            if root == 0 || root >= nr_metadata_blocks {
+                return Err(Error::invalid(format!(
+                    "lvm: thin device {dev_id} mapping root {root} is outside the metadata device"
+                )));
+            }
+            if mapping_roots.insert(dev_id, root).is_some() {
+                return Err(Error::invalid(format!(
+                    "lvm: duplicate thin device id {dev_id}"
+                )));
+            }
+        }
+        Ok(Self {
+            metadata,
+            data,
+            chunk_bytes,
+            data_chunks,
+            nr_metadata_blocks,
+            mapping_roots,
+        })
+    }
+
+    fn mappings_for(&self, dev_id: u64) -> Result<BTreeMap<u64, u64>> {
+        let root = *self.mapping_roots.get(&dev_id).ok_or_else(|| {
+            Error::invalid(format!(
+                "lvm: thin device id {dev_id} is not in the pool metadata"
+            ))
+        })?;
+        let mut entries = Vec::new();
+        walk_thin_btree(&*self.metadata, root, self.nr_metadata_blocks, &mut entries)?;
+        let mut mappings = BTreeMap::new();
+        for (virtual_block, packed) in entries {
+            let data_block = packed >> 24;
+            if data_block >= self.data_chunks {
+                return Err(Error::invalid(format!(
+                    "lvm: thin mapping for virtual block {virtual_block} points to data block {data_block} outside the pool ({})",
+                    self.data_chunks
+                )));
+            }
+            if mappings.insert(virtual_block, data_block).is_some() {
+                return Err(Error::invalid(format!(
+                    "lvm: duplicate thin mapping for virtual block {virtual_block}"
+                )));
+            }
+        }
+        Ok(mappings)
+    }
+}
+
+struct SegmentDevice {
+    segments: Vec<Segment>,
+    size: u64,
+}
+
+impl SegmentDevice {
+    fn new(mut segments: Vec<Segment>) -> Result<Self> {
+        if segments.is_empty() {
+            return Err(Error::invalid("lvm: hidden logical volume has no segments"));
+        }
+        segments.sort_by_key(|segment| segment.start);
+        let mut size = 0u64;
+        for segment in &segments {
+            if segment.start != size {
+                return Err(Error::invalid(
+                    "lvm: hidden logical volume segments are not contiguous",
+                ));
+            }
+            size = size
+                .checked_add(segment.len)
+                .ok_or_else(|| Error::invalid("lvm: hidden logical volume size overflows"))?;
+        }
+        if size == 0 {
+            return Err(Error::invalid("lvm: hidden logical volume has zero size"));
+        }
+        Ok(Self { segments, size })
+    }
+
+    fn segment_at(&self, offset: u64) -> Result<(&Segment, u64)> {
+        let segment = self
+            .segments
+            .iter()
+            .find(|segment| offset >= segment.start && offset < segment.start + segment.len)
+            .ok_or_else(|| Error::invalid(format!("lvm: offset {offset} is outside hidden LV")))?;
+        Ok((segment, offset - segment.start))
+    }
+}
+
+impl BlockDevice for SegmentDevice {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn block_size(&self) -> u32 {
+        SECTOR_SIZE as u32
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(self.size, offset, buf.len() as u64)?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let (segment, within) = self.segment_at(offset + done as u64)?;
+            let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
+            segment.read_within(within, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn build_thin_pool(
+    pool_name: &str,
+    vg_entries: &[(String, Value)],
+    extent_bytes: u64,
+    pv_map: &HashMap<String, PvEntry>,
+    pv_devices: &HashMap<String, Arc<dyn BlockDevice>>,
+    thin_pools: &mut HashMap<String, Arc<ThinPool>>,
+    depth: usize,
+) -> Result<Arc<ThinPool>> {
+    if let Some(pool) = thin_pools.get(pool_name) {
+        return Ok(Arc::clone(pool));
+    }
+    let pool_entries = lv_block(vg_entries, pool_name).ok_or_else(|| {
+        Error::invalid(format!(
+            "lvm: thin volume references unknown pool LV '{pool_name}'"
+        ))
+    })?;
+    let mut found: Option<(&str, &str, Option<u64>)> = None;
+    for (key, value) in pool_entries {
+        if !key.starts_with("segment") {
+            continue;
+        }
+        let Value::Block(seg) = value else { continue };
+        if scalar(seg, "type") != Some("thin-pool") {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Error::unsupported(
+                "lvm: thin pools with multiple segments are not supported",
+            ));
+        }
+        let metadata_lv = scalar(seg, "metadata")
+            .ok_or_else(|| Error::invalid("lvm: thin-pool segment has no metadata LV"))?;
+        let data_lv = scalar(seg, "pool")
+            .ok_or_else(|| Error::invalid("lvm: thin-pool segment has no data LV"))?;
+        let chunk_size = scalar(seg, "chunk_size")
+            .map(|value| {
+                value.parse::<u64>().map_err(|_| {
+                    Error::invalid(format!("lvm: invalid thin-pool chunk_size '{value}'"))
+                })
+            })
+            .transpose()?;
+        found = Some((metadata_lv, data_lv, chunk_size));
+    }
+    let (metadata_lv, data_lv, chunk_size) = found.ok_or_else(|| {
+        Error::invalid(format!(
+            "lvm: logical volume '{pool_name}' is not a thin-pool"
+        ))
+    })?;
+    let metadata_entries = lv_block(vg_entries, metadata_lv).ok_or_else(|| {
+        Error::invalid(format!(
+            "lvm: thin-pool references unknown metadata LV '{metadata_lv}'"
+        ))
+    })?;
+    let data_entries = lv_block(vg_entries, data_lv).ok_or_else(|| {
+        Error::invalid(format!(
+            "lvm: thin-pool references unknown data LV '{data_lv}'"
+        ))
+    })?;
+    let meta_segments = parse_lv_segments(
+        metadata_entries,
+        vg_entries,
+        extent_bytes,
+        pv_map,
+        pv_devices,
+        thin_pools,
+        depth + 1,
+    )?;
+    let data_segments = parse_lv_segments(
+        data_entries,
+        vg_entries,
+        extent_bytes,
+        pv_map,
+        pv_devices,
+        thin_pools,
+        depth + 1,
+    )?;
+    let metadata_dev: Arc<dyn BlockDevice> = Arc::new(SegmentDevice::new(meta_segments)?);
+    let data_dev: Arc<dyn BlockDevice> = Arc::new(SegmentDevice::new(data_segments)?);
+    let pool = Arc::new(ThinPool::open(metadata_dev, data_dev)?);
+    if let Some(chunk_size) = chunk_size {
+        let expected = chunk_size
+            .checked_mul(SECTOR_SIZE)
+            .ok_or_else(|| Error::invalid("lvm: thin-pool chunk_size overflows"))?;
+        if expected != pool.chunk_bytes {
+            return Err(Error::invalid(format!(
+                "lvm: thin-pool chunk_size {chunk_size} sectors does not match metadata block size {} sectors",
+                pool.chunk_bytes / SECTOR_SIZE
+            )));
+        }
+    }
+    thin_pools.insert(pool_name.to_owned(), Arc::clone(&pool));
+    Ok(pool)
 }
 
 fn gf_pow_two(exponent: usize) -> u8 {
@@ -845,12 +1360,14 @@ fn parse_stripe_set(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_lv_segments(
     lv_entries: &[(String, Value)],
     vg_entries: &[(String, Value)],
     extent_bytes: u64,
     pv_map: &HashMap<String, PvEntry>,
     pv_devices: &HashMap<String, Arc<dyn BlockDevice>>,
+    thin_pools: &mut HashMap<String, Arc<ThinPool>>,
     depth: usize,
 ) -> Result<Vec<Segment>> {
     if depth > 4 {
@@ -949,6 +1466,7 @@ fn parse_lv_segments(
                         extent_bytes,
                         pv_map,
                         pv_devices,
+                        thin_pools,
                         depth + 1,
                     )?;
                     if sub_segments.len() != 1 {
@@ -1035,6 +1553,7 @@ fn parse_lv_segments(
                         extent_bytes,
                         pv_map,
                         pv_devices,
+                        thin_pools,
                         depth + 1,
                     )?;
                     if sub_segments.len() != 1 {
@@ -1078,9 +1597,38 @@ fn parse_lv_segments(
                     },
                 });
             }
+            "thin" => {
+                let pool_name = scalar(seg, "thin_pool")
+                    .ok_or_else(|| Error::invalid("lvm: thin segment has no thin_pool"))?;
+                let device_id = parse_u64(seg, "device_id")?;
+                let pool = build_thin_pool(
+                    pool_name,
+                    vg_entries,
+                    extent_bytes,
+                    pv_map,
+                    pv_devices,
+                    thin_pools,
+                    depth,
+                )?;
+                let mappings = pool.mappings_for(device_id)?;
+                segments.push(Segment {
+                    start,
+                    len,
+                    kind: SegmentKind::Thin {
+                        chunk_bytes: pool.chunk_bytes,
+                        mappings,
+                        data: Arc::clone(&pool.data),
+                    },
+                });
+            }
+            "thin-pool" => {
+                return Err(Error::unsupported(
+                    "lvm: a thin-pool LV cannot be opened directly; select a thin logical volume",
+                ));
+            }
             other => {
                 return Err(Error::unsupported(format!(
-                    "lvm: unsupported segment type '{other}' (only linear, striped, mirror, raid1 and raid5/raid6 LVs are supported)"
+                    "lvm: unsupported segment type '{other}' (only linear, striped, mirror, raid1, raid5/raid6 and thin LVs are supported)"
                 )));
             }
         }
@@ -1214,12 +1762,14 @@ impl LvmDevice {
             ))
         })?;
 
+        let mut thin_pools = HashMap::new();
         let mut segments = parse_lv_segments(
             lv_entries,
             vg_entries,
             extent_bytes,
             &pv_map,
             &pv_devices,
+            &mut thin_pools,
             0,
         )?;
         if segments.is_empty() {
@@ -1242,7 +1792,8 @@ impl LvmDevice {
         if size == 0 {
             return Err(Error::invalid("lvm: logical volume has zero size"));
         }
-        let read_only = members.iter().any(|member| member.read_only());
+        let read_only = members.iter().any(|member| member.read_only())
+            || segments.iter().any(|segment| segment.requires_read_only());
         Ok(Self {
             segments,
             members,

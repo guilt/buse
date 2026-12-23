@@ -80,6 +80,29 @@ pub fn digest_into(hash: Hash, data: &[u8], out: &mut [u8]) {
     }
 }
 
+/// HMAC of the concatenation of `parts` under `key`, into `out` (at most the
+/// hash's output size is written).
+pub fn hmac_into(hash: Hash, key: &[u8], parts: &[&[u8]], out: &mut [u8]) {
+    use hmac::{Hmac, Mac};
+    fn run<H: Mac + hmac::digest::KeyInit>(key: &[u8], parts: &[&[u8]], out: &mut [u8]) {
+        let Ok(mut mac) = <H as hmac::digest::KeyInit>::new_from_slice(key) else {
+            return;
+        };
+        for part in parts {
+            Mac::update(&mut mac, part);
+        }
+        let tag = mac.finalize().into_bytes();
+        for (dst, src) in out.iter_mut().zip(tag.iter()) {
+            *dst = *src;
+        }
+    }
+    match hash {
+        Hash::Sha1 => run::<Hmac<Sha1>>(key, parts, out),
+        Hash::Sha256 => run::<Hmac<Sha256>>(key, parts, out),
+        Hash::Sha512 => run::<Hmac<Sha512>>(key, parts, out),
+    }
+}
+
 /// PBKDF2-HMAC of `password` and `salt` with `iterations` rounds into `out`.
 ///
 /// The caller has already checked `iterations` against its limit; zero is

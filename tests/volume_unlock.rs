@@ -93,6 +93,152 @@ fn luks1_and_luks2_unlock_read_write_and_errors() {
     std::env::remove_var(&env_name);
 }
 
+fn integrity_pattern() -> Vec<u8> {
+    (0..65536usize)
+        .map(|i| ((i * 73 + (i >> 8) * 19 + 0x5a) & 0xff) as u8)
+        .collect()
+}
+
+#[test]
+fn luks2_integrity_hmac_gcm_read_write_and_tamper() {
+    let pat = integrity_pattern();
+    for (name, size, tag_flip) in [
+        ("luks2-integrity-hmac.img", 5616u64 * 512, 0x122000usize),
+        ("luks2-integrity-gcm.img", 5648u64 * 512, 0x122000usize),
+    ] {
+        let spec = fixture_spec("luks", "utf8:luks-TEST", name);
+        let parsed = BackendSpec::parse(&spec).unwrap();
+        let ro = parsed.open(true).unwrap();
+        assert!(ro.read_only());
+        assert_eq!(ro.size(), size, "{name}: payload size");
+        assert_eq!(ro.block_size(), 4096);
+
+        let mut start = vec![0u8; pat.len()];
+        ro.read_at(0, &mut start).unwrap();
+        assert_eq!(start, pat, "{name}: first pattern block");
+        let mut end = vec![0u8; pat.len()];
+        ro.read_at(size - 65536, &mut end).unwrap();
+        let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+        assert_eq!(end, inverted, "{name}: last pattern block");
+
+        // Partial-sector write on an in-memory copy; reopening read-only must
+        // see the updated plaintext with a valid regenerated tag.
+        let member = fixture(name);
+        let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+        assert!(!rw.read_only());
+        let patch = b"integrity sector update";
+        let at = 4096 + 37;
+        rw.write_at(at, patch).unwrap();
+        let mut got = vec![0u8; patch.len()];
+        rw.read_at(at, &mut got).unwrap();
+        assert_eq!(got, patch);
+        let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+        let mut again = vec![0u8; patch.len()];
+        reopened.read_at(at, &mut again).unwrap();
+        assert_eq!(again, patch);
+
+        // Wrong passphrase.
+        assert!(
+            BackendSpec::parse(&fixture_spec("luks", "utf8:wrong", name))
+                .unwrap()
+                .open(true)
+                .is_err()
+        );
+
+        // A single changed byte in the dm-integrity tag area must fail
+        // authentication rather than return corrupt plaintext.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[tag_flip] ^= 0x80;
+        let tampered: Arc<dyn buse::BlockDevice> =
+            Arc::new(MemoryBackend::from_bytes(bytes, false));
+        let opened = buse::volumes::open_luks(tampered, b"luks-TEST", true).unwrap();
+        let mut first = [0u8; 512];
+        assert!(
+            opened.read_at(0, &mut first).is_err(),
+            "{name}: tampered tag must fail"
+        );
+    }
+}
+
+#[test]
+fn luks2_serpent_xts_cipher_agility() {
+    let pat = integrity_pattern();
+    let size = 3_145_728u64;
+    let name = "luks2-serpent.img";
+    let parsed = BackendSpec::parse(&fixture_spec("luks", "utf8:luks-TEST", name)).unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), size);
+    let mut start = vec![0u8; pat.len()];
+    ro.read_at(0, &mut start).unwrap();
+    assert_eq!(start, pat);
+    let mut end = vec![0u8; pat.len()];
+    ro.read_at(size - 65536, &mut end).unwrap();
+    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+    assert_eq!(end, inverted);
+
+    let member = fixture(name);
+    let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+    let patch = b"serpent-xts write";
+    rw.write_at(4321, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(4321, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(4321, &mut again).unwrap();
+    assert_eq!(again, patch);
+    assert!(
+        BackendSpec::parse(&fixture_spec("luks", "utf8:wrong", name))
+            .unwrap()
+            .open(true)
+            .is_err()
+    );
+}
+
+#[test]
+fn luks2_reencryption_init_metadata() {
+    let pat = integrity_pattern();
+    let size = 2 * 1024 * 1024u64;
+    let name = "luks2-reencrypt.img";
+    // The active segment is still the old encryption, while backup-previous
+    // and backup-final segments plus the reencrypt keyslot are present.
+    let spec = fixture_spec("luks", "utf8:luks-TEST", name);
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), size);
+    let mut start = vec![0u8; pat.len()];
+    ro.read_at(0, &mut start).unwrap();
+    assert_eq!(start, pat);
+    let mut end = vec![0u8; pat.len()];
+    ro.read_at(size - 65536, &mut end).unwrap();
+    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+    assert_eq!(end, inverted);
+
+    // The new passphrase keyslot is unbound from the active segment until the
+    // re-encryption actually starts, so it cannot unlock the current data.
+    assert!(
+        BackendSpec::parse(&fixture_spec("luks", "utf8:new-TEST", name))
+            .unwrap()
+            .open(true)
+            .is_err()
+    );
+
+    let member = fixture(name);
+    let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+    let patch = b"reencrypt active segment write";
+    rw.write_at(1234, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(1234, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(1234, &mut again).unwrap();
+    assert_eq!(again, patch);
+}
+
 #[test]
 fn bitlocker_unlock_read_write_and_wrong_key() {
     let spec = fixture_spec("bitlocker", "utf8:atlas-test", "bitlocker.img");
@@ -325,6 +471,44 @@ fn veracrypt_unlock_read_write_and_wrong_password() {
     assert!(wrong.is_err(), "wrong VeraCrypt password must fail");
 }
 
+#[test]
+fn veracrypt_system_encrypted_volume_is_read_only() {
+    let spec = format!(
+        "veracrypt@pim=1:\"utf8:system-TEST\":(file:{})",
+        veracrypt_fixture("veracrypt-system.img")
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    // System volumes are exposed read-only (also when opened non-read-only).
+    for ro in [true, false] {
+        let dev = parsed.open(ro).unwrap();
+        assert!(dev.read_only());
+        assert_eq!(dev.size(), 64 * 1024);
+        let mut got = vec![0u8; dev.size() as usize];
+        dev.read_at(0, &mut got).unwrap();
+        let expected: Vec<u8> = (0..got.len())
+            .map(|i| {
+                let mut y = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                y ^= y >> 30;
+                y = y.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                y ^= y >> 27;
+                y = y.wrapping_mul(0x94d0_49bb_1331_11eb);
+                y ^= y >> 31;
+                (y >> 56) as u8
+            })
+            .collect();
+        assert_eq!(got, expected);
+        assert!(dev.write_at(0, b"x").is_err());
+    }
+    let wrong = BackendSpec::parse(&format!(
+        "veracrypt@pim=1:\"utf8:wrong\":(file:{})",
+        veracrypt_fixture("veracrypt-system.img")
+    ))
+    .unwrap()
+    .open(true);
+    assert!(wrong.is_err());
+}
+
 fn pattern(seed: u64, len: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut out = Vec::with_capacity(len);
@@ -489,6 +673,45 @@ fn veracrypt_pim_keyfiles_argon2_hidden_and_cascades() {
     .unwrap()
     .open(true)
     .is_err());
+
+    // Hidden-volume write protection: open the outer volume with the hidden
+    // password and reject writes overlapping the hidden volume's data range.
+    let protected_spec = format!(
+        "veracrypt@hidden=normal;protect=\"utf8:hidden-TEST\":\"utf8:normal-TEST\":(file:{hidden_path})"
+    );
+    let protected = BackendSpec::parse(&protected_spec).unwrap();
+    assert_eq!(
+        BackendSpec::parse(&protected.to_string()).unwrap(),
+        protected
+    );
+    let ro = protected.open(true).unwrap();
+    let mut tag = [0u8; 16];
+    ro.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-NORMAL");
+    let memory_options =
+        buse::volumes::VeraCryptOptions::parse("hidden=normal;protect=\"utf8:hidden-TEST\"")
+            .unwrap();
+    let dev = buse::volumes::open_veracrypt_with_options(
+        fixture("veracrypt-hidden.img"),
+        b"normal-TEST",
+        false,
+        &memory_options,
+    )
+    .unwrap();
+    assert!(!dev.read_only());
+    dev.write_at(1000, b"outer ok").unwrap();
+    let hidden_start = 180_224 - 131_072;
+    let hidden_end = hidden_start + 16 * 1024;
+    assert!(dev.write_at(hidden_start, b"blocked").is_err());
+    assert!(dev.write_at(hidden_end - 4, b"cross").is_err());
+    dev.write_at(hidden_start - 4, b"edge").unwrap();
+    let wrong_protect = format!(
+        "veracrypt@hidden=normal;protect=\"utf8:wrong\":\"utf8:normal-TEST\":(file:{hidden_path})"
+    );
+    assert!(BackendSpec::parse(&wrong_protect)
+        .unwrap()
+        .open(true)
+        .is_err());
 }
 
 #[test]

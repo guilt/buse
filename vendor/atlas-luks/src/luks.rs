@@ -26,8 +26,9 @@ use base64::Engine as _;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::integrity::IntegrityLayout;
 use super::kdf::{self, Hash, ct_eq};
-use super::source::{Decrypted, SectorCipher};
+use super::source::{Decrypted, IntegrityAuth, PayloadCipher, SectorCipher};
 use super::{bad_field, clip, corrupt, out_of_range};
 use atlas_fs_core::error::{CorruptKind, Error, Result};
 use atlas_fs_core::fs::{ContainerVolume, FileSystem, LockedVolume, VolumeState};
@@ -359,10 +360,12 @@ impl Luks {
             let attempt = self.try_v2_slot(h, slot, password, budget);
             if let Some(key) = outcome.record(attempt)? {
                 let seg = &h.segment;
-                let cipher = SectorCipher::parse(&seg.cipher, &key)?;
-                return Decrypted::new(
+                let auth = seg.integrity.as_ref().map(|i| i.auth);
+                let cipher = PayloadCipher::parse(&seg.cipher, auth, &key)?;
+                return Decrypted::new_with_payload(
                     Arc::clone(&self.source),
                     cipher,
+                    seg.integrity.as_ref().map(|i| i.layout.clone()),
                     seg.offset,
                     seg.len,
                     seg.sector_size,
@@ -622,6 +625,12 @@ struct V2Digest {
     iterations: u64,
     salt: Vec<u8>,
     digest: Vec<u8>,
+    segments: Vec<String>,
+}
+
+struct V2Integrity {
+    auth: IntegrityAuth,
+    layout: IntegrityLayout,
 }
 
 struct V2Segment {
@@ -632,6 +641,7 @@ struct V2Segment {
     /// How much the IV number grows from one sector to the next.
     iv_step: u64,
     cipher: String,
+    integrity: Option<V2Integrity>,
 }
 
 /// `value` as a `usize`, or a range error.
@@ -854,7 +864,7 @@ fn read_v2(source: &dyn BlockSource) -> Result<V2> {
         if offset >= len {
             break;
         }
-        let attempt = read_v2_at(source, offset).and_then(|json| parse_v2(&json, len));
+        let attempt = read_v2_at(source, offset).and_then(|json| parse_v2(&json, source));
         match attempt {
             Ok(v2) => return Ok(v2),
             // Damage here may spare the other copy; anything else is final.
@@ -1059,26 +1069,54 @@ fn members<'a>(v: &'a Value, key: &'static str) -> Result<Vec<(&'a str, &'a Valu
     Ok(list)
 }
 
-fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
+fn parse_v2(json: &[u8], source: &dyn BlockSource) -> Result<V2> {
+    let source_len = source.len();
     let root: Value = serde_json::from_slice(json).map_err(|_| {
         corrupt(
             JSON_STRUCTURE,
             CorruptKind::Other("the JSON area does not parse"),
         )
     })?;
-    // Re-encryption in progress, or a feature a newer cryptsetup added.
+    // Accept known online re-encryption requirements; reject anything newer or
+    // unknown that could change how the data area must be read.
     if let Some(config) = root.get("config") {
-        let requirements = config.get("requirements").and_then(Value::as_array);
-        if requirements.is_some_and(|r| !r.is_empty()) {
-            return Err(Error::unsupported(
-                "the volume is being re-encrypted or needs a newer LUKS2 feature",
-            ));
+        if let Some(requirements) = config.get("requirements") {
+            if let Some(mandatory) = requirements.get("mandatory") {
+                let list = mandatory.as_array().ok_or_else(|| {
+                    bad_field(JSON_STRUCTURE, "requirements.mandatory", 0)
+                })?;
+                for item in list {
+                    let name = item.as_str().ok_or_else(|| {
+                        bad_field(JSON_STRUCTURE, "requirements.mandatory", 0)
+                    })?;
+                    if !matches!(
+                        name,
+                        "online-reencrypt"
+                            | "online-reencrypt-v2"
+                            | "online-reencrypt-v3"
+                    ) {
+                        return Err(Error::unsupported(format!(
+                            "LUKS2 requirement {}",
+                            clip(name)
+                        )));
+                    }
+                }
+            }
         }
     }
-    let segment = parse_segment(&root, source_len)?;
+    let segments = parse_segments(&root, source)?;
+    if segments.len() != 1 {
+        return Err(Error::unsupported(
+            "LUKS2 volume with multiple active data segments (re-encryption in progress)",
+        ));
+    }
+    let segment = segments.into_iter().next().expect("checked length");
+    let active_id = parse_active_segment_id(&root)?;
+    let active_id = active_id.expect("one active segment");
 
     let mut digests = Vec::new();
     let mut digest_slots: Vec<Vec<String>> = Vec::new();
+    let mut digest_segments: Vec<Vec<String>> = Vec::new();
     for (_, d) in members(&root, "digests")? {
         let kind = text(d, "type")?;
         if kind != "pbkdf2" {
@@ -1094,6 +1132,16 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
             .filter_map(|id| id.as_str().map(str::to_owned))
             .take(MAX_KEYSLOTS)
             .collect();
+        let segs: Vec<String> = d
+            .get("segments")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .take(MAX_KEYSLOTS)
+                    .collect()
+            })
+            .unwrap_or_default();
         digests.push(V2Digest {
             hash: Hash::parse(text(d, "hash")?)?,
             iterations: num(d, "iterations")?,
@@ -1112,8 +1160,15 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
                 }
                 bytes
             },
+            segments: segs,
         });
         digest_slots.push(listed);
+        digest_segments.push(
+            digests
+                .last()
+                .map(|d| d.segments.clone())
+                .unwrap_or_default(),
+        );
     }
 
     let mut slots: Vec<(u64, V2Slot)> = Vec::new();
@@ -1127,6 +1182,15 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
         else {
             continue;
         };
+        // A keyslot whose digest is only assigned to backup segments (e.g.
+        // the new passphrase before an online re-encryption has started) is
+        // unbound from the active data segment.
+        if !digest_segments[digest]
+            .iter()
+            .any(|s| s == &active_id)
+        {
+            continue;
+        }
         let size = key_size(ks, "key_size")?;
         let af = field(ks, "af")?;
         let stripes = num(af, "stripes")?;
@@ -1205,8 +1269,9 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
     slots.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     let slots: Vec<V2Slot> = slots.into_iter().map(|(_, s)| s).collect();
     // The segment's cipher must take a key of the size the keyslots make.
+    let auth = segment.integrity.as_ref().map(|i| i.auth);
     for slot in &slots {
-        SectorCipher::parse(&segment.cipher, &vec![0u8; slot.key_size])?;
+        PayloadCipher::parse(&segment.cipher, auth, &vec![0u8; slot.key_size])?;
     }
     Ok(V2 {
         slots,
@@ -1214,6 +1279,42 @@ fn parse_v2(json: &[u8], source_len: u64) -> Result<V2> {
         segment,
         metadata_end: v2_metadata_end(&root)?,
     })
+}
+
+/// The numeric id of the sole active (non-backup) data segment.
+fn parse_active_segment_id(root: &Value) -> Result<Option<String>> {
+    let segments = field(root, "segments")?
+        .as_object()
+        .ok_or_else(|| bad_field(JSON_STRUCTURE, "segments", 0))?;
+    let mut ids: Vec<String> = Vec::new();
+    for (id, seg) in segments {
+        if segment_flags(seg)?
+            .iter()
+            .any(|f| f.starts_with("backup-"))
+        {
+            continue;
+        }
+        ids.push(id.clone());
+    }
+    ids.sort_by_key(|id| (id.parse::<u64>().unwrap_or(u64::MAX), id.len()));
+    Ok(ids.into_iter().next())
+}
+
+fn segment_flags(seg: &Value) -> Result<Vec<String>> {
+    let Some(flags) = seg.get("flags") else {
+        return Ok(Vec::new());
+    };
+    let array = flags
+        .as_array()
+        .ok_or_else(|| bad_field(JSON_STRUCTURE, "flags", 0))?;
+    let mut out = Vec::new();
+    for item in array {
+        let s = item
+            .as_str()
+            .ok_or_else(|| bad_field(JSON_STRUCTURE, "flags", 0))?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
 }
 
 /// Where the LUKS2 metadata ends: the two binary headers with their JSON
@@ -1234,85 +1335,142 @@ fn v2_metadata_end(root: &Value) -> Result<u64> {
     Ok(end)
 }
 
-fn parse_segment(root: &Value, source_len: u64) -> Result<V2Segment> {
+fn parse_segments(root: &Value, source: &dyn BlockSource) -> Result<Vec<V2Segment>> {
+    let source_len = source.len();
     let segments = field(root, "segments")?
         .as_object()
         .ok_or_else(|| bad_field(JSON_STRUCTURE, "segments", 0))?;
     if segments.is_empty() {
         return Err(bad_field(JSON_STRUCTURE, "segments", 0));
     }
-    if segments.len() != 1 {
-        return Err(Error::unsupported(
-            "LUKS2 volume with more than one data segment (re-encryption)",
-        ));
-    }
-    let Some(seg) = segments.values().next() else {
-        return Err(bad_field(JSON_STRUCTURE, "segments", 0));
-    };
-    let kind = text(seg, "type")?;
-    if kind != "crypt" {
-        return Err(Error::unsupported(format!(
-            "LUKS2 segment type {}",
-            clip(kind)
-        )));
-    }
-    if seg.get("integrity").is_some() {
-        return Err(Error::unsupported(
-            "LUKS2 volume with integrity (authenticated encryption)",
-        ));
-    }
-    if seg
-        .get("flags")
-        .and_then(Value::as_array)
-        .is_some_and(|f| !f.is_empty())
-    {
-        return Err(Error::unsupported("LUKS2 segment is being re-encrypted"));
-    }
-    let offset = num(seg, "offset")?;
-    let sector_size = u32::try_from(num(seg, "sector_size")?)
-        .ok()
-        .filter(|s| matches!(s, 512 | 1024 | 2048 | 4096))
-        .ok_or_else(|| bad_field(JSON_STRUCTURE, "sector_size", 0))?;
-    let sector = u64::from(sector_size);
-    if offset >= source_len {
-        return Err(out_of_range(
-            JSON_STRUCTURE,
-            "segment offset",
-            offset,
-            "source size",
-            source_len,
-        ));
-    }
-    let len = match field(seg, "size")? {
-        Value::String(s) if s == "dynamic" => round_down(source_len.saturating_sub(offset), sector),
-        other => {
-            let size = number(other).ok_or_else(|| bad_field(JSON_STRUCTURE, "size", 0))?;
-            match offset.checked_add(size) {
-                Some(end) if end <= source_len && size.is_multiple_of(sector) => size,
-                _ => {
-                    return Err(out_of_range(
-                        JSON_STRUCTURE,
-                        "segment size",
-                        size,
-                        "source size",
-                        source_len,
-                    ));
+    let mut out = Vec::new();
+    for (_, seg) in members(root, "segments")? {
+        let flags = segment_flags(seg)?;
+        if flags.iter().any(|f| f.starts_with("backup-")) {
+            continue;
+        }
+        let kind = text(seg, "type")?;
+        if kind != "crypt" {
+            return Err(Error::unsupported(format!(
+                "LUKS2 segment type {}",
+                clip(kind)
+            )));
+        }
+        if flags.iter().any(|f| f == "in-reencryption") {
+            return Err(Error::unsupported(
+                "LUKS2 volume is actively being re-encrypted",
+            ));
+        }
+        let offset = num(seg, "offset")?;
+        let sector_size = u32::try_from(num(seg, "sector_size")?)
+            .ok()
+            .filter(|s| matches!(s, 512 | 1024 | 2048 | 4096))
+            .ok_or_else(|| bad_field(JSON_STRUCTURE, "sector_size", 0))?;
+        let sector = u64::from(sector_size);
+        if offset >= source_len {
+            return Err(out_of_range(
+                JSON_STRUCTURE,
+                "segment offset",
+                offset,
+                "source size",
+                source_len,
+            ));
+        }
+        let cipher = text(seg, "encryption")?.to_owned();
+        let integrity = if let Some(info) = seg.get("integrity") {
+            if !info.is_object() {
+                return Err(bad_field(JSON_STRUCTURE, "integrity", 0));
+            }
+            let kind = text(info, "type")?;
+            for key in ["journal_encryption", "journal_integrity"] {
+                if let Some(v) = info.get(key) {
+                    let text = v
+                        .as_str()
+                        .ok_or_else(|| bad_field(JSON_STRUCTURE, key, 0))?;
+                    if text != "none" {
+                        return Err(Error::unsupported(format!(
+                            "LUKS2 integrity {key} {}",
+                            clip(text)
+                        )));
+                    }
                 }
             }
+            let auth = IntegrityAuth::parse(kind)?;
+            let expected_tag = u32::try_from(auth.tag_size())
+                .map_err(|_| bad_field(JSON_STRUCTURE, "integrity", 0))?;
+            let layout = IntegrityLayout::parse(source, offset, sector_size, expected_tag)?;
+            Some(V2Integrity { auth, layout })
+        } else {
+            None
+        };
+        let size_value = field(seg, "size")?;
+        let len = if let Some(integrity) = &integrity {
+            let maximum = integrity.layout.len();
+            match size_value {
+                Value::String(s) if s == "dynamic" => maximum,
+                other => {
+                    let size = number(other)
+                        .ok_or_else(|| bad_field(JSON_STRUCTURE, "size", 0))?;
+                    if size == 0
+                        || size > maximum
+                        || !size.is_multiple_of(sector)
+                        || !maximum.is_multiple_of(sector)
+                    {
+                        return Err(out_of_range(
+                            JSON_STRUCTURE,
+                            "segment size",
+                            size,
+                            "integrity data size",
+                            maximum,
+                        ));
+                    }
+                    size
+                }
+            }
+        } else {
+            match size_value {
+                Value::String(s) if s == "dynamic" => {
+                    round_down(source_len.saturating_sub(offset), sector)
+                }
+                other => {
+                    let size = number(other)
+                        .ok_or_else(|| bad_field(JSON_STRUCTURE, "size", 0))?;
+                    match offset.checked_add(size) {
+                        Some(end) if end <= source_len && size.is_multiple_of(sector) => size,
+                        _ => {
+                            return Err(out_of_range(
+                                JSON_STRUCTURE,
+                                "segment size",
+                                size,
+                                "source size",
+                                source_len,
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        if len == 0 {
+            return Err(bad_field(JSON_STRUCTURE, "segment size", 0));
         }
-    };
-    if len == 0 {
-        return Err(bad_field(JSON_STRUCTURE, "segment size", 0));
+        out.push(V2Segment {
+            offset,
+            len,
+            sector_size,
+            iv_tweak: opt_num(seg, "iv_tweak", 0)?,
+            // dm-crypt without iv_large_sectors (what cryptsetup writes): the IV number counts
+            // 512-byte units, so it steps by sector_size / 512 (checked against the 4096-byte-sector
+            // fixture).
+            iv_step: u64::from(sector_size / 512),
+            cipher,
+            integrity,
+        });
     }
-    Ok(V2Segment {
-        offset,
-        len,
-        sector_size,
-        iv_tweak: opt_num(seg, "iv_tweak", 0)?,
-        // dm-crypt without iv_large_sectors (what cryptsetup writes): the IV number counts
-        // 512-byte units, so it steps by sector_size / 512 (checked against the 4096-byte-sector
-        // fixture).
-        iv_step: u64::from(sector_size / 512),
-        cipher: text(seg, "encryption")?.to_owned(),
-    })
+    if out.is_empty() {
+        return Err(corrupt(
+            JSON_STRUCTURE,
+            CorruptKind::Other("no active data segment"),
+        ));
+    }
+    Ok(out)
 }

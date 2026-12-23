@@ -11,8 +11,10 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::clip;
+use super::integrity::IntegrityLayout;
+use super::kdf::{self, Hash};
 use super::xts::{AesKey, Xts, tweak_of};
-use atlas_fs_core::error::{Error, Result};
+use atlas_fs_core::error::{CorruptKind, Error, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
 /// The most bytes read and decrypted, or encrypted and written, in one call to
@@ -51,6 +53,8 @@ pub struct SectorCipher(Mode);
 enum Mode {
     /// AES-XTS; the tweak is the sector number.
     Xts(Xts, Iv),
+    /// Another 128-bit block cipher in XTS mode (LUKS2 cipher agility).
+    XtsDynamic(Box<dyn DynamicXts>, Iv),
     /// AES-CBC with the IV from the number alone.
     CbcPlain(AesKey, Iv),
     /// AES-CBC with the IV encrypted under a hash of the key.
@@ -64,6 +68,72 @@ enum Mode {
     BitLockerElephant { data: AesKey, tweak: AesKey },
 }
 
+trait DynamicXts: Send + Sync {
+    fn encrypt(&self, tweak: [u8; 16], data: &mut [u8]);
+    fn decrypt(&self, tweak: [u8; 16], data: &mut [u8]);
+}
+
+struct XtsCipher<C> {
+    xts: xts_mode::Xts128<C>,
+}
+
+impl<C> DynamicXts for XtsCipher<C>
+where
+    C: cipher::BlockSizeUser<BlockSize = cipher::consts::U16>
+        + cipher::block::BlockCipherEncrypt
+        + cipher::block::BlockCipherDecrypt
+        + Send
+        + Sync,
+{
+    fn encrypt(&self, tweak: [u8; 16], data: &mut [u8]) {
+        self.xts.encrypt_sector(data, tweak.into());
+    }
+
+    fn decrypt(&self, tweak: [u8; 16], data: &mut [u8]) {
+        self.xts.decrypt_sector(data, tweak.into());
+    }
+}
+
+fn make_dynamic_xts<C>(key: &[u8]) -> Option<Box<dyn DynamicXts>>
+where
+    C: cipher::BlockSizeUser<BlockSize = cipher::consts::U16>
+        + cipher::block::BlockCipherEncrypt
+        + cipher::block::BlockCipherDecrypt
+        + cipher::KeyInit
+        + Send
+        + Sync
+        + 'static,
+{
+    if key.is_empty() || !key.len().is_multiple_of(2) {
+        return None;
+    }
+    let half = key.len() / 2;
+    let cipher_1 = C::new_from_slice(&key[..half]).ok()?;
+    let cipher_2 = C::new_from_slice(&key[half..]).ok()?;
+    Some(Box::new(XtsCipher {
+        xts: xts_mode::Xts128::new(cipher_1, cipher_2),
+    }))
+}
+
+fn parse_dynamic_xts(cipher: &str, key: &[u8]) -> Result<Option<Box<dyn DynamicXts>>> {
+    let half = key.len() / 2;
+    let xts = match (cipher, half) {
+        ("serpent", 16 | 24 | 32) => make_dynamic_xts::<serpent::Serpent>(key),
+        ("twofish", 16 | 24 | 32) => make_dynamic_xts::<twofish::Twofish>(key),
+        ("camellia", 16) => make_dynamic_xts::<camellia::Camellia128>(key),
+        ("camellia", 24) => make_dynamic_xts::<camellia::Camellia192>(key),
+        ("camellia", 32) => make_dynamic_xts::<camellia::Camellia256>(key),
+        ("aria", 16) => make_dynamic_xts::<aria::Aria128>(key),
+        ("aria", 24) => make_dynamic_xts::<aria::Aria192>(key),
+        ("aria", 32) => make_dynamic_xts::<aria::Aria256>(key),
+        ("sm4", 16) => make_dynamic_xts::<sm4::Sm4>(key),
+        ("kuznyechik", 32) => make_dynamic_xts::<kuznyechik::Kuznyechik>(key),
+        ("cast6", 16 | 24 | 32) => make_dynamic_xts::<cast6::Cast6>(key),
+        _ => None,
+    };
+    Ok(xts)
+}
+
 impl SectorCipher {
     /// The cipher `spec` names (`aes-xts-plain64`, `aes-cbc-essiv:sha256`,
     /// ...) keyed with `key`. Another cipher, mode, IV or key size is
@@ -72,14 +142,22 @@ impl SectorCipher {
         let unsupported = || Error::unsupported(format!("cipher {}", clip(spec)));
         let (cipher, rest) = spec.split_once('-').ok_or_else(unsupported)?;
         let (mode, iv) = rest.split_once('-').ok_or_else(unsupported)?;
-        if cipher != "aes" {
-            return Err(unsupported());
-        }
         let iv_kind = match iv {
             "plain64" => Some(Iv::Plain64),
             "plain" => Some(Iv::Plain32),
             _ => None,
         };
+        if cipher != "aes" {
+            if mode == "xts" {
+                if let Some(kind) = iv_kind {
+                    return Ok(Self(Mode::XtsDynamic(
+                        parse_dynamic_xts(cipher, key)?.ok_or_else(unsupported)?,
+                        kind,
+                    )));
+                }
+            }
+            return Err(unsupported());
+        }
         match (mode, iv_kind, iv) {
             ("xts", Some(kind), _) => Ok(Self(Mode::Xts(
                 Xts::new(key).ok_or_else(unsupported)?,
@@ -126,6 +204,7 @@ impl SectorCipher {
     pub fn decrypt_sector(&self, number: u64, data: &mut [u8]) {
         match &self.0 {
             Mode::Xts(xts, iv) => xts.decrypt_sector(iv.apply(number), data),
+            Mode::XtsDynamic(xts, iv) => xts.decrypt(tweak_of(iv.apply(number)), data),
             Mode::CbcPlain(key, iv) => {
                 cbc_decrypt(key, tweak_of(iv.apply(number)), data);
             }
@@ -155,6 +234,7 @@ impl SectorCipher {
     pub fn encrypt_sector(&self, number: u64, data: &mut [u8]) {
         match &self.0 {
             Mode::Xts(xts, iv) => xts.encrypt_with_tweak(tweak_of(iv.apply(number)), data),
+            Mode::XtsDynamic(xts, iv) => xts.encrypt(tweak_of(iv.apply(number)), data),
             Mode::CbcPlain(key, iv) => cbc_encrypt(key, tweak_of(iv.apply(number)), data),
             Mode::CbcEssiv { key, iv } => {
                 let mut block = tweak_of(number);
@@ -302,6 +382,327 @@ fn cbc_encrypt(key: &AesKey, iv: [u8; 16], data: &mut [u8]) {
     }
 }
 
+/// How a LUKS2 integrity segment authenticates each encrypted sector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityAuth {
+    /// dm-crypt AEAD GCM with a random 12-byte IV stored with the 16-byte tag.
+    Aead,
+    /// dm-crypt authenc(hmac(hash), ...): a detached HMAC over the AAD and
+    /// ciphertext, with the MAC key at the end of the LUKS2 volume key.
+    Hmac(Hash),
+}
+
+impl IntegrityAuth {
+    /// Parses a LUKS2 segment `integrity.type` string.
+    pub fn parse(kind: &str) -> Result<Self> {
+        match kind {
+            "aead" => Ok(Self::Aead),
+            "hmac(sha1)" => Ok(Self::Hmac(Hash::Sha1)),
+            "hmac(sha256)" => Ok(Self::Hmac(Hash::Sha256)),
+            "hmac(sha512)" => Ok(Self::Hmac(Hash::Sha512)),
+            other => Err(Error::unsupported(format!(
+                "LUKS2 integrity type {}",
+                clip(other)
+            ))),
+        }
+    }
+
+    /// Authentication tag bytes stored per sector by dm-integrity.
+    pub fn tag_size(self) -> usize {
+        match self {
+            Self::Aead => 16 + 12,
+            Self::Hmac(hash) => hash.output_len(),
+        }
+    }
+}
+
+/// The sector transform plus its optional authentication mode.
+pub enum PayloadCipher {
+    /// Unauthenticated LUKS1/LUKS2 sector cipher.
+    Plain(SectorCipher),
+    /// AES-XTS/CBC with a detached HMAC over `AAD || ciphertext`.
+    Hmac {
+        base: SectorCipher,
+        hash: Hash,
+        key: Zeroizing<Vec<u8>>,
+        tag_len: usize,
+    },
+    /// AES-GCM with a random 12-byte per-sector IV stored after the tag.
+    Gcm {
+        key: AesKey,
+        tag_len: usize,
+        iv_len: usize,
+    },
+}
+
+impl PayloadCipher {
+    /// Builds the sector cipher for a LUKS2 segment, splitting authenticated
+    /// keys as dm-crypt does.
+    pub fn parse(spec: &str, auth: Option<IntegrityAuth>, key: &[u8]) -> Result<Self> {
+        match auth {
+            None => Ok(Self::Plain(SectorCipher::parse(spec, key)?)),
+            Some(IntegrityAuth::Aead) => {
+                if spec != "aes-gcm-random" {
+                    return Err(Error::unsupported(format!(
+                        "LUKS2 AEAD cipher {}",
+                        clip(spec)
+                    )));
+                }
+                let key = AesKey::new(key)
+                    .ok_or_else(|| Error::unsupported("LUKS2 AES-GCM key size"))?;
+                Ok(Self::Gcm {
+                    key,
+                    tag_len: 16,
+                    iv_len: 12,
+                })
+            }
+            Some(IntegrityAuth::Hmac(hash)) => {
+                let mac_len = hash.output_len();
+                if key.len() <= mac_len {
+                    return Err(Error::unsupported(
+                        "LUKS2 authenticated encryption key is too short",
+                    ));
+                }
+                let (enc_key, mac_key) = key.split_at(key.len() - mac_len);
+                let base = SectorCipher::parse(spec, enc_key)?;
+                Ok(Self::Hmac {
+                    base,
+                    hash,
+                    key: Zeroizing::new(mac_key.to_vec()),
+                    tag_len: mac_len,
+                })
+            }
+        }
+    }
+
+    /// Authentication bytes stored per sector (0 for unauthenticated ciphers).
+    pub fn tag_size(&self) -> usize {
+        match self {
+            Self::Plain(_) => 0,
+            Self::Hmac { tag_len, .. } => *tag_len,
+            Self::Gcm {
+                tag_len, iv_len, ..
+            } => tag_len + iv_len,
+        }
+    }
+
+    fn decrypt_authenticated(
+        &self,
+        _index: u64,
+        iv_number: u64,
+        aad_sector: u64,
+        data: &mut [u8],
+        tag: &[u8],
+    ) -> Result<()> {
+        match self {
+            Self::Plain(cipher) => {
+                cipher.decrypt_sector(iv_number, data);
+                Ok(())
+            }
+            Self::Hmac {
+                base,
+                hash,
+                key,
+                tag_len,
+            } => {
+                if tag.len() < *tag_len {
+                    return Err(tag_mismatch());
+                }
+                let aad = aad_sector.to_le_bytes();
+                let iv = tweak_of(iv_number);
+                let mut computed = [0u8; 64];
+                kdf::hmac_into(*hash, key, &[&aad, &iv, data], &mut computed);
+                if !kdf::ct_eq(&computed[..*tag_len], &tag[..*tag_len]) {
+                    return Err(tag_mismatch());
+                }
+                base.decrypt_sector(iv_number, data);
+                Ok(())
+            }
+            Self::Gcm {
+                key,
+                tag_len,
+                iv_len,
+            } => {
+                let need = tag_len
+                    .checked_add(*iv_len)
+                    .ok_or_else(tag_mismatch)?;
+                if tag.len() < need || *iv_len != 12 || *tag_len != 16 {
+                    return Err(tag_mismatch());
+                }
+                let mut expected = [0u8; 16];
+                expected.copy_from_slice(&tag[..16]);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&tag[16..28]);
+                let mut aad = [0u8; 20];
+                aad[..8].copy_from_slice(&aad_sector.to_le_bytes());
+                aad[8..].copy_from_slice(&nonce);
+                gcm_open(key, &nonce, &aad, data, &expected)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn encrypt_authenticated(
+        &self,
+        _index: u64,
+        iv_number: u64,
+        aad_sector: u64,
+        data: &mut [u8],
+        tag: &mut [u8],
+    ) -> Result<()> {
+        match self {
+            Self::Plain(cipher) => {
+                cipher.encrypt_sector(iv_number, data);
+                Ok(())
+            }
+            Self::Hmac {
+                base,
+                hash,
+                key,
+                tag_len,
+            } => {
+                if tag.len() < *tag_len {
+                    return Err(tag_mismatch());
+                }
+                base.encrypt_sector(iv_number, data);
+                let aad = aad_sector.to_le_bytes();
+                let iv = tweak_of(iv_number);
+                let mut computed = [0u8; 64];
+                kdf::hmac_into(*hash, key, &[&aad, &iv, data], &mut computed);
+                tag[..*tag_len].copy_from_slice(&computed[..*tag_len]);
+                if tag.len() > *tag_len {
+                    tag[*tag_len..].fill(0);
+                }
+                Ok(())
+            }
+            Self::Gcm {
+                key,
+                tag_len,
+                iv_len,
+            } => {
+                let need = tag_len
+                    .checked_add(*iv_len)
+                    .ok_or_else(tag_mismatch)?;
+                if tag.len() < need || *iv_len != 12 || *tag_len != 16 {
+                    return Err(tag_mismatch());
+                }
+                let mut nonce = [0u8; 12];
+                getrandom::getrandom(&mut nonce)
+                    .map_err(|_| Error::unsupported("no randomness for LUKS2 AES-GCM nonce"))?;
+                let mut aad = [0u8; 20];
+                aad[..8].copy_from_slice(&aad_sector.to_le_bytes());
+                aad[8..].copy_from_slice(&nonce);
+                let auth_tag = gcm_seal(key, &nonce, &aad, data);
+                tag[..16].copy_from_slice(&auth_tag);
+                tag[16..28].copy_from_slice(&nonce);
+                if tag.len() > 28 {
+                    tag[28..].fill(0);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn decrypt_plain(&self, number: u64, data: &mut [u8]) {
+        if let Self::Plain(cipher) = self {
+            cipher.decrypt_sector(number, data);
+        }
+    }
+
+    fn encrypt_plain(&self, number: u64, data: &mut [u8]) {
+        if let Self::Plain(cipher) = self {
+            cipher.encrypt_sector(number, data);
+        }
+    }
+}
+
+fn tag_mismatch() -> Error {
+    super::corrupt(
+        "LUKS2 integrity tag",
+        CorruptKind::Other("sector authentication failed"),
+    )
+}
+
+fn ghash_mul(mut x: u128, y: u128) -> u128 {
+    let mut z = 0u128;
+    let mut v = y;
+    for _ in 0..128 {
+        if (x >> 127) & 1 != 0 {
+            z ^= v;
+        }
+        x <<= 1;
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb != 0 {
+            v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000u128;
+        }
+    }
+    z
+}
+
+fn ghash_update(mut state: u128, h: u128, data: &[u8]) -> u128 {
+    for chunk in data.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        state = ghash_mul(state ^ u128::from_be_bytes(block), h);
+    }
+    state
+}
+
+fn gcm_tag(key: &AesKey, nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut h_block = [0u8; 16];
+    key.encrypt(&mut h_block);
+    let h = u128::from_be_bytes(h_block);
+    let mut state = ghash_update(0, h, aad);
+    state = ghash_update(state, h, ciphertext);
+    let mut lengths = [0u8; 16];
+    let aad_bits = (aad.len() as u128).wrapping_mul(8);
+    let ct_bits = (ciphertext.len() as u128).wrapping_mul(8);
+    lengths[..8].copy_from_slice(&(aad_bits as u64).to_be_bytes());
+    lengths[8..].copy_from_slice(&(ct_bits as u64).to_be_bytes());
+    state = ghash_mul(state ^ u128::from_be_bytes(lengths), h);
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    key.encrypt(&mut j0);
+    (u128::from_be_bytes(j0) ^ state).to_be_bytes()
+}
+
+fn gcm_ctr(key: &AesKey, nonce: &[u8; 12], data: &mut [u8]) {
+    let mut counter = [0u8; 16];
+    counter[..12].copy_from_slice(nonce);
+    counter[12..].copy_from_slice(&2u32.to_be_bytes());
+    for chunk in data.chunks_mut(16) {
+        let mut stream = counter;
+        key.encrypt(&mut stream);
+        for (b, k) in chunk.iter_mut().zip(stream) {
+            *b ^= k;
+        }
+        let n = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
+        counter[12..].copy_from_slice(&n.wrapping_add(1).to_be_bytes());
+    }
+}
+
+fn gcm_seal(key: &AesKey, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+    gcm_ctr(key, nonce, data);
+    gcm_tag(key, nonce, aad, data)
+}
+
+fn gcm_open(
+    key: &AesKey,
+    nonce: &[u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+    expected: &[u8; 16],
+) -> Result<()> {
+    let computed = gcm_tag(key, nonce, aad, data);
+    if !kdf::ct_eq(&computed, expected) {
+        return Err(tag_mismatch());
+    }
+    gcm_ctr(key, nonce, data);
+    Ok(())
+}
+
 /// An encrypted payload, read as plaintext.
 ///
 /// Reads of any offset and length decrypt the whole sectors they touch. Made
@@ -315,8 +716,8 @@ pub struct Decrypted {
     inner: Arc<dyn BlockSource>,
     /// The same medium as `inner`, writable; `None` for a read-only payload.
     target: Option<Arc<dyn BlockTarget>>,
-    cipher: SectorCipher,
-    /// Byte offset of the payload in `inner`.
+    cipher: PayloadCipher,
+    /// Byte offset of the payload in `inner` (for unauthenticated segments).
     start: u64,
     /// Payload size, a whole number of sectors.
     len: u64,
@@ -326,6 +727,10 @@ pub struct Decrypted {
     iv_offset: u64,
     /// How much the IV number grows from one sector to the next.
     iv_step: u64,
+    /// dm-integrity tag/data layout when this segment is authenticated.
+    integrity: Option<IntegrityLayout>,
+    /// End of every byte this payload may touch in the backing source.
+    span_end: u64,
 }
 
 impl Decrypted {
@@ -345,27 +750,83 @@ impl Decrypted {
         iv_offset: u64,
         iv_step: u64,
     ) -> Result<Self> {
+        Self::new_with_payload(
+            inner,
+            PayloadCipher::Plain(cipher),
+            None,
+            start,
+            len,
+            sector_size,
+            iv_offset,
+            iv_step,
+        )
+    }
+
+    /// A payload with an explicit sector cipher, optionally laid out by a
+    /// dm-integrity superblock (authenticated LUKS2 segments).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_payload(
+        inner: Arc<dyn BlockSource>,
+        cipher: PayloadCipher,
+        integrity: Option<IntegrityLayout>,
+        start: u64,
+        len: u64,
+        sector_size: u32,
+        iv_offset: u64,
+        iv_step: u64,
+    ) -> Result<Self> {
         if !matches!(sector_size, 512 | 1024 | 2048 | 4096) {
             return Err(Error::unsupported("encryption sector size"));
         }
-        let size = inner.len();
-        match start.checked_add(len) {
-            Some(end) if end <= size && len.is_multiple_of(u64::from(sector_size)) => Ok(Self {
-                inner,
-                target: None,
-                cipher,
-                start,
-                len,
-                sector_size,
-                iv_offset,
-                iv_step,
-            }),
-            _ => Err(Error::OutOfBounds {
-                offset: start,
-                len,
-                size,
-            }),
+        if !len.is_multiple_of(u64::from(sector_size)) {
+            return Err(Error::unsupported("encryption payload size is not a sector multiple"));
         }
+        let size = inner.len();
+        let span_end = if let Some(layout) = &integrity {
+            if layout.tag_size() != cipher.tag_size() {
+                return Err(Error::unsupported(
+                    "LUKS2 integrity tag size does not match the cipher",
+                ));
+            }
+            if len > layout.len() {
+                return Err(Error::OutOfBounds {
+                    offset: start,
+                    len,
+                    size: layout.len(),
+                });
+            }
+            if layout.span_end() > size {
+                return Err(Error::OutOfBounds {
+                    offset: start,
+                    len,
+                    size,
+                });
+            }
+            layout.span_end()
+        } else {
+            match start.checked_add(len) {
+                Some(end) if end <= size => end,
+                _ => {
+                    return Err(Error::OutOfBounds {
+                        offset: start,
+                        len,
+                        size,
+                    });
+                }
+            }
+        };
+        Ok(Self {
+            inner,
+            target: None,
+            cipher,
+            start,
+            len,
+            sector_size,
+            iv_offset,
+            iv_step,
+            integrity,
+            span_end,
+        })
     }
 
     /// The IV number of sector `index`.
@@ -380,16 +841,15 @@ impl Decrypted {
     /// `target`.
     pub fn with_target(mut self, target: Arc<dyn BlockTarget>) -> Result<Self> {
         let size = target.len();
-        match self.start.checked_add(self.len) {
-            Some(end) if end <= size => {
-                self.target = Some(target);
-                Ok(self)
-            }
-            _ => Err(Error::OutOfBounds {
+        if self.span_end <= size {
+            self.target = Some(target);
+            Ok(self)
+        } else {
+            Err(Error::OutOfBounds {
                 offset: self.start,
                 len: self.len,
                 size,
-            }),
+            })
         }
     }
 
@@ -430,10 +890,141 @@ impl Decrypted {
         for (n, sector) in data.chunks_exact_mut(size).enumerate() {
             let number = self.iv_number(first.wrapping_add(n as u64));
             match way {
-                Way::Decrypt => self.cipher.decrypt_sector(number, sector),
-                Way::Encrypt => self.cipher.encrypt_sector(number, sector),
+                Way::Decrypt => self.cipher.decrypt_plain(number, sector),
+                Way::Encrypt => self.cipher.encrypt_plain(number, sector),
             }
         }
+    }
+
+    fn read_integrity_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let Some(layout) = &self.integrity else {
+            return Err(Error::unsupported("missing integrity layout"));
+        };
+        let sector = u64::from(self.sector_size);
+        let sector_len = usize::try_from(self.sector_size)
+            .map_err(|_| Error::unsupported("encryption sector size"))?;
+        let tag_size = self.cipher.tag_size();
+        let end_offset = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::unsupported("encryption read overflows"))?;
+        let first = offset.checked_div(sector).unwrap_or(0);
+        let last = end_offset
+            .checked_add(sector - 1)
+            .and_then(|n| n.checked_div(sector))
+            .ok_or_else(|| Error::unsupported("encryption read overflows"))?;
+        let mut data = Zeroizing::new(vec![0u8; sector_len]);
+        let mut tag = Zeroizing::new(vec![0u8; tag_size]);
+        for index in first..last {
+            let data_at = layout.data_offset(index)?;
+            let tag_at = layout.tag_offset(index)?;
+            self.inner.read_at(data_at, &mut data)?;
+            if tag_size != 0 {
+                self.inner.read_at(tag_at, &mut tag)?;
+            }
+            let iv_number = self.iv_number(index);
+            let aad_sector = index.wrapping_mul(self.iv_step);
+            self.cipher.decrypt_authenticated(
+                index,
+                iv_number,
+                aad_sector,
+                &mut data,
+                &tag,
+            )?;
+            let sector_start = index.wrapping_mul(sector);
+            let copy_start = offset.max(sector_start);
+            let copy_end = end_offset.min(sector_start.wrapping_add(sector));
+            if copy_end > copy_start {
+                let src_at = usize::try_from(copy_start - sector_start)
+                    .map_err(|_| Error::unsupported("encryption offset overflows"))?;
+                let dst_at = usize::try_from(copy_start - offset)
+                    .map_err(|_| Error::unsupported("encryption offset overflows"))?;
+                let n = usize::try_from(copy_end - copy_start)
+                    .map_err(|_| Error::unsupported("encryption length overflows"))?;
+                let src = data.get(src_at..src_at + n).ok_or_else(|| tag_mismatch())?;
+                let dst = buf
+                    .get_mut(dst_at..dst_at + n)
+                    .ok_or_else(|| tag_mismatch())?;
+                dst.copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_integrity_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        let Some(layout) = &self.integrity else {
+            return Err(Error::unsupported("missing integrity layout"));
+        };
+        let Some(target) = &self.target else {
+            return Err(Error::ReadOnly {
+                reason: "this encrypted volume was opened for reading only".into(),
+            });
+        };
+        check_range(offset, buf.len(), self.len)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let sector = u64::from(self.sector_size);
+        let sector_len = usize::try_from(self.sector_size)
+            .map_err(|_| Error::unsupported("encryption sector size"))?;
+        let tag_size = self.cipher.tag_size();
+        let end_offset = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::unsupported("encryption write overflows"))?;
+        let first = offset.checked_div(sector).unwrap_or(0);
+        let last = end_offset
+            .checked_add(sector - 1)
+            .and_then(|n| n.checked_div(sector))
+            .ok_or_else(|| Error::unsupported("encryption write overflows"))?;
+        for index in first..last {
+            let data_at = layout.data_offset(index)?;
+            let tag_at = layout.tag_offset(index)?;
+            let sector_start = index.wrapping_mul(sector);
+            let write_start = offset.max(sector_start);
+            let write_end = end_offset.min(sector_start.wrapping_add(sector));
+            let within = usize::try_from(write_start - sector_start)
+                .map_err(|_| Error::unsupported("encryption offset overflows"))?;
+            let n = usize::try_from(write_end - write_start)
+                .map_err(|_| Error::unsupported("encryption length overflows"))?;
+            let src_at = usize::try_from(write_start - offset)
+                .map_err(|_| Error::unsupported("encryption offset overflows"))?;
+            let mut data = Zeroizing::new(vec![0u8; sector_len]);
+            let mut tag = Zeroizing::new(vec![0u8; tag_size]);
+            if within != 0 || n != sector_len {
+                if tag_size != 0 {
+                    self.inner.read_at(tag_at, &mut tag)?;
+                }
+                self.inner.read_at(data_at, &mut data)?;
+                let iv_number = self.iv_number(index);
+                let aad_sector = index.wrapping_mul(self.iv_step);
+                self.cipher.decrypt_authenticated(
+                    index,
+                    iv_number,
+                    aad_sector,
+                    &mut data,
+                    &tag,
+                )?;
+            }
+            let src = buf
+                .get(src_at..src_at + n)
+                .ok_or_else(|| Error::unsupported("encryption write overflows"))?;
+            data.get_mut(within..within + n)
+                .ok_or_else(|| Error::unsupported("encryption write overflows"))?
+                .copy_from_slice(src);
+            let iv_number = self.iv_number(index);
+            let aad_sector = index.wrapping_mul(self.iv_step);
+            self.cipher.encrypt_authenticated(
+                index,
+                iv_number,
+                aad_sector,
+                &mut data,
+                &mut tag,
+            )?;
+            target.write_at(data_at, &data)?;
+            if tag_size != 0 {
+                target.write_at(tag_at, &tag)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -456,6 +1047,9 @@ impl BlockSource for Decrypted {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         check_range(offset, buf.len(), self.len)?;
+        if self.integrity.is_some() {
+            return self.read_integrity_at(offset, buf);
+        }
         let total = buf.len();
         let oob = || out_of_bounds(offset, total, self.len);
         let sector = u64::from(self.sector_size);
@@ -520,6 +1114,9 @@ impl BlockTarget for Decrypted {
                 reason: "this encrypted volume was opened for reading only".into(),
             });
         };
+        if self.integrity.is_some() {
+            return self.write_integrity_at(offset, buf);
+        }
         check_range(offset, buf.len(), self.len)?;
         let total = buf.len();
         let oob = || out_of_bounds(offset, total, self.len);
@@ -537,7 +1134,6 @@ impl BlockTarget for Decrypted {
             let index = at.checked_div(sector).ok_or_else(oob)?;
             let within =
                 usize::try_from(at.checked_rem(sector).ok_or_else(oob)?).map_err(|_| oob())?;
-            // At most MAX_RUN bytes of sectors per run, starting at `index`.
             let take = remaining.min(max_run.checked_sub(within).ok_or_else(oob)?);
             let end_in_run = within.checked_add(take).ok_or_else(oob)?;
             let span = end_in_run

@@ -9,5 +9,14 @@
 - `r10-offset-0.img` .. `r10-offset-3.img` — native offset=2 layout
   (`--layout=o2`) on four 2 MiB loop devices, same tags.
 
+- `reshape5-0.img` .. `reshape5-3.img` — four members of a native Linux md
+  RAID5 array (metadata 1.2, 64 KiB chunks, 4 MiB loop devices) frozen with
+  `sync_action=frozen` during a 3->4 disk reshape at `reshape_position=1920`
+  sectors, with `new_offset=-384` sectors. The logical array was filled with a
+  deterministic 1 MiB repeating pattern before the reshape started.
+
 `tests/md.rs` assembles each full array and a degraded three-member subset,
-checks the tags, and verifies degraded writes reach the surviving copy.
+checks the tags, and verifies degraded writes reach the surviving copy. It also
+assembles the reshape fixture, checks the old 6 MiB capacity and pattern across
+both the new-geometry and old-geometry sides of the reshape position, and
+writes through both sides.

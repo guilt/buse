@@ -986,10 +986,10 @@ fn lvm_rejects_unsupported_and_malformed_metadata() {
         volumes::LvmDevice::open(vec![dev_a, dev_b], "vg0/lv0")
     };
 
-    let unsupported = base.replace("type = \"striped\"", "type = \"thin\"");
+    let unsupported = base.replace("type = \"striped\"", "type = \"cache\"");
     let err = open_metadata(&unsupported)
         .err()
-        .expect("thin LV should fail");
+        .expect("unsupported LV type should fail");
     assert!(
         err.to_string().contains("unsupported segment type"),
         "{err}"

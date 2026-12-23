@@ -4,6 +4,37 @@ All notable changes to `buse` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and releases use
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- LVM2 thin pools and snapshots: dm-thin metadata B-trees (CRC32C-verified)
+  map virtual blocks to pool data chunks, including sparse holes and shared
+  copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures are
+  covered. Thin and snapshot LVs are read-only.
+- Linux md active reshape: arrays with `reshaping` metadata and
+  `new_offset` map sectors with the new geometry/offsets before
+  `reshape_position` and the old geometry/offsets after it (and the reverse
+  for backwards reshapes), keeping the old capacity until completion. Native
+  RAID5 3->4 reshaping fixtures included.
+- LUKS2 authenticated encryption (dm-integrity): `hmac(sha1|sha256|sha512)`
+  detached tags and `aead` AES-GCM with per-sector random IVs, including tag
+  verification on reads, tag regeneration on writes, and the dm-integrity
+  superblock/journal/tag/data area layout. Native `hmac-sha256` and
+  `aes-gcm-random` fixtures included.
+- LUKS2 online re-encryption metadata: accepts `online-reencrypt*`
+  requirements, ignores backup segments, selects only keyslots bound to the
+  active segment, and continues to open volumes after completed re-encryption.
+- LUKS2 XTS cipher agility for Serpent, Twofish, Camellia, ARIA, SM4,
+  Kuznyechik and Cast6 (plus existing AES-XTS/AES-CBC and GCM).
+- VeraCrypt system-encrypted volumes: detects the boot-area header at 0x7c00,
+  uses the SHA-256 boot or SHA-512 PBKDF2 KDF, exposes the encrypted area
+  read-only, and supports the existing XTS ciphers/cascades and PIM.
+- VeraCrypt hidden-volume write protection via `protect="<hidden key-spec>"`:
+  rejects writes overlapping the hidden volume's data range while allowing
+  other outer-volume writes; partially encrypted volumes are read-only.
+- Native fixtures for all of the above (LUKS2 integrity/re-encryption/serpent,
+  LVM thin/snapshot PVs, md active reshape, VeraCrypt system volume).
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

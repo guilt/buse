@@ -62,6 +62,7 @@
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location};
 
+pub mod integrity;
 pub mod kdf;
 pub mod luks;
 pub mod source;

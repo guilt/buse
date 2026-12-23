@@ -125,15 +125,15 @@ command and option.
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1 or RAID5/6 logical volume across physical volumes |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs read-only) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
-| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; degraded assembly where reconstructable) |
+| `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
-| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature) |
+| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD, re-encryption metadata) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `keyfile=`) |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`) |
 
 Wrap a nested driver in parentheses:
 
@@ -204,6 +204,7 @@ buse info 'filevault:"utf8:my password":(file:mac.img)'
 buse info 'veracrypt:env:VC_KEY:(file:volume.hc)'
 buse info 'veracrypt@pim=123;kdf=argon2:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@hidden=normal;protect="utf8:hidden password":"utf8:outer password":(file:volume.hc)'
 ```
 
 Linux md arrays can be assembled directly from their members:

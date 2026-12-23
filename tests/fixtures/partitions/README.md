@@ -29,6 +29,15 @@ reads, CLI `buse parts` output, and corruption handling.
 - `lvm-striped-a.pv`, `lvm-striped-b.pv` — native LVM2 physical volumes
   created by real `pvcreate`/`vgcreate`/`lvcreate -i 2 -I 8K` in a Linux
   guest, with a two-stripe logical volume and tags in the first chunks.
+- `lvm-raid1-a.pv`, `lvm-raid1-b.pv` — native LVM2 RAID1 physical volumes
+  with `rmeta`/`rimage` sub-LVs in a Linux guest.
+- `lvm-raid5-{a,b,c}.pv`, `lvm-raid6-{a,b,c,d,e}.pv` — native LVM2 RAID5
+  and RAID6 physical volumes (6 MiB each) created in a Linux guest, with
+  deterministic data and parity validated against Linux.
+- `lvm-thin-a.pv`, `lvm-thin-b.pv` — native LVM2 thin pool physical volumes
+  (8 MiB each) with a 2 MiB thin LV and snapshot, sparse holes and COW blocks
+  written through `/dev/vgthin2/thinlv` and `/dev/vgthin2/snap` in a Linux
+  guest; covers dm-thin metadata B-tree parsing and shared snapshot mappings.
 
 `scripts/vm-canary-freebsd.sh` boots an official FreeBSD cloud image under
 QEMU, creates a native BSD disklabel image inside the guest with `mdconfig` and

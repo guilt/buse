@@ -276,13 +276,13 @@ Rules:
 | `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
 | `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
-| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1 or RAID5/6 logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images and RAID5/6 with parity across one or more PVs |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs are read-only |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
-| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10 |
-| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec |
+| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry |
+| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard or hidden VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `keyfile=` (repeatable); PBKDF2 SHA-512/SHA-256, Argon2id, keyfiles, single XTS ciphers and cascades; `truecrypt` alias |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2 SHA-512/SHA-256 (and SHA-256 boot for system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are read-only; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below |
 
@@ -376,11 +376,17 @@ format drivers.
   slice tags, in both the SPARC VTOC_8 layout (sector 0, 8 slices, cylinder
   offsets) and the x86/illumos VTOC_16 layout (sector 1, little-endian, 16
   slices, sector offsets).
-- **LVM2:** physical volume label, PV header, metadata area (MDA), and linear,
-  striped or mirrored logical volumes (`stripe_count >= 1`, `stripe_size`
-  chunk rotation across PVs, or mirror images across PVs).
+- **LVM2:** physical volume label, PV header, metadata area (MDA), linear,
+  striped, mirrored, RAID1/5/6 and thin/snapshot logical volumes
+  (`stripe_count >= 1`, `stripe_size` chunk rotation across PVs, mirror images
+  across PVs, or dm-thin metadata B-trees with shared snapshot blocks).
+  Thin/snapshot LVs are exposed read-only because allocating or COW-updating
+  dm-thin metadata is not implemented; select a thin LV, not the thin pool
+  itself.
 
-Not implemented: Sun extended VTOC features, LVM thin and snapshot LVs. LVM RAID5/RAID6 use the default LVM layouts (left-symmetric / rotating-zero-restart).
+Not implemented: Sun extended VTOC features, LVM thin metadata writes. LVM
+RAID5/RAID6 use the default LVM layouts (left-symmetric /
+rotating-zero-restart).
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and
 filesystem-level encryption (including APFS-native encryption and FileVault on
@@ -449,7 +455,7 @@ decrypted payload as a normal `BlockDevice` (so `info`, `parts`, `nbd` and
 `attach` work on it):
 
 ```sh
-# LUKS1 / LUKS2 (AES-XTS and AES-CBC)
+# LUKS1 / LUKS2 (XTS/CBC, optional dm-integrity HMAC/AEAD tags)
 buse info 'luks:env:LUKS_KEY:(file:disk.img)'
 buse parts 'luks:env:LUKS_KEY:(file:disk.img)'   # parse a GPT inside LUKS
 buse nbd 'luks:env:LUKS_KEY:(file:disk.img)' --export unlocked
@@ -474,6 +480,9 @@ buse info 'veracrypt@keyfile=/path/key.bin:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@kdf=argon2;pim=12:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@hidden=hidden:"utf8:hidden password":(file:volume.hc)'
 buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
+buse info 'veracrypt@hidden=normal;protect="utf8:hidden password":"utf8:outer password":(file:volume.hc)'
+# System-encrypted volume image (boot header at 0x7c00; read-only)
+buse info 'veracrypt@pim=1:"utf8:system password":(file:system-disk.img)'
 ```
 
 VeraCrypt options use `;` between fields, e.g.
@@ -490,19 +499,31 @@ Notes:
 - `buse info` opens read-only. `nbd`/`attach` open writable by default; writes
   re-encrypt through the volume layer. Some formats fall back to read-only when
   their metadata/state does not permit safe writes.
+- LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC or
+  AES-GCM tags on read and regenerate tags on write; corrupt tags fail with an
+  authentication error. LUKS2 metadata with backup segments from an initialized
+  online re-encryption (`online-reencrypt*` requirements) is accepted for the
+  active segment; in-progress hotzone/multi-key segments are rejected until
+  re-encryption completes or the format is resumed with cryptsetup.
 - `corestorage` is accepted as an alias for `filevault`; `truecrypt` is an
   alias for `veracrypt`.
 - FileVault 2 is supported through its CoreStorage outer container (the HFS+
   era format). Modern APFS-native FileVault encryption is stored inside APFS
   volume metadata rather than an outer CoreStorage container and is out of
   scope (see the filesystem scope note above).
-- VeraCrypt support covers standard and hidden volumes using primary headers,
-  PBKDF2-HMAC-SHA512/SHA256 or Argon2id, PIM 0–65535, keyfiles, and the
-  256-bit XTS ciphers AES, Serpent, Twofish, Camellia and Kuznyechik plus all
-  of VeraCrypt's cipher cascades (for example AES-Twofish-Serpent).
-  System-encrypted VeraCrypt volumes and hidden-volume write protection
-  (mounting the outer volume read-only while protecting the hidden volume) are
-  rejected or not enforced. Backup headers can be selected with `backup=`.
+- VeraCrypt support covers standard, hidden and system-encrypted volumes:
+  primary and `backup=` headers, PBKDF2-HMAC-SHA512/SHA256 (and the system
+  SHA-256 boot KDF) or Argon2id, PIM 0–65535, keyfiles, the 256-bit XTS
+  ciphers AES, Serpent, Twofish, Camellia and Kuznyechik plus all of
+  VeraCrypt's cipher cascades (for example AES-Twofish-Serpent), and
+  partially encrypted volumes read-only. A system-encrypted image is detected
+  by its header at offset 0x7c00 (the last sector of the 63-sector boot area)
+  and is always exposed read-only; encrypted data begins at the header's
+  encrypted-area start. Hidden-volume write protection is enabled with
+  `protect="<hidden key-spec>"` on an outer standard volume: writes overlapping
+  the hidden volume's data range are rejected while other outer-volume writes
+  remain allowed. `system=` is detected automatically; system volumes have no
+  hidden/backup headers.
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
 
@@ -518,9 +539,12 @@ RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
 RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
 Clustered-array metadata is accepted for single-host access, and arrays with
 write-intent-journal metadata are assembled from their data members (the
-journal member is skipped; journal replay is not implemented). Active reshape
-metadata, spare/faulty members and unknown layouts are rejected with a clear
-error.
+journal member is skipped; journal replay is not implemented). Arrays with an
+active reshape (`reshape_position`, disk-count/layout/chunk changes and
+per-member `new_offset`) map sectors before the reshape position with the new
+geometry and sectors after it with the old geometry (or the reverse for a
+backwards reshape), with the kernel's old capacity during the reshape.
+Spare/faulty members and unknown layouts are rejected with a clear error.
 
 ```sh
 # Inspect and serve a three-disk RAID-5 array
@@ -614,11 +638,11 @@ buse nbd disk.raw --unix /tmp/buse.sock --export raw
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
 | `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
-| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1 or RAID5/6 LV (thin/snapshot LVs are rejected). |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1, RAID5/6, thin or snapshot LV (thin/snapshot LVs are read-only; select the thin LV, not its pool). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
-| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=` and `keyfile=` options and remember that PBKDF2 is the default KDF. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
+| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system-encrypted images use the boot header at 0x7c00 and are read-only (SHA-256 boot/SHA-512 PBKDF2). For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | macOS attaches image files; serve the backend with `buse nbd` instead. |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |

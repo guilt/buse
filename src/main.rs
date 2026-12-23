@@ -65,25 +65,28 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
-                                        clustered/journal metadata accepted)
-    luks:\"<key-spec>\":(<image>)         unlock LUKS1/LUKS2 (crypto feature)
+                                        active reshape; clustered/journal metadata)
+    luks:\"<key-spec>\":(<image>)         unlock LUKS1/LUKS2 (crypto feature;
+                                        XTS/CBC ciphers, dm-integrity HMAC/AEAD,
+                                        re-encryption metadata)
     bitlocker:\"<key-spec>\":(<image>)    unlock BitLocker password/recovery,
                                         clear-key or startup-key (.bek/32-byte
                                         key) volume; Elephant diffuser supported
     filevault:\"<key-spec>\":(<image>)    unlock Apple CoreStorage/FileVault 2
                                         volume (crypto feature)
     veracrypt[@opts]:\"<key-spec>\":(<image>)
-                                        unlock VeraCrypt volume (crypto
-                                        feature; opts: pim=,hidden=,kdf=,
-                                        backup=,keyfile=; PBKDF2/Argon2id,
-                                        cascades)
+                                        unlock VeraCrypt standard/hidden/system
+                                        volume (crypto feature; opts: pim=,
+                                        hidden=,kdf=,backup=,protect=,keyfile=;
+                                        PBKDF2/Argon2id, cascades; system read-only)
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
     apm@N:(<disk>)                       slice Apple Partition Map entry N
     disklabel@N:(<disk>)                 slice BSD disklabel partition N
     disklabel64@N:(<disk>)               slice DragonFly BSD disklabel64 partition N
     vtoc@N:(<disk>)                      slice Sun VTOC partition N (SPARC/x86)
-    lvm@VG/LV:(<pv>),(<pv>)              Linux LVM2 linear/striped/mirror/RAID1/5/6 LV
+    lvm@VG/LV:(<pv>),(<pv>)              Linux LVM2 linear/striped/mirror/RAID1/5/6/
+                                        thin/snapshot LV (thin/snapshot read-only)
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
     qcow2:<image> / vmdk:<image>         qcow2 / VMware sparse image wrappers

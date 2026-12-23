@@ -3,6 +3,7 @@
 //! without the `crypto` feature.
 
 use crate::error::{Error, Result};
+use crate::keys::KeySpec;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -45,6 +46,7 @@ pub struct VeraCryptOptions {
     pub hidden: VeraCryptHidden,
     pub kdf: VeraCryptKdf,
     pub backup: VeraCryptBackup,
+    pub protect: Option<KeySpec>,
     pub keyfiles: Vec<PathBuf>,
 }
 
@@ -55,6 +57,7 @@ impl VeraCryptOptions {
         let mut seen_hidden = false;
         let mut seen_kdf = false;
         let mut seen_backup = false;
+        let mut seen_protect = false;
         for part in split_options(spec)? {
             let part = part.trim();
             if part.is_empty() {
@@ -127,6 +130,16 @@ impl VeraCryptOptions {
                         }
                     };
                 }
+                "protect" => {
+                    if seen_protect {
+                        return Err(Error::invalid("veracrypt: duplicate protect option"));
+                    }
+                    seen_protect = true;
+                    if value.is_empty() {
+                        return Err(Error::invalid("veracrypt: empty protect key specification"));
+                    }
+                    options.protect = Some(KeySpec::parse(&value)?);
+                }
                 "keyfile" => {
                     if value.is_empty() {
                         return Err(Error::invalid("veracrypt: empty keyfile path"));
@@ -178,6 +191,9 @@ impl VeraCryptOptions {
                     VeraCryptBackup::Auto => "auto",
                 }
             ));
+        }
+        if let Some(protect) = &self.protect {
+            parts.push(format!("protect={}", format_value(&protect.to_string())));
         }
         for keyfile in &self.keyfiles {
             let text = keyfile.to_string_lossy();

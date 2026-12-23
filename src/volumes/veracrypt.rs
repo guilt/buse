@@ -38,6 +38,9 @@ const DEFAULT_ITERATIONS: u32 = 500_000;
 const KEYFILE_POOL_LEGACY_SIZE: usize = 64;
 const KEYFILE_POOL_SIZE: usize = 128;
 const KEYFILE_MAX_READ_LEN: u64 = 1024 * 1024;
+/// Last sector of VeraCrypt's 63-sector boot loader area holds the system
+/// encryption header.
+const SYSTEM_HEADER_OFFSET: u64 = 62 * 512;
 
 struct Algorithm {
     name: &'static str,
@@ -203,7 +206,11 @@ fn be_u64(b: &[u8]) -> u64 {
 struct HeaderInfo {
     sector_size: u32,
     data_offset: u64,
-    data_len: u64,
+    volume_size: u64,
+    encrypted_len: u64,
+    hidden: bool,
+    system: bool,
+    partial: bool,
     algorithm: &'static Algorithm,
     data_key: Zeroizing<Vec<u8>>,
 }
@@ -212,6 +219,7 @@ struct HeaderInfo {
 enum HeaderKind {
     Normal,
     Hidden,
+    System,
 }
 
 fn parse_decrypted(
@@ -251,18 +259,18 @@ fn parse_decrypted(
     } else {
         be_u32(&plain[64..68])
     };
-    if flags & 0x1 != 0 {
-        return Err(Error::unsupported(
-            "veracrypt: system-encrypted volumes are not supported",
-        ));
-    }
-    if flags & 0x2 != 0 || data_len != volume_size {
-        return Err(Error::unsupported(
-            "veracrypt: in-place-encrypted or partially encrypted volumes are not supported",
-        ));
+    let system = kind == HeaderKind::System;
+    if (flags & 0x1 != 0) != system {
+        return Ok(None);
     }
     let is_hidden = hidden_size != 0;
-    if (kind == HeaderKind::Hidden) != is_hidden {
+    if system {
+        if is_hidden {
+            return Err(Error::unsupported(
+                "veracrypt: hidden system-encrypted volumes are not supported",
+            ));
+        }
+    } else if (kind == HeaderKind::Hidden) != is_hidden {
         return Ok(None);
     }
     if is_hidden && hidden_size != volume_size {
@@ -279,20 +287,34 @@ fn parse_decrypted(
         )));
     }
     let sector_size_u64 = u64::from(sector_size);
-    if !data_offset.is_multiple_of(sector_size_u64)
+    if volume_size == 0
+        || !volume_size.is_multiple_of(sector_size_u64)
         || data_len == 0
+        || data_len > volume_size
         || !data_len.is_multiple_of(sector_size_u64)
+        || !data_offset.is_multiple_of(sector_size_u64)
     {
         return Err(Error::invalid(
             "veracrypt: invalid data area offset or length",
         ));
     }
+    if system && data_offset < SYSTEM_HEADER_OFFSET + HEADER_LEN as u64 {
+        return Err(Error::invalid(
+            "veracrypt: system-encrypted data area overlaps the boot header area",
+        ));
+    }
     if data_offset
-        .checked_add(data_len)
+        .checked_add(volume_size)
         .is_none_or(|end| end > dev_size)
     {
         return Err(Error::invalid(
             "veracrypt: encrypted data area extends past the device",
+        ));
+    }
+    let partial = flags & 0x2 != 0 || data_len != volume_size;
+    if is_hidden && partial {
+        return Err(Error::unsupported(
+            "veracrypt: partially encrypted hidden volumes are not supported",
         ));
     }
     let required = algorithm.required_key_len();
@@ -306,7 +328,11 @@ fn parse_decrypted(
     Ok(Some(HeaderInfo {
         sector_size,
         data_offset,
-        data_len,
+        volume_size,
+        encrypted_len: data_len,
+        hidden: is_hidden,
+        system,
+        partial,
         algorithm,
         data_key,
     }))
@@ -342,14 +368,23 @@ fn argon2_params(pim: u32) -> (u32, u32) {
 enum Kdf {
     Sha512,
     Sha256,
+    /// VeraCrypt's pre-boot SHA-256 KDF uses a different iteration formula.
+    Sha256Boot,
     Argon2,
 }
 
-fn kdf_order(mode: VeraCryptKdf) -> &'static [Kdf] {
-    match mode {
-        VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256],
-        VeraCryptKdf::Argon2 => &[Kdf::Argon2],
-        VeraCryptKdf::Auto => &[Kdf::Sha512, Kdf::Sha256, Kdf::Argon2],
+fn kdf_order(mode: VeraCryptKdf, system: bool) -> &'static [Kdf] {
+    if system {
+        match mode {
+            VeraCryptKdf::Pbkdf2 | VeraCryptKdf::Auto => &[Kdf::Sha512, Kdf::Sha256Boot],
+            VeraCryptKdf::Argon2 => &[Kdf::Argon2],
+        }
+    } else {
+        match mode {
+            VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256],
+            VeraCryptKdf::Argon2 => &[Kdf::Argon2],
+            VeraCryptKdf::Auto => &[Kdf::Sha512, Kdf::Sha256, Kdf::Argon2],
+        }
     }
 }
 
@@ -367,6 +402,15 @@ fn derive_header_key(
         }
         Kdf::Sha256 => {
             let iterations = pbkdf2_iterations(pim)?;
+            pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
+        }
+        Kdf::Sha256Boot => {
+            let iterations = if pim == 0 {
+                200_000u32
+            } else {
+                pim.checked_mul(2048)
+                    .ok_or_else(|| Error::invalid("veracrypt: PIM is too large"))?
+            };
             pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
         }
         Kdf::Argon2 => {
@@ -550,6 +594,11 @@ fn header_candidates(
             }
         }
     }
+    // System-encrypted volumes have no hidden/backup header; the header sits
+    // in the last sector of the 63-sector boot loader area.
+    if !matches!(hidden, VeraCryptHidden::Hidden) && !matches!(backup, VeraCryptBackup::Backup) {
+        push(SYSTEM_HEADER_OFFSET, HeaderKind::System);
+    }
     out
 }
 
@@ -579,7 +628,8 @@ fn parse_header(
         let salt = &raw[..SALT_LEN];
         let mut encrypted = [0u8; ENCRYPTED_HEADER_LEN];
         encrypted.copy_from_slice(&raw[SALT_LEN..]);
-        for kdf in kdf_order(options.kdf) {
+        let system = kind == HeaderKind::System;
+        for kdf in kdf_order(options.kdf, system) {
             let mut header_key = Zeroizing::new(vec![0u8; HEADER_KEY_LEN]);
             derive_header_key(*kdf, &password, salt, options.pim, &mut header_key)?;
             for algorithm in ALGORITHMS {
@@ -619,26 +669,30 @@ struct VeraCryptVolume {
     base_unit: u64,
     block_size: u32,
     size: u64,
+    encrypted_len: u64,
+    protected_range: Option<(u64, u64)>,
     read_only: bool,
     lock: Mutex<()>,
 }
 
 impl VeraCryptVolume {
     fn read_unit(&self, unit: u64, buf: &mut [u8; 512]) -> Result<()> {
+        let relative = unit
+            .checked_mul(512)
+            .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?;
         let off = self
             .data_offset
-            .checked_add(
-                unit.checked_mul(512)
-                    .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?,
-            )
+            .checked_add(relative)
             .ok_or_else(|| Error::invalid("veracrypt: offset overflows"))?;
         self.inner.read_at(off, buf)?;
-        self.cipher.decrypt_sector(
-            buf,
-            self.base_unit
-                .checked_add(unit)
-                .ok_or_else(|| Error::invalid("veracrypt: sector index overflows"))?,
-        );
+        if relative < self.encrypted_len {
+            self.cipher.decrypt_sector(
+                buf,
+                self.base_unit
+                    .checked_add(unit)
+                    .ok_or_else(|| Error::invalid("veracrypt: sector index overflows"))?,
+            );
+        }
         Ok(())
     }
 
@@ -700,6 +754,20 @@ impl BlockDevice for VeraCryptVolume {
         if buf.is_empty() {
             return Ok(());
         }
+        if let Some((start, end)) = self.protected_range {
+            let write_start = self
+                .data_offset
+                .checked_add(offset)
+                .ok_or_else(|| Error::invalid("veracrypt: write range overflows"))?;
+            let write_end = write_start
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| Error::invalid("veracrypt: write range overflows"))?;
+            if write_start < end && write_end > start {
+                return Err(Error::invalid(
+                    "veracrypt: write overlaps the protected hidden-volume data range",
+                ));
+            }
+        }
         let _guard = self.lock.lock().expect("veracrypt lock poisoned");
         let mut pos = offset;
         while !buf.is_empty() {
@@ -746,8 +814,37 @@ pub(crate) fn open_with_options(
     options: &VeraCryptOptions,
 ) -> Result<Arc<dyn BlockDevice>> {
     let header = parse_header(&*member, key, options)?;
+    if header.system && options.protect.is_some() {
+        return Err(Error::invalid(
+            "veracrypt: hidden-volume write protection does not apply to system-encrypted volumes",
+        ));
+    }
+    let protected_range = if let Some(protect) = &options.protect {
+        if header.hidden {
+            return Err(Error::invalid(
+                "veracrypt: hidden-volume write protection applies to an outer standard volume",
+            ));
+        }
+        let protect_key = Zeroizing::new(protect.resolve()?);
+        let mut protect_options = options.clone();
+        protect_options.hidden = VeraCryptHidden::Hidden;
+        protect_options.protect = None;
+        let hidden = parse_header(&*member, &protect_key, &protect_options)?;
+        if !hidden.hidden {
+            return Err(Error::invalid(
+                "veracrypt: hidden-volume protection header is not a hidden volume",
+            ));
+        }
+        let end = hidden
+            .data_offset
+            .checked_add(hidden.volume_size)
+            .ok_or_else(|| Error::invalid("veracrypt: protected range overflows"))?;
+        Some((hidden.data_offset, end))
+    } else {
+        None
+    };
     let cipher = build_algorithm_cipher(header.algorithm, &header.data_key)?;
-    let read_only = read_only || member.read_only();
+    let read_only = read_only || member.read_only() || header.system || header.partial;
     let base_unit = header.data_offset / 512;
     Ok(Arc::new(VeraCryptVolume {
         inner: member,
@@ -755,7 +852,9 @@ pub(crate) fn open_with_options(
         data_offset: header.data_offset,
         base_unit,
         block_size: header.sector_size,
-        size: header.data_len,
+        size: header.volume_size,
+        encrypted_len: header.encrypted_len,
+        protected_range,
         read_only,
         lock: Mutex::new(()),
     }))

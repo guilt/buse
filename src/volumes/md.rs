@@ -21,7 +21,9 @@ const ROLE_MAX: u16 = 0xff00;
 const MD_SUPER_BYTES: usize = 4096;
 
 const FEATURE_RESHAPE_ACTIVE: u32 = 1 << 2;
+const FEATURE_RESHAPE_BACKWARDS: u32 = 1 << 5;
 const FEATURE_NEW_OFFSET: u32 = 1 << 6;
+const MAX_SECTOR: u64 = u64::MAX;
 
 fn le_u16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
@@ -77,6 +79,16 @@ fn checksum_v0(buf: &[u8]) -> u32 {
     fold_checksum(sum)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reshape {
+    position: u64,
+    delta_disks: i32,
+    new_level: i32,
+    new_layout: u32,
+    new_chunk_sectors: u64,
+    backwards: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Superblock {
     major: u8,
@@ -86,8 +98,10 @@ struct Superblock {
     chunk_sectors: u64,
     raid_disks: usize,
     data_offset_sectors: u64,
+    new_data_offset_sectors: u64,
     component_sectors: u64,
     role: usize,
+    reshape: Option<Reshape>,
 }
 
 fn parse_superblock(buf: &[u8], offset: u64) -> Result<Option<Superblock>> {
@@ -124,20 +138,9 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
         )));
     }
     let feature_map = le_u32(&buf[8..12]);
-    if feature_map & FEATURE_RESHAPE_ACTIVE != 0 {
-        return Err(Error::unsupported(
-            "md: active array reshape is not supported",
-        ));
-    }
-    let new_offset = le_u32(&buf[124..128]) as i32;
-    if feature_map & FEATURE_NEW_OFFSET != 0 && new_offset != 0 {
-        return Err(Error::unsupported(
-            "md: arrays with a pending offset change are not supported",
-        ));
-    }
-
     let level = le_u32(&buf[72..76]) as i32;
     let layout = le_u32(&buf[76..80]);
+    let size = le_u64(&buf[80..88]);
     let chunk_sectors = u64::from(le_u32(&buf[88..92]));
     let raid_disks = le_u32(&buf[92..96]) as usize;
     if raid_disks == 0 || raid_disks > max_dev {
@@ -151,6 +154,74 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
             "md: dev_number {dev_number} exceeds max_dev {max_dev}"
         )));
     }
+    let reshape_active = feature_map & FEATURE_RESHAPE_ACTIVE != 0;
+    let reshape_position = le_u64(&buf[104..112]);
+    let new_level = le_u32(&buf[100..104]) as i32;
+    let delta_disks = le_u32(&buf[112..116]) as i32;
+    let new_layout = le_u32(&buf[116..120]);
+    let new_chunk_sectors = u64::from(le_u32(&buf[120..124]));
+    let new_offset = le_u32(&buf[124..128]) as i32;
+    let backwards_flag = feature_map & FEATURE_RESHAPE_BACKWARDS != 0;
+    if reshape_active
+        && reshape_position == MAX_SECTOR
+        && (delta_disks != 0
+            || new_level != level
+            || new_layout != layout
+            || new_chunk_sectors != chunk_sectors
+            || (feature_map & (FEATURE_NEW_OFFSET | FEATURE_RESHAPE_BACKWARDS)) != 0)
+    {
+        return Err(Error::invalid(
+            "md: inconsistent reshape state in superblock",
+        ));
+    }
+    let reshape = if reshape_active && reshape_position != MAX_SECTOR {
+        if new_level != level {
+            return Err(Error::unsupported(format!(
+                "md: reshape from RAID level {level} to {new_level} is not supported"
+            )));
+        }
+        let old_disks_i64 = i64::try_from(raid_disks)
+            .ok()
+            .and_then(|n| n.checked_sub(i64::from(delta_disks)))
+            .filter(|&n| n > 0 && usize::try_from(n).is_ok_and(|n| n <= max_dev))
+            .ok_or_else(|| {
+                Error::invalid("md: reshape delta_disks produces invalid old disk count")
+            })?;
+        let old_disks = old_disks_i64 as usize;
+        let backwards = delta_disks < 0 || (delta_disks == 0 && backwards_flag);
+        validate_level(level, old_disks, chunk_sectors, layout)?;
+        validate_level(new_level, raid_disks, new_chunk_sectors, new_layout)?;
+        Some(Reshape {
+            position: reshape_position,
+            delta_disks,
+            new_level,
+            new_layout,
+            new_chunk_sectors,
+            backwards,
+        })
+    } else {
+        None
+    };
+    let data_offset_sectors = le_u64(&buf[128..136]);
+    let new_data_offset_sectors = if reshape.is_some() && feature_map & FEATURE_NEW_OFFSET != 0 {
+        let base = i64::try_from(data_offset_sectors)
+            .map_err(|_| Error::invalid("md: data_offset is too large"))?;
+        base.checked_add(i64::from(new_offset))
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| Error::invalid("md: new data offset is invalid"))?
+    } else {
+        data_offset_sectors
+    };
+    let role_limit = if let Some(reshape) = &reshape {
+        let old_disks = i64::try_from(raid_disks)
+            .ok()
+            .and_then(|n| n.checked_sub(i64::from(reshape.delta_disks)))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(raid_disks);
+        raid_disks.max(old_disks)
+    } else {
+        raid_disks
+    };
     let role_raw = le_u16(&buf[256 + dev_number * 2..258 + dev_number * 2]);
     let role = if role_raw == ROLE_JOURNAL {
         usize::MAX
@@ -166,16 +237,15 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
             )));
         }
         let role = role_raw as usize;
-        if role >= raid_disks {
+        if role >= role_limit {
             return Err(Error::invalid(format!(
-                "md: member role {role} is outside raid_disks {raid_disks}"
+                "md: member role {role} is outside raid_disks {role_limit}"
             )));
         }
         role
     };
+    validate_level(level, raid_disks, chunk_sectors, layout)?;
 
-    let size = le_u64(&buf[80..88]);
-    let data_offset_sectors = le_u64(&buf[128..136]);
     let data_size = le_u64(&buf[136..144]);
     let component_sectors = if level <= 0 {
         if data_size > 0 {
@@ -189,7 +259,6 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
     if component_sectors == 0 {
         return Err(Error::invalid("md: member has zero usable size"));
     }
-    validate_level(level, raid_disks, chunk_sectors, layout)?;
 
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&buf[16..32]);
@@ -201,8 +270,10 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
         chunk_sectors,
         raid_disks,
         data_offset_sectors,
+        new_data_offset_sectors,
         component_sectors,
         role,
+        reshape,
     })
 }
 
@@ -268,8 +339,10 @@ fn parse_v0(buf: &[u8], _offset: u64) -> Result<Superblock> {
         chunk_sectors,
         raid_disks,
         data_offset_sectors: 0,
+        new_data_offset_sectors: 0,
         component_sectors,
         role,
+        reshape: None,
     })
 }
 
@@ -361,6 +434,7 @@ fn find_superblock(dev: &dyn BlockDevice) -> Result<Superblock> {
 struct Member {
     dev: Arc<dyn BlockDevice>,
     data_offset_sectors: u64,
+    new_data_offset_sectors: u64,
     component_sectors: u64,
 }
 
@@ -375,14 +449,122 @@ struct Raid10Geom {
     stride_sectors: u64,
 }
 
-/// An assembled Linux md array exposed as a [`BlockDevice`].
-pub struct MdDevice {
-    members: Vec<Option<Member>>,
+#[derive(Clone)]
+struct Geometry {
     level: i32,
     layout: u32,
     chunk_sectors: u64,
     raid_disks: usize,
     raid10: Raid10Geom,
+}
+
+fn build_geometry(
+    level: i32,
+    layout: u32,
+    chunk_sectors: u64,
+    raid_disks: usize,
+    component_sectors: u64,
+) -> Result<(Geometry, u64)> {
+    validate_level(level, raid_disks, chunk_sectors, layout)?;
+    let raid10 = if level == 10 {
+        let near = u64::from(layout & 0xff);
+        let far = u64::from((layout >> 8) & 0xff);
+        let far_offset = layout & (1 << 16) != 0;
+        let far_sets = layout >> 17;
+        let far_set_size = match far_sets {
+            0 => raid_disks,
+            1 => usize::try_from((raid_disks as u64) / far)
+                .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
+            2 => usize::try_from(near * far)
+                .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
+            _ => unreachable!("validated"),
+        };
+        if far_set_size == 0 || far_set_size > raid_disks {
+            return Err(Error::invalid("md: invalid RAID10 far-set geometry"));
+        }
+        let last_far_set_start = (raid_disks / far_set_size - 1) * far_set_size;
+        let last_far_set_size = far_set_size + (raid_disks % far_set_size);
+        let component_chunks = component_sectors / chunk_sectors;
+        let mut chunks = component_chunks / far;
+        chunks = chunks
+            .checked_mul(raid_disks as u64)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+        chunks /= near;
+        chunks = chunks
+            .checked_mul(near * far)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+        chunks = chunks
+            .checked_add(raid_disks as u64 - 1)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?
+            / raid_disks as u64;
+        let stride_sectors = if far_offset {
+            chunk_sectors
+        } else {
+            (chunks / far)
+                .checked_mul(chunk_sectors)
+                .ok_or_else(|| Error::invalid("md: RAID10 stride overflows"))?
+        };
+        Raid10Geom {
+            near: near as u32,
+            far: far as u32,
+            far_offset,
+            far_set_size,
+            last_far_set_start,
+            last_far_set_size,
+            stride_sectors,
+        }
+    } else {
+        Raid10Geom::default()
+    };
+
+    let array_sectors = match level {
+        -1 => component_sectors,
+        0 => (raid_disks as u64)
+            .checked_mul(component_sectors)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?,
+        1 => component_sectors,
+        4 | 5 => ((raid_disks as u64) - 1)
+            .checked_mul(component_sectors)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?,
+        6 => ((raid_disks as u64) - 2)
+            .checked_mul(component_sectors)
+            .ok_or_else(|| Error::invalid("md: array size overflows"))?,
+        10 => {
+            let near = u64::from(layout & 0xff);
+            let far = u64::from((layout >> 8) & 0xff);
+            let chunks = component_sectors / chunk_sectors;
+            let array_chunks = chunks
+                .checked_div(far)
+                .and_then(|value| value.checked_mul(raid_disks as u64))
+                .and_then(|value| value.checked_div(near))
+                .ok_or_else(|| Error::invalid("md: array size overflows"))?;
+            array_chunks
+                .checked_mul(chunk_sectors)
+                .ok_or_else(|| Error::invalid("md: array size overflows"))?
+        }
+        _ => unreachable!(),
+    };
+    Ok((
+        Geometry {
+            level,
+            layout,
+            chunk_sectors,
+            raid_disks,
+            raid10,
+        },
+        array_sectors,
+    ))
+}
+
+/// An assembled Linux md array exposed as a [`BlockDevice`].
+pub struct MdDevice {
+    members: Vec<Option<Member>>,
+    /// Geometry currently used behind the reshape position, or the only
+    /// geometry for an array that is not reshaping.
+    old: Geometry,
+    /// New geometry for sectors behind the reshape position.
+    new_geometry: Option<Geometry>,
+    reshape: Option<Reshape>,
     size: u64,
     read_only: bool,
     io_lock: Mutex<()>,
@@ -413,6 +595,16 @@ impl MdDevice {
                     sb.data_offset_sectors, end
                 )));
             }
+            let new_end = sb
+                .new_data_offset_sectors
+                .checked_add(sb.component_sectors)
+                .ok_or_else(|| Error::invalid("md: member new data range overflows"))?;
+            if new_end > dev_sectors {
+                return Err(Error::invalid(format!(
+                    "md: member {idx} new data range {}..{} sectors exceeds device size {dev_sectors} sectors",
+                    sb.new_data_offset_sectors, new_end
+                )));
+            }
             infos.push((idx, sb));
         }
         if infos.is_empty() {
@@ -428,11 +620,17 @@ impl MdDevice {
                 || sb.layout != first.layout
                 || sb.chunk_sectors != first.chunk_sectors
                 || sb.raid_disks != first.raid_disks
+                || sb.reshape != first.reshape
             {
                 return Err(Error::invalid(format!(
                     "md: member {idx} metadata does not match the array metadata"
                 )));
             }
+        }
+        if first.reshape.is_some() && first.level == -1 {
+            return Err(Error::unsupported(
+                "md: active reshape of a linear array is not supported",
+            ));
         }
         validate_level(
             first.level,
@@ -440,8 +638,20 @@ impl MdDevice {
             first.chunk_sectors,
             first.layout,
         )?;
+        let old_disks = first
+            .reshape
+            .as_ref()
+            .map(|reshape| {
+                i64::try_from(first.raid_disks)
+                    .ok()
+                    .and_then(|n| n.checked_sub(i64::from(reshape.delta_disks)))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::invalid("md: invalid old raid_disks in reshape"))
+            })
+            .transpose()?
+            .unwrap_or(first.raid_disks);
 
-        let mut roles: Vec<Option<Member>> = vec![None; first.raid_disks];
+        let mut roles: Vec<Option<Member>> = vec![None; first.raid_disks.max(old_disks)];
         for (idx, sb) in infos {
             if roles[sb.role].is_some() {
                 return Err(Error::invalid(format!(
@@ -452,6 +662,7 @@ impl MdDevice {
             roles[sb.role] = Some(Member {
                 dev: members[idx].clone(),
                 data_offset_sectors: sb.data_offset_sectors,
+                new_data_offset_sectors: sb.new_data_offset_sectors,
                 component_sectors: sb.component_sectors,
             });
         }
@@ -464,7 +675,7 @@ impl MdDevice {
         let present = roles.iter().filter(|m| m.is_some()).count();
         let max_missing = match first.level {
             -1 | 0 => 0,
-            1 | 10 => first.raid_disks - 1,
+            1 | 10 => roles.len().saturating_sub(1),
             4 | 5 => 1,
             6 => 2,
             _ => 0,
@@ -513,85 +724,29 @@ impl MdDevice {
             ));
         }
 
-        let raid10 = if first.level == 10 {
-            let near = u64::from(first.layout & 0xff);
-            let far = u64::from((first.layout >> 8) & 0xff);
-            let far_offset = first.layout & (1 << 16) != 0;
-            let far_sets = first.layout >> 17;
-            let far_set_size = match far_sets {
-                0 => first.raid_disks,
-                1 => usize::try_from((first.raid_disks as u64) / far)
-                    .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
-                2 => usize::try_from(near * far)
-                    .map_err(|_| Error::invalid("md: RAID10 far-set size overflows"))?,
-                _ => unreachable!("validated"),
-            };
-            if far_set_size == 0 || far_set_size > first.raid_disks {
-                return Err(Error::invalid("md: invalid RAID10 far-set geometry"));
+        let (old, old_array_sectors) = build_geometry(
+            first.level,
+            first.layout,
+            first.chunk_sectors,
+            old_disks,
+            component_sectors,
+        )?;
+        let new_geometry = if let Some(reshape) = &first.reshape {
+            let (new, new_array_sectors) = build_geometry(
+                reshape.new_level,
+                reshape.new_layout,
+                reshape.new_chunk_sectors,
+                first.raid_disks,
+                component_sectors,
+            )?;
+            if new_array_sectors == 0 {
+                return Err(Error::invalid("md: new array geometry has zero size"));
             }
-            let last_far_set_start = (first.raid_disks / far_set_size - 1) * far_set_size;
-            let last_far_set_size = far_set_size + (first.raid_disks % far_set_size);
-            let component_chunks = component_sectors / first.chunk_sectors;
-            let mut chunks = component_chunks / far;
-            chunks = chunks
-                .checked_mul(first.raid_disks as u64)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?;
-            chunks /= near;
-            chunks = chunks
-                .checked_mul(near * far)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?;
-            chunks = chunks
-                .checked_add(first.raid_disks as u64 - 1)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?
-                / first.raid_disks as u64;
-            let stride_sectors = if far_offset {
-                first.chunk_sectors
-            } else {
-                (chunks / far)
-                    .checked_mul(first.chunk_sectors)
-                    .ok_or_else(|| Error::invalid("md: RAID10 stride overflows"))?
-            };
-            Raid10Geom {
-                near: near as u32,
-                far: far as u32,
-                far_offset,
-                far_set_size,
-                last_far_set_start,
-                last_far_set_size,
-                stride_sectors,
-            }
+            Some(new)
         } else {
-            Raid10Geom::default()
+            None
         };
-
-        let array_sectors = match first.level {
-            -1 => component_sectors,
-            0 => (first.raid_disks as u64)
-                .checked_mul(component_sectors)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?,
-            1 => component_sectors,
-            4 | 5 => ((first.raid_disks as u64) - 1)
-                .checked_mul(component_sectors)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?,
-            6 => ((first.raid_disks as u64) - 2)
-                .checked_mul(component_sectors)
-                .ok_or_else(|| Error::invalid("md: array size overflows"))?,
-            10 => {
-                let near = u64::from(first.layout & 0xff);
-                let far = u64::from((first.layout >> 8) & 0xff);
-                let chunks = component_sectors / first.chunk_sectors;
-                let array_chunks = chunks
-                    .checked_div(far)
-                    .and_then(|value| value.checked_mul(first.raid_disks as u64))
-                    .and_then(|value| value.checked_div(near))
-                    .ok_or_else(|| Error::invalid("md: array size overflows"))?;
-                array_chunks
-                    .checked_mul(first.chunk_sectors)
-                    .ok_or_else(|| Error::invalid("md: array size overflows"))?
-            }
-            _ => unreachable!(),
-        };
-        let size = array_sectors
+        let size = old_array_sectors
             .checked_mul(SECTOR)
             .ok_or_else(|| Error::invalid("md: array byte size overflows"))?;
         if size == 0 {
@@ -600,11 +755,9 @@ impl MdDevice {
         let read_only = roles.iter().flatten().any(|member| member.dev.read_only());
         Ok(Self {
             members: roles,
-            level: first.level,
-            layout: first.layout,
-            chunk_sectors: first.chunk_sectors,
-            raid_disks: first.raid_disks,
-            raid10,
+            old,
+            new_geometry,
+            reshape: first.reshape.clone(),
             size,
             read_only,
             io_lock: Mutex::new(()),
@@ -618,14 +771,18 @@ impl MdDevice {
             .is_some()
     }
 
-    fn member_offset(&self, role: usize, member_sector: u64) -> Result<u64> {
+    fn member_offset(&self, role: usize, member_sector: u64, new_offset: bool) -> Result<u64> {
         let member = self
             .members
             .get(role)
             .and_then(|member| member.as_ref())
             .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
-        let base = member
-            .data_offset_sectors
+        let data_offset = if new_offset {
+            member.new_data_offset_sectors
+        } else {
+            member.data_offset_sectors
+        };
+        let base = data_offset
             .checked_mul(SECTOR)
             .ok_or_else(|| Error::invalid("md: member data offset overflows"))?;
         let off = member_sector
@@ -635,8 +792,14 @@ impl MdDevice {
             .ok_or_else(|| Error::invalid("md: member byte offset overflows"))
     }
 
-    fn read_member(&self, role: usize, member_sector: u64, buf: &mut [u8; 512]) -> Result<()> {
-        let off = self.member_offset(role, member_sector)?;
+    fn read_member(
+        &self,
+        role: usize,
+        member_sector: u64,
+        buf: &mut [u8; 512],
+        new_offset: bool,
+    ) -> Result<()> {
+        let off = self.member_offset(role, member_sector, new_offset)?;
         let member = self
             .members
             .get(role)
@@ -645,8 +808,14 @@ impl MdDevice {
         member.dev.read_at(off, buf)
     }
 
-    fn write_member(&self, role: usize, member_sector: u64, buf: &[u8; 512]) -> Result<()> {
-        let off = self.member_offset(role, member_sector)?;
+    fn write_member(
+        &self,
+        role: usize,
+        member_sector: u64,
+        buf: &[u8; 512],
+        new_offset: bool,
+    ) -> Result<()> {
+        let off = self.member_offset(role, member_sector, new_offset)?;
         let member = self
             .members
             .get(role)
@@ -655,16 +824,33 @@ impl MdDevice {
         member.dev.write_at(off, buf)
     }
 
-    fn map_raid56(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
-        let chunk = sector / self.chunk_sectors;
-        let within = sector % self.chunk_sectors;
-        let n = self.raid_disks;
-        if self.level == 5 {
+    fn geometry_for(&self, sector: u64) -> (&Geometry, bool) {
+        if let (Some(reshape), Some(new_geometry)) = (&self.reshape, &self.new_geometry) {
+            let previous = if reshape.backwards {
+                sector < reshape.position
+            } else {
+                sector >= reshape.position
+            };
+            if previous {
+                (&self.old, false)
+            } else {
+                (new_geometry, true)
+            }
+        } else {
+            (&self.old, false)
+        }
+    }
+
+    fn map_raid56(&self, geom: &Geometry, sector: u64) -> Result<(usize, usize, usize, u64)> {
+        let chunk = sector / geom.chunk_sectors;
+        let within = sector % geom.chunk_sectors;
+        let n = geom.raid_disks;
+        if geom.level == 5 {
             let data_disks = n - 1;
             let stripe = chunk / data_disks as u64;
             let dd0 = (chunk % data_disks as u64) as usize;
             let s_mod = (stripe % n as u64) as usize;
-            let (pd_idx, dd_idx) = match self.layout {
+            let (pd_idx, dd_idx) = match geom.layout {
                 0 => {
                     let pd = data_disks - s_mod;
                     let dd = if dd0 >= pd { dd0 + 1 } else { dd0 };
@@ -693,14 +879,14 @@ impl MdDevice {
                     )))
                 }
             };
-            let member_sector = stripe * self.chunk_sectors + within;
+            let member_sector = stripe * geom.chunk_sectors + within;
             Ok((dd_idx, pd_idx, 0, member_sector))
         } else {
             let data_disks = n - 2;
             let stripe = chunk / data_disks as u64;
             let dd0 = (chunk % data_disks as u64) as usize;
             let s_mod = (stripe % n as u64) as usize;
-            let (pd_idx, qd_idx, dd_idx) = match self.layout {
+            let (pd_idx, qd_idx, dd_idx) = match geom.layout {
                 0 => {
                     let pd = n - 1 - s_mod;
                     let mut qd = pd + 1;
@@ -747,43 +933,49 @@ impl MdDevice {
                     )))
                 }
             };
-            let member_sector = stripe * self.chunk_sectors + within;
+            let member_sector = stripe * geom.chunk_sectors + within;
             Ok((dd_idx, pd_idx, qd_idx, member_sector))
         }
     }
 
-    fn raid56_map(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
-        if self.level == 4 {
-            let chunk = sector / self.chunk_sectors;
-            let within = sector % self.chunk_sectors;
-            let data_disks = (self.raid_disks - 1) as u64;
+    fn raid56_map(&self, geom: &Geometry, sector: u64) -> Result<(usize, usize, usize, u64)> {
+        if geom.level == 4 {
+            let chunk = sector / geom.chunk_sectors;
+            let within = sector % geom.chunk_sectors;
+            let data_disks = (geom.raid_disks - 1) as u64;
             let role = (chunk % data_disks) as usize;
             let stripe = chunk / data_disks;
             Ok((
                 role,
-                self.raid_disks - 1,
+                geom.raid_disks - 1,
                 0usize,
-                stripe * self.chunk_sectors + within,
+                stripe * geom.chunk_sectors + within,
             ))
         } else {
-            self.map_raid56(sector)
+            self.map_raid56(geom, sector)
         }
     }
 
-    fn read_raid56_data(&self, sector: u64, out: &mut [u8; 512]) -> Result<()> {
-        let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(sector)?;
+    fn read_raid56_data(
+        &self,
+        geom: &Geometry,
+        sector: u64,
+        out: &mut [u8; 512],
+        new_offset: bool,
+    ) -> Result<()> {
+        let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(geom, sector)?;
         if self.has_member(dd_idx) {
-            return self.read_member(dd_idx, member_sector, out);
+            return self.read_member(dd_idx, member_sector, out, new_offset);
         }
-        if self.level == 4 || self.level == 5 {
+        if geom.level == 4 || geom.level == 5 {
             if !self.has_member(pd_idx) {
                 return Err(Error::invalid(
                     "md: cannot reconstruct data with both the data disk and parity missing",
                 ));
             }
             let mut acc = [0u8; 512];
-            self.read_member(pd_idx, member_sector, &mut acc)?;
-            for role in 0..self.raid_disks {
+            self.read_member(pd_idx, member_sector, &mut acc, new_offset)?;
+            for role in 0..geom.raid_disks {
                 if role == pd_idx || role == dd_idx {
                     continue;
                 }
@@ -793,7 +985,7 @@ impl MdDevice {
                     )));
                 }
                 let mut buf = [0u8; 512];
-                self.read_member(role, member_sector, &mut buf)?;
+                self.read_member(role, member_sector, &mut buf, new_offset)?;
                 for i in 0..512 {
                     acc[i] ^= buf[i];
                 }
@@ -805,7 +997,7 @@ impl MdDevice {
         let mut missing_data = Vec::new();
         let mut p_avail = [0u8; 512];
         let mut q_avail = [0u8; 512];
-        for role in 0..self.raid_disks {
+        for role in 0..geom.raid_disks {
             if role == pd_idx || role == qd_idx {
                 continue;
             }
@@ -814,8 +1006,8 @@ impl MdDevice {
                 continue;
             }
             let mut buf = [0u8; 512];
-            self.read_member(role, member_sector, &mut buf)?;
-            let coeff = self.raid6_coeff(role, pd_idx, qd_idx);
+            self.read_member(role, member_sector, &mut buf, new_offset)?;
+            let coeff = self.raid6_coeff(geom, role, pd_idx, qd_idx);
             for i in 0..512 {
                 p_avail[i] ^= buf[i];
                 q_avail[i] ^= gf_mul(buf[i], coeff);
@@ -826,15 +1018,15 @@ impl MdDevice {
                 let missing = missing_data[0];
                 if self.has_member(pd_idx) {
                     let mut p = [0u8; 512];
-                    self.read_member(pd_idx, member_sector, &mut p)?;
+                    self.read_member(pd_idx, member_sector, &mut p, new_offset)?;
                     for i in 0..512 {
                         out[i] = p[i] ^ p_avail[i];
                     }
                     Ok(())
                 } else if self.has_member(qd_idx) {
                     let mut q = [0u8; 512];
-                    self.read_member(qd_idx, member_sector, &mut q)?;
-                    let coeff = self.raid6_coeff(missing, pd_idx, qd_idx);
+                    self.read_member(qd_idx, member_sector, &mut q, new_offset)?;
+                    let coeff = self.raid6_coeff(geom, missing, pd_idx, qd_idx);
                     let inv = gf_inv(coeff)?;
                     for i in 0..512 {
                         out[i] = gf_mul(q[i] ^ q_avail[i], inv);
@@ -854,8 +1046,8 @@ impl MdDevice {
                 }
                 let a = missing_data[0];
                 let b = missing_data[1];
-                let ca = self.raid6_coeff(a, pd_idx, qd_idx);
-                let cb = self.raid6_coeff(b, pd_idx, qd_idx);
+                let ca = self.raid6_coeff(geom, a, pd_idx, qd_idx);
+                let cb = self.raid6_coeff(geom, b, pd_idx, qd_idx);
                 let denom = ca ^ cb;
                 if denom == 0 {
                     return Err(Error::invalid("md: degenerate RAID6 reconstruction"));
@@ -863,8 +1055,8 @@ impl MdDevice {
                 let inv = gf_inv(denom)?;
                 let mut p = [0u8; 512];
                 let mut q = [0u8; 512];
-                self.read_member(pd_idx, member_sector, &mut p)?;
-                self.read_member(qd_idx, member_sector, &mut q)?;
+                self.read_member(pd_idx, member_sector, &mut p, new_offset)?;
+                self.read_member(qd_idx, member_sector, &mut q, new_offset)?;
                 let mut da = [0u8; 512];
                 let mut db = [0u8; 512];
                 for i in 0..512 {
@@ -882,55 +1074,54 @@ impl MdDevice {
         }
     }
 
-    fn raid10_each_copy<F>(&self, sector: u64, mut f: F) -> Result<()>
+    fn raid10_each_copy<F>(&self, geom: &Geometry, sector: u64, mut f: F) -> Result<()>
     where
         F: FnMut(usize, u64) -> Result<()>,
     {
-        let geom = &self.raid10;
-        let near = u64::from(geom.near);
-        let far = geom.far as usize;
-        let chunk = sector / self.chunk_sectors;
-        let within = sector % self.chunk_sectors;
+        let r10 = &geom.raid10;
+        let near = u64::from(r10.near);
+        let far = r10.far as usize;
+        let chunk = sector / geom.chunk_sectors;
+        let within = sector % geom.chunk_sectors;
         let expanded = chunk
             .checked_mul(near)
             .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
-        let mut stripe = expanded / self.raid_disks as u64;
-        let mut dev = (expanded % self.raid_disks as u64) as usize;
-        if geom.far_offset {
+        let mut stripe = expanded / geom.raid_disks as u64;
+        let mut dev = (expanded % geom.raid_disks as u64) as usize;
+        if r10.far_offset {
             stripe = stripe
                 .checked_mul(far as u64)
                 .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
         }
         let mut member_sector = stripe
-            .checked_mul(self.chunk_sectors)
+            .checked_mul(geom.chunk_sectors)
             .and_then(|value| value.checked_add(within))
             .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
-        for _ in 0..geom.near {
+        for _ in 0..r10.near {
             let mut d = dev;
             let mut s = member_sector;
             f(d, s)?;
             for _ in 1..far {
-                let set = d / geom.far_set_size;
+                let set = d / r10.far_set_size;
                 d += near as usize;
-                if !self.raid_disks.is_multiple_of(geom.far_set_size) && d > geom.last_far_set_start
-                {
-                    d -= geom.last_far_set_start;
-                    d %= geom.last_far_set_size;
-                    d += geom.last_far_set_start;
+                if !geom.raid_disks.is_multiple_of(r10.far_set_size) && d > r10.last_far_set_start {
+                    d -= r10.last_far_set_start;
+                    d %= r10.last_far_set_size;
+                    d += r10.last_far_set_start;
                 } else {
-                    d %= geom.far_set_size;
-                    d += geom.far_set_size * set;
+                    d %= r10.far_set_size;
+                    d += r10.far_set_size * set;
                 }
                 s = s
-                    .checked_add(geom.stride_sectors)
+                    .checked_add(r10.stride_sectors)
                     .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
                 f(d, s)?;
             }
             dev += 1;
-            if dev >= self.raid_disks {
+            if dev >= geom.raid_disks {
                 dev = 0;
                 member_sector = member_sector
-                    .checked_add(self.chunk_sectors)
+                    .checked_add(geom.chunk_sectors)
                     .ok_or_else(|| Error::invalid("md: RAID10 mapping overflows"))?;
             }
         }
@@ -938,46 +1129,47 @@ impl MdDevice {
     }
 
     fn read_sector(&self, sector: u64, out: &mut [u8; 512]) -> Result<()> {
-        match self.level {
+        let (geom, new_offset) = self.geometry_for(sector);
+        match geom.level {
             -1 => {
                 let mut start = 0u64;
                 for (role, member) in self.members.iter().enumerate() {
                     let Some(member) = member else { continue };
                     let end = start + member.component_sectors;
                     if sector < end {
-                        return self.read_member(role, sector - start, out);
+                        return self.read_member(role, sector - start, out, new_offset);
                     }
                     start = end;
                 }
                 Err(Error::invalid("md: linear sector out of range"))
             }
             0 => {
-                let chunk = sector / self.chunk_sectors;
-                let within = sector % self.chunk_sectors;
-                let role = (chunk % self.raid_disks as u64) as usize;
-                let member_sector = (chunk / self.raid_disks as u64) * self.chunk_sectors + within;
-                self.read_member(role, member_sector, out)
+                let chunk = sector / geom.chunk_sectors;
+                let within = sector % geom.chunk_sectors;
+                let role = (chunk % geom.raid_disks as u64) as usize;
+                let member_sector = (chunk / geom.raid_disks as u64) * geom.chunk_sectors + within;
+                self.read_member(role, member_sector, out, new_offset)
             }
             1 => {
                 let mut last_err = None;
-                for role in 0..self.raid_disks {
+                for role in 0..geom.raid_disks {
                     if !self.has_member(role) {
                         continue;
                     }
-                    match self.read_member(role, sector, out) {
+                    match self.read_member(role, sector, out, new_offset) {
                         Ok(()) => return Ok(()),
                         Err(e) => last_err = Some(e),
                     }
                 }
                 Err(last_err.unwrap_or_else(|| Error::invalid("md: no readable mirror member")))
             }
-            4..=6 => self.read_raid56_data(sector, out),
+            4..=6 => self.read_raid56_data(geom, sector, out, new_offset),
             10 => {
                 let mut ok = false;
                 let mut last_err = None;
-                self.raid10_each_copy(sector, |role, member_sector| {
+                self.raid10_each_copy(geom, sector, |role, member_sector| {
                     if !ok && self.has_member(role) {
-                        match self.read_member(role, member_sector, out) {
+                        match self.read_member(role, member_sector, out, new_offset) {
                             Ok(()) => ok = true,
                             Err(e) => last_err = Some(e),
                         }
@@ -996,8 +1188,8 @@ impl MdDevice {
         }
     }
 
-    fn raid6_coeff(&self, dd_idx: usize, pd_idx: usize, qd_idx: usize) -> u8 {
-        let n = self.raid_disks;
+    fn raid6_coeff(&self, geom: &Geometry, dd_idx: usize, pd_idx: usize, qd_idx: usize) -> u8 {
+        let n = geom.raid_disks;
         let d0 = if qd_idx == n - 1 { 0 } else { qd_idx + 1 };
         let mut disk = d0;
         let mut slot = 0usize;
@@ -1019,33 +1211,34 @@ impl MdDevice {
     }
 
     fn write_sector(&self, sector: u64, data: &[u8; 512]) -> Result<()> {
-        match self.level {
+        let (geom, new_offset) = self.geometry_for(sector);
+        match geom.level {
             -1 => {
                 let mut start = 0u64;
                 for (role, member) in self.members.iter().enumerate() {
                     let Some(member) = member else { continue };
                     let end = start + member.component_sectors;
                     if sector < end {
-                        return self.write_member(role, sector - start, data);
+                        return self.write_member(role, sector - start, data, new_offset);
                     }
                     start = end;
                 }
                 Err(Error::invalid("md: linear sector out of range"))
             }
             0 => {
-                let chunk = sector / self.chunk_sectors;
-                let within = sector % self.chunk_sectors;
-                let role = (chunk % self.raid_disks as u64) as usize;
-                let member_sector = (chunk / self.raid_disks as u64) * self.chunk_sectors + within;
-                self.write_member(role, member_sector, data)
+                let chunk = sector / geom.chunk_sectors;
+                let within = sector % geom.chunk_sectors;
+                let role = (chunk % geom.raid_disks as u64) as usize;
+                let member_sector = (chunk / geom.raid_disks as u64) * geom.chunk_sectors + within;
+                self.write_member(role, member_sector, data, new_offset)
             }
             1 => {
                 let mut wrote = false;
-                for role in 0..self.raid_disks {
+                for role in 0..geom.raid_disks {
                     if !self.has_member(role) {
                         continue;
                     }
-                    self.write_member(role, sector, data)?;
+                    self.write_member(role, sector, data, new_offset)?;
                     wrote = true;
                 }
                 if wrote {
@@ -1055,44 +1248,44 @@ impl MdDevice {
                 }
             }
             4..=6 => {
-                let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(sector)?;
+                let (dd_idx, pd_idx, qd_idx, member_sector) = self.raid56_map(geom, sector)?;
                 let mut old = [0u8; 512];
                 if self.has_member(dd_idx) {
-                    self.read_member(dd_idx, member_sector, &mut old)?;
+                    self.read_member(dd_idx, member_sector, &mut old, new_offset)?;
                 } else {
-                    self.read_raid56_data(sector, &mut old)?;
+                    self.read_raid56_data(geom, sector, &mut old, new_offset)?;
                 }
                 let mut delta = [0u8; 512];
                 for i in 0..512 {
                     delta[i] = old[i] ^ data[i];
                 }
                 if self.has_member(dd_idx) {
-                    self.write_member(dd_idx, member_sector, data)?;
+                    self.write_member(dd_idx, member_sector, data, new_offset)?;
                 }
                 if self.has_member(pd_idx) {
                     let mut p = [0u8; 512];
-                    self.read_member(pd_idx, member_sector, &mut p)?;
+                    self.read_member(pd_idx, member_sector, &mut p, new_offset)?;
                     for i in 0..512 {
                         p[i] ^= delta[i];
                     }
-                    self.write_member(pd_idx, member_sector, &p)?;
+                    self.write_member(pd_idx, member_sector, &p, new_offset)?;
                 }
-                if self.level == 6 && self.has_member(qd_idx) {
-                    let coeff = self.raid6_coeff(dd_idx, pd_idx, qd_idx);
+                if geom.level == 6 && self.has_member(qd_idx) {
+                    let coeff = self.raid6_coeff(geom, dd_idx, pd_idx, qd_idx);
                     let mut q = [0u8; 512];
-                    self.read_member(qd_idx, member_sector, &mut q)?;
+                    self.read_member(qd_idx, member_sector, &mut q, new_offset)?;
                     for i in 0..512 {
                         q[i] ^= gf_mul(delta[i], coeff);
                     }
-                    self.write_member(qd_idx, member_sector, &q)?;
+                    self.write_member(qd_idx, member_sector, &q, new_offset)?;
                 }
                 Ok(())
             }
             10 => {
                 let mut wrote = false;
-                self.raid10_each_copy(sector, |role, member_sector| {
+                self.raid10_each_copy(geom, sector, |role, member_sector| {
                     if self.has_member(role) {
-                        self.write_member(role, member_sector, data)?;
+                        self.write_member(role, member_sector, data, new_offset)?;
                         wrote = true;
                     }
                     Ok(())

@@ -64,6 +64,45 @@ version = "26.1.1-a"
 [dependencies.base64]
 version = "0.22"
 
+
+[dependencies.cipher]
+version = "0.5"
+
+[dependencies.xts-mode]
+version = "0.6"
+
+[dependencies.serpent]
+version = "0.6"
+features = ["zeroize"]
+
+[dependencies.twofish]
+version = "0.8"
+features = ["zeroize"]
+
+[dependencies.camellia]
+version = "0.2"
+features = ["zeroize"]
+
+[dependencies.aria]
+version = "0.2"
+features = ["zeroize"]
+
+[dependencies.sm4]
+version = "0.6"
+features = ["zeroize"]
+
+[dependencies.kuznyechik]
+version = "0.9"
+features = ["zeroize"]
+
+[dependencies.cast6]
+version = "0.2"
+features = ["zeroize"]
+
+[dependencies.getrandom]
+version = "0.2"
+default-features = false
+
 [dependencies.hmac]
 version = "0.13"
 features = ["zeroize"]
