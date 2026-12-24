@@ -6,6 +6,19 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Custom driver examples under `examples/`:
+  - `byte_sequence.rs`: `ByteSequenceDevice`, an infinite-sized (`u64::MAX`),
+    read-only deterministic byte-sequence block device.
+  - `chaos.rs`: `ChaosDevice`, a seeded chaos-engineering wrapper with
+    configurable read/write/flush/discard errors, single-bit read corruption,
+    artificial latency and operation metrics.
+  - `data_loss.rs`: `DataLossDevice`, a silent data-loss simulator with
+    acknowledged dropped writes, torn writes, zeroed reads and loss metrics.
+  - `s3_block.rs`: `S3BlockDevice`, a minimal S3-style fixed-block HTTP client
+    driver, plus an in-memory path-style `S3Server` for demos and tests.
+  - Documentation updates in the library guide, developer guide and README.
+
 ## [0.13.1] - 2026-12-24
 
 ### Added

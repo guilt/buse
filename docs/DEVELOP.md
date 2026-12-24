@@ -18,12 +18,17 @@ make fuzz-smoke     # deterministic malformed-input smoke test
 make fuzz-build     # check standalone cargo-fuzz targets
 cargo run --example embed -- mem:64K          # library embedding example
 cargo run --example nbd_serve -- mem:64K      # in-process NBD server example
+cargo run --example byte_sequence             # infinite read-only byte generator driver
+cargo run --example chaos -- mem:1M           # chaos fault-injection wrapper driver
+cargo run --example data_loss -- mem:64K      # silent data-loss simulation driver
+cargo run --example s3_block                  # S3-style HTTP client/server block driver demo
 cargo doc --no-deps --all-features --open     # library API docs
 ```
 
 The default test command also runs the `no_run` doctest in `src/lib.rs` and
-`tests/library.rs`; examples are built by `cargo test --all-targets` and
-clippy (`--all-targets`).
+`tests/library.rs`; examples (including their unit tests) are built and tested
+by `cargo test --all-targets` / `cargo test --examples`, and checked by clippy
+(`--all-targets`).
 
 Raw cargo equivalents:
 
@@ -133,7 +138,7 @@ flowchart TB
 | `vendor/` | vendored crates published as buse-maintained forks: `iscsi-target` (`buse-iscsi-target`, Windows initiator fixes in `BUSE-PATCHES.md`) and `atlas-luks`/`atlas-bitlocker` (`buse-atlas-luks`/`buse-atlas-bitlocker`); `cargo package` strips their paths and resolves the published forks |
 | `src/main.rs` | CLI command dispatch, shared option parser (`--flag value`/`--flag=value`, `--`), `--json`, `features` reporting, and built-in usage |
 | `tests/` | driver/parser/format/CLI/platform tests, including `library.rs` (`buse::open`) and platform-specific ignored suites |
-| `examples/` | runnable library examples: `embed.rs` (`buse::open`) and `nbd_serve.rs` (`NbdServer`) |
+| `examples/` | runnable library and custom-driver examples: `embed.rs` (`buse::open`), `nbd_serve.rs` (`NbdServer`), `byte_sequence.rs` (infinite read-only generator), `chaos.rs` (fault injection), `data_loss.rs` (silent data loss) and `s3_block.rs` (HTTP S3-style block client plus minimal server) |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
 | `docs/` | hand-written user guide, developer guide and library API guide (`LIBRARY.md`), plus generated CLI reference |
 | `scripts/` | docs generator (`--help`/`features`/`ciphers`), Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script, and the illumos/Solaris cross linker wrapper (`cross-solaris-ld.sh`) |

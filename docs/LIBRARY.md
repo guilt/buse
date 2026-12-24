@@ -232,6 +232,27 @@ cargo run --example nbd_serve -- 'raid1:mem:64K,mem:64K' 127.0.0.1:10809 data
 cargo run --features crypto --example embed -- 'vault@aes-256-gcm:pass:"utf8:pw":(file:vault.img)'
 ```
 
+Custom driver examples implement [`BlockDevice`](#the-blockdevice-trait)
+directly and show how to compose or serve them:
+
+```sh
+cargo run --example byte_sequence
+cargo run --example chaos -- mem:1M --seed 7 --read-fail 25 --corrupt 15
+cargo run --example data_loss -- mem:64K --drop-write 25 --torn-write 25 --zero-read 20
+cargo run --example s3_block
+cargo run --example s3_block -- server 127.0.0.1:9000
+cargo run --example s3_block -- client http://127.0.0.1:9000 buse 64K
+```
+
+| Example | Demonstrates |
+|---|---|
+| `examples/byte_sequence.rs` | Read-only `ByteSequenceDevice` of size `u64::MAX` whose bytes are a pure function of the absolute offset |
+| `examples/chaos.rs` | `ChaosDevice` wrapper with seeded read/write/flush/discard errors, read corruption, artificial latency and metrics |
+| `examples/data_loss.rs` | `DataLossDevice` wrapper with dropped writes, torn writes and zeroed reads plus loss metrics |
+| `examples/s3_block.rs` | `S3BlockDevice` HTTP client driver over fixed-size path-style objects, plus a minimal in-memory `S3Server` for demos/tests |
+
 The public surface is exercised by `tests/library.rs` (default features) and
-by the driver/format suites listed in [DEVELOP.md](DEVELOP.md#tests). See
-`cargo doc --no-deps --all-features --open` for API rustdoc.
+by the driver/format suites listed in [DEVELOP.md](DEVELOP.md#tests). The
+example drivers also carry unit tests; run them with
+`cargo test --all-features --examples`. See `cargo doc --no-deps --all-features
+--open` for API rustdoc.

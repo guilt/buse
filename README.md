@@ -300,7 +300,9 @@ println!("{} bytes, block size {}", dev.size(), dev.block_size());
 
 The default crate is dependency-free; enable `crypto`, `iscsi` and/or `tls`
 for the optional layers. See [Embedding buse in Rust](docs/LIBRARY.md),
-`examples/embed.rs` and `examples/nbd_serve.rs` for the full guide.
+`examples/embed.rs`, `examples/nbd_serve.rs` and the custom driver examples
+(`examples/byte_sequence.rs`, `examples/chaos.rs`, `examples/data_loss.rs`,
+`examples/s3_block.rs`) for the full guide.
 
 ## Install
 
