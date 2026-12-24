@@ -7,6 +7,12 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- qcow2 embedded LUKS encryption (`crypt_method = 2`): `qcow2@key:"<key-spec>":<image>`
+  unlocks the embedded LUKS header (via `atlas-luks`) and decrypts/encrypts
+  qcow2 data clusters using LUKS sector transforms with physical-offset IVs;
+  partial/unaligned writes, newly allocated clusters, encrypted zero-cluster
+  initialization and copy-on-write re-encryption are supported. Native
+  QEMU-generated `qcow2-luks.qcow2` fixture included.
 - Core multipath and caching drivers: `multipath:<path>,<path>,...` fails
   reads/writes over to the next path on error (sticky active path, matching
   sizes), and `cache[@SIZE]:<member>` adds a bounded 512-byte-sector LRU read

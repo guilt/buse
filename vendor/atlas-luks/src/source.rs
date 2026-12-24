@@ -1482,6 +1482,9 @@ pub struct Decrypted {
     integrity: Option<IntegrityLayout>,
     /// End of every byte this payload may touch in the backing source.
     span_end: u64,
+    /// When true the payload length tracks the inner source's current length
+    /// (used when an enclosing container grows its backing file).
+    growable: bool,
 }
 
 impl Decrypted {
@@ -1577,7 +1580,44 @@ impl Decrypted {
             iv_step,
             integrity,
             span_end,
+            growable: false,
         })
+    }
+
+    /// A payload over the whole of `inner` whose bounds track the source's
+    /// current length as the backing file grows (embedded encryption headers).
+    pub fn new_growable(
+        inner: Arc<dyn BlockSource>,
+        cipher: PayloadCipher,
+        sector_size: u32,
+        iv_offset: u64,
+        iv_step: u64,
+    ) -> Result<Self> {
+        if !matches!(sector_size, 512 | 1024 | 2048 | 4096) {
+            return Err(Error::unsupported("encryption sector size"));
+        }
+        let len = inner.len();
+        Ok(Self {
+            inner,
+            target: None,
+            cipher,
+            start: 0,
+            len,
+            sector_size,
+            iv_offset,
+            iv_step,
+            integrity: None,
+            span_end: len,
+            growable: true,
+        })
+    }
+
+    fn effective_len(&self) -> u64 {
+        if self.growable {
+            self.inner.len()
+        } else {
+            self.len
+        }
     }
 
     /// The IV number of sector `index`.
@@ -1915,7 +1955,7 @@ impl BlockTarget for Concatenated {
 
 impl BlockSource for Decrypted {
     fn len(&self) -> u64 {
-        self.len
+        self.effective_len()
     }
 
     fn sector_size(&self) -> u32 {
@@ -1923,12 +1963,13 @@ impl BlockSource for Decrypted {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        check_range(offset, buf.len(), self.len)?;
+        let limit = self.effective_len();
+        check_range(offset, buf.len(), limit)?;
         if self.integrity.is_some() {
             return self.read_integrity_at(offset, buf);
         }
         let total = buf.len();
-        let oob = || out_of_bounds(offset, total, self.len);
+        let oob = || out_of_bounds(offset, total, limit);
         let sector = u64::from(self.sector_size);
         let mut bounce: Vec<u8> = Vec::new();
         let mut done = 0usize;
@@ -1991,12 +2032,13 @@ impl BlockTarget for Decrypted {
                 reason: "this encrypted volume was opened for reading only".into(),
             });
         };
+        let limit = self.effective_len();
         if self.integrity.is_some() {
             return self.write_integrity_at(offset, buf);
         }
-        check_range(offset, buf.len(), self.len)?;
+        check_range(offset, buf.len(), limit)?;
         let total = buf.len();
-        let oob = || out_of_bounds(offset, total, self.len);
+        let oob = || out_of_bounds(offset, total, limit);
         let sector = u64::from(self.sector_size);
         let sector_len = usize::try_from(self.sector_size).map_err(|_| oob())?;
         let max_run = usize::try_from(MAX_RUN).map_err(|_| oob())?;

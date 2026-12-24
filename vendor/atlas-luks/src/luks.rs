@@ -250,6 +250,69 @@ impl Luks {
         }
     }
 
+    /// The unlocked payload cipher and its encryption sector size, without
+    /// binding it to this header's carved payload range. Used by container
+    /// formats that embed a LUKS header (for example qcow2's LUKS encryption,
+    /// whose payload lives at arbitrary physical cluster offsets).
+    pub fn unlock_cipher(&self, password: &str) -> Result<(PayloadCipher, u32)> {
+        let password = Zeroizing::new(password.as_bytes().to_vec());
+        let mut budget = Budget {
+            pbkdf2_left: self.limits.pbkdf2_total,
+            argon2_left: self.limits.argon2_total,
+        };
+        match &self.header {
+            Header::V1(h) => {
+                let mut outcome = Outcome::default();
+                for slot in &h.slots {
+                    let attempt = self.try_v1_slot(h, slot, &password, &mut budget);
+                    if let Some(master) = outcome.record(attempt)? {
+                        let cipher = SectorCipher::parse(&h.cipher, &master)?;
+                        return Ok((PayloadCipher::Plain(cipher), 512));
+                    }
+                }
+                Err(outcome.finish())
+            }
+            Header::V2(h) => {
+                let mut outcome = Outcome::default();
+                let mut digest_keys: Vec<Option<Zeroizing<Vec<u8>>>> = vec![None; h.digests.len()];
+                let mut opened_any = false;
+                for slot in &h.slots {
+                    let attempt = self.try_v2_slot(h, slot, &password, &mut budget);
+                    if let Some(key) = outcome.record(attempt)? {
+                        opened_any = true;
+                        if let Some(slot_key) = digest_keys.get_mut(slot.digest) {
+                            *slot_key = Some(key);
+                        }
+                    }
+                }
+                if !opened_any {
+                    return Err(outcome.finish());
+                }
+                let seg = h
+                    .segments
+                    .first()
+                    .ok_or_else(|| bad_field(JSON_STRUCTURE, "segments", 0))?;
+                let key = h
+                    .digests
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, digest)| {
+                        digest
+                            .segments
+                            .iter()
+                            .any(|id| id == &seg.id)
+                            .then(|| digest_keys[index].as_ref())
+                            .flatten()
+                    })
+                    .or_else(|| digest_keys.iter().find_map(Option::as_ref))
+                    .ok_or(Error::WrongPassword)?;
+                let auth = seg.integrity.as_ref().map(|i| i.auth);
+                let cipher = PayloadCipher::parse(&seg.cipher, auth, key)?;
+                Ok((cipher, seg.sector_size))
+            }
+        }
+    }
+
     /// Byte offset of the encrypted payload in the source.
     pub fn payload_offset(&self) -> u64 {
         match &self.header {

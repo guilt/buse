@@ -14,12 +14,12 @@ use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 use std::io;
 use std::sync::Arc;
 
-struct DeviceIo {
+pub(crate) struct DeviceIo {
     dev: Arc<dyn BlockDevice>,
 }
 
 impl DeviceIo {
-    fn new(dev: Arc<dyn BlockDevice>) -> Self {
+    pub(crate) fn new(dev: Arc<dyn BlockDevice>) -> Self {
         Self { dev }
     }
 }
@@ -206,6 +206,97 @@ pub(crate) fn open_luks(
         .unlock_source(password)
         .map_err(|e| map_atlas("luks", e))?;
     Ok(Arc::new(AtlasVolume::read_only(payload, "luks")))
+}
+
+struct EmbeddedHeaderSource {
+    dev: Arc<dyn BlockDevice>,
+    offset: u64,
+    length: u64,
+}
+
+impl BlockSource for EmbeddedHeaderSource {
+    fn len(&self) -> u64 {
+        // A LUKS header embedded in qcow2 declares its payload offset at the
+        // end of the header region; leave one virtual sector after it so the
+        // LUKS reader accepts the header while never exposing header padding.
+        self.length.saturating_add(512)
+    }
+
+    fn sector_size(&self) -> u32 {
+        512
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> atlas_fs_core::error::Result<()> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| AtlasError::OutOfBounds {
+                offset,
+                len: buf.len() as u64,
+                size: self.len(),
+            })?;
+        if end as u64 > self.len() {
+            return Err(AtlasError::OutOfBounds {
+                offset,
+                len: buf.len() as u64,
+                size: self.len(),
+            });
+        }
+        buf.fill(0);
+        if offset >= self.length {
+            return Ok(());
+        }
+        let take = usize::try_from((self.length - offset).min(buf.len() as u64)).unwrap_or(0);
+        self.dev
+            .read_at(self.offset + offset, &mut buf[..take])
+            .map_err(|e| {
+                AtlasError::io(
+                    IoContext::Read {
+                        offset: self.offset + offset,
+                        len: take as u64,
+                    },
+                    io::Error::other(e.to_string()),
+                )
+            })
+    }
+}
+
+/// Build a LUKS payload decryptor over `member` for an embedded LUKS header
+/// at `header_offset .. header_offset + header_length`. The returned decryptor
+/// maps physical offsets in `member` directly, so IVs based on physical sector
+/// numbers work as required by qcow2's `crypt_method = LUKS`.
+pub(crate) fn open_embedded_luks_payload(
+    member: Arc<dyn BlockDevice>,
+    header_offset: u64,
+    header_length: u64,
+    key: &[u8],
+    writable: bool,
+) -> Result<atlas_luks::source::Decrypted> {
+    let password = secret_utf8("luks", key)?;
+    let header_end = header_offset
+        .checked_add(header_length)
+        .ok_or_else(|| Error::invalid("luks: embedded header overflows"))?;
+    if header_length == 0 || header_end > member.size() {
+        return Err(Error::invalid("luks: embedded qcow2 header out of range"));
+    }
+    let header_source: Arc<dyn BlockSource> = Arc::new(EmbeddedHeaderSource {
+        dev: Arc::clone(&member),
+        offset: header_offset,
+        length: header_length,
+    });
+    let volume = atlas_luks::luks::open(header_source).map_err(|e| map_atlas("luks", e))?;
+    let (cipher, sector_size) = volume
+        .unlock_cipher(password)
+        .map_err(|e| map_atlas("luks", e))?;
+    let io: Arc<dyn BlockTarget> = Arc::new(DeviceIo::new(member));
+    let source: Arc<dyn BlockSource> = io.clone();
+    let payload = atlas_luks::source::Decrypted::new_growable(source, cipher, sector_size, 0, 1)
+        .map_err(|e| map_atlas("luks", e))?;
+    if writable {
+        payload.with_target(io).map_err(|e| map_atlas("luks", e))
+    } else {
+        Ok(payload)
+    }
 }
 
 fn parse_bek_key(bytes: &[u8]) -> Option<[u8; 32]> {

@@ -17,6 +17,8 @@ mod slice;
 #[cfg(feature = "crypto")]
 mod unlock;
 #[cfg(feature = "crypto")]
+pub(crate) use unlock::open_embedded_luks_payload;
+#[cfg(feature = "crypto")]
 mod veracrypt;
 mod veracrypt_options;
 mod vtoc;

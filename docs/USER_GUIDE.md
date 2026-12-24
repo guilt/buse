@@ -313,7 +313,7 @@ Rules:
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are writable; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below; `@snapshot` selects an internal snapshot by name or id (read-only) |
-| `qcow2@key:"<key-spec>":<image>` | Legacy QEMU AES-encrypted qcow2 (`crypto` feature) | Key bytes are used as the 16-byte AES-128-CBC key, zero-padded or truncated like QEMU's secret; see the format table |
+| `qcow2@key:"<key-spec>":<image>` | Legacy QEMU AES- or LUKS-encrypted qcow2 (`crypto` feature) | Encryption method is detected from the qcow2 header; for AES the key bytes are the 16-byte AES-128-CBC key, for LUKS the key spec is the LUKS passphrase (UTF-8); see the format table |
 
 Notes:
 
@@ -382,7 +382,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 |---|---|---|
 | VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, `Max ` Mac alias/bookmark blobs, parent-name fallback); dynamic allocates 2 MiB blocks | — |
 | VHDX (`vhdx:`) | Dynamic and differencing read/write for BAT states 0/2/3/6, plus state-7 partial blocks via chunk sector bitmaps | Log replay |
-| qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, read-only internal snapshot selection (`qcow2@<name-or-id>:<image>`), external data files, read-only backing-file chains (relative paths, depth 8), and legacy internal AES-128-CBC encryption (`qcow2@key:"<key-spec>":<image>`, `crypto` feature) | LUKS-in-qcow2 encryption (`crypt_method = 2`); backing chain and external data files require file-backed images |
+| qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, read-only internal snapshot selection (`qcow2@<name-or-id>:<image>`), external data files, read-only backing-file chains (relative paths, depth 8), legacy internal AES-128-CBC encryption and embedded LUKS encryption (`qcow2@key:"<key-spec>":<image>`, `crypto` feature) | Encrypted images with external data files; backing chain and external data files require file-backed images |
 | VMDK (`vmdk:`) | Monolithic/hosted sparse v1, descriptors with FLAT/VMFS/ZERO/SPARSE extents (monolithicFlat, twoGbMaxExtentFlat, twoGbMaxExtentSparse), stream-optimized compressed (read-only), and differencing parent chains read/write | SESPARSE extents |
 
 CLI image creation supports raw sparse files and fixed VHD. Existing

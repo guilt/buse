@@ -12,6 +12,8 @@ use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
 use crate::volumes::{be_u16, be_u32, be_u64};
+#[cfg(feature = "crypto")]
+use atlas_fs_core::io::block::{BlockSource as AtlasBlockSource, BlockTarget as AtlasBlockTarget};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -50,12 +52,18 @@ enum ClusterMap {
 /// sector, with the plain64 IV (the virtual sector number as an 8-byte
 /// little-endian value).
 #[cfg(feature = "crypto")]
-struct Qcow2Crypto {
+struct Qcow2CryptoAes {
     cipher: aes::Aes128,
 }
 
 #[cfg(feature = "crypto")]
-impl Qcow2Crypto {
+enum Qcow2Crypto {
+    Aes(Qcow2CryptoAes),
+    Luks(Box<atlas_luks::source::Decrypted>),
+}
+
+#[cfg(feature = "crypto")]
+impl Qcow2CryptoAes {
     fn new(key: &[u8]) -> Result<Self> {
         use aes::cipher::KeyInit;
         if key.is_empty() {
@@ -221,7 +229,7 @@ impl Qcow2Backend {
         let virtual_size = be_u64(&header[24..32]);
         let crypt_method = be_u32(&header[32..36]);
         #[cfg(feature = "crypto")]
-        let crypto = match crypt_method {
+        let mut crypto: Option<Qcow2Crypto> = match crypt_method {
             0 => {
                 if key.is_some() {
                     return Err(Error::invalid(
@@ -236,11 +244,19 @@ impl Qcow2Backend {
                         "qcow2: AES-encrypted image requires a key (use qcow2@key:\"<key-spec>\":<image>)",
                     )
                 })?;
-                Some(Qcow2Crypto::new(key)?)
+                Some(Qcow2Crypto::Aes(Qcow2CryptoAes::new(key)?))
+            }
+            2 => {
+                if key.is_none() {
+                    return Err(Error::invalid(
+                        "qcow2: LUKS-encrypted image requires a key (use qcow2@key:\"<key-spec>\":<image>)",
+                    ));
+                }
+                None
             }
             other => {
                 return Err(Error::unsupported(format!(
-                    "qcow2: encryption method {other} is not supported (only legacy AES is supported)"
+                    "qcow2: encryption method {other} is not supported (only AES and LUKS are supported)"
                 )));
             }
         };
@@ -259,9 +275,14 @@ impl Qcow2Backend {
                         "qcow2: AES-encrypted images require the 'crypto' feature",
                     ));
                 }
+                2 => {
+                    return Err(Error::unsupported(
+                        "qcow2: LUKS-encrypted images require the 'crypto' feature",
+                    ));
+                }
                 other => {
                     return Err(Error::unsupported(format!(
-                        "qcow2: encryption method {other} is not supported (only legacy AES is supported)"
+                        "qcow2: encryption method {other} is not supported (only AES and LUKS are supported)"
                     )));
                 }
             }
@@ -358,8 +379,10 @@ impl Qcow2Backend {
             l1_size = snap_l1_size;
             selected_snapshot = true;
         }
-        // Parse header extensions (notably the external data file name).
+        // Parse header extensions (notably the external data file name and
+        // the embedded LUKS/FDE header pointer).
         let mut data_file_name: Option<String> = None;
+        let mut fde_pointer: Option<(u64, u64)> = None;
         let ext_end = cluster_size.min(inner.size());
         if (header_length as u64) < ext_end {
             let ext_len = (ext_end - header_length as u64) as usize;
@@ -380,6 +403,14 @@ impl Qcow2Backend {
                 }
                 if typ == 0 {
                     break;
+                }
+                if typ == 0x0537_be77 {
+                    if len != 16 {
+                        return Err(Error::invalid("qcow2: invalid encryption header pointer"));
+                    }
+                    let offset = be_u64(&ext[start..start + 8]);
+                    let length = be_u64(&ext[start + 8..start + 16]);
+                    fde_pointer = Some((offset, length));
                 }
                 if typ == 0x4441_5441 {
                     let mut raw = ext[start..end].to_vec();
@@ -503,6 +534,38 @@ impl Qcow2Backend {
             ));
         }
         let read_only = inner.read_only() || selected_snapshot;
+        #[cfg(feature = "crypto")]
+        if crypt_method == 2 {
+            if external_data {
+                return Err(Error::unsupported(
+                    "qcow2: LUKS encryption with an external data file is not supported",
+                ));
+            }
+            let (header_offset, header_length) = fde_pointer
+                .ok_or_else(|| Error::invalid("qcow2: missing LUKS encryption header pointer"))?;
+            if header_offset == 0
+                || !header_offset.is_multiple_of(cluster_size)
+                || header_length == 0
+                || header_offset
+                    .checked_add(header_length)
+                    .is_none_or(|end| end > inner.size())
+            {
+                return Err(Error::invalid(
+                    "qcow2: invalid LUKS encryption header pointer",
+                ));
+            }
+            let key = key.ok_or_else(|| Error::invalid("qcow2: missing LUKS key"))?;
+            let payload = crate::volumes::open_embedded_luks_payload(
+                Arc::clone(&inner),
+                header_offset,
+                header_length,
+                key,
+                !read_only,
+            )?;
+            crypto = Some(Qcow2Crypto::Luks(Box::new(payload)));
+        }
+        #[cfg(not(feature = "crypto"))]
+        let _ = fde_pointer;
         Ok(Self {
             inner,
             backing,
@@ -773,9 +836,20 @@ impl Qcow2Backend {
         Ok(())
     }
 
+    fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "crypto")]
+        {
+            self.crypto.is_some()
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "crypto")]
     fn crypt_sectors(&self, first_sector: u64, buf: &mut [u8], encrypt: bool) -> Result<()> {
-        if let Some(crypto) = &self.crypto {
+        if let Some(Qcow2Crypto::Aes(crypto)) = &self.crypto {
             if !buf.len().is_multiple_of(512) {
                 return Err(Error::invalid(
                     "qcow2: encrypted range is not 512-byte aligned",
@@ -804,7 +878,17 @@ impl Qcow2Backend {
             return Ok(());
         }
         #[cfg(feature = "crypto")]
-        if self.crypto.is_some() {
+        if let Some(crypto) = &self.crypto {
+            if let Qcow2Crypto::Luks(payload) = crypto {
+                if external {
+                    return Err(Error::unsupported(
+                        "qcow2: LUKS encryption with an external data file is not supported",
+                    ));
+                }
+                return payload
+                    .read_at(storage_offset, out)
+                    .map_err(|e| Error::invalid(format!("qcow2: LUKS: {e}")));
+            }
             let delta = (virtual_offset % 512) as usize;
             let start_virtual = virtual_offset - delta as u64;
             let end_virtual = virtual_offset
@@ -842,7 +926,17 @@ impl Qcow2Backend {
             return Ok(());
         }
         #[cfg(feature = "crypto")]
-        if self.crypto.is_some() {
+        if let Some(crypto) = &self.crypto {
+            if let Qcow2Crypto::Luks(payload) = crypto {
+                if external {
+                    return Err(Error::unsupported(
+                        "qcow2: LUKS encryption with an external data file is not supported",
+                    ));
+                }
+                return payload
+                    .write_at(storage_offset, input)
+                    .map_err(|e| Error::invalid(format!("qcow2: LUKS: {e}")));
+            }
             let delta = (virtual_offset % 512) as usize;
             let start_virtual = virtual_offset - delta as u64;
             let end_virtual = virtual_offset
@@ -977,12 +1071,19 @@ impl Qcow2Backend {
                         let old_cluster = old_offset / state.cluster_size;
                         let rc = self.read_refcount(state, old_cluster)?;
                         if rc > 1 {
-                            // Shared cluster: copy-on-write.
+                            // Shared cluster: copy-on-write. For encrypted
+                            // images the data is re-encrypted for the new
+                            // physical offset when the cipher uses physical IVs.
                             let new_cluster = self.alloc_cluster(state)?;
                             let new_offset = new_cluster * state.cluster_size;
                             let mut copy = vec![0u8; state.cluster_size as usize];
-                            self.inner.read_at(old_offset, &mut copy)?;
-                            self.inner.write_at(new_offset, &copy)?;
+                            if self.is_encrypted() {
+                                self.read_storage(false, old_offset, cluster_virtual, &mut copy)?;
+                                self.write_storage(false, new_offset, cluster_virtual, &copy)?;
+                            } else {
+                                self.inner.read_at(old_offset, &mut copy)?;
+                                self.inner.write_at(new_offset, &copy)?;
+                            }
                             self.free_cluster(state, old_cluster)?;
                             self.ensure_l2_writable(state, cluster)?;
                             self.set_l2_entry(state, cluster, new_offset)?;

@@ -1426,3 +1426,83 @@ fn qemu_generated_formats_roundtrip_and_layering() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn qcow2_internal_luks_encryption() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qcow2-luks.qcow2");
+    let spec = format!("qcow2@key:\"utf8:luks-pass\":file:{}", fixture.display());
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let dev = parsed.open(true).unwrap();
+    assert_eq!(dev.size(), 1024 * 1024);
+    let mut sector = vec![0u8; 512];
+    dev.read_at(0, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x51));
+    let mut mid = vec![0u8; 1024];
+    dev.read_at(4096, &mut mid).unwrap();
+    assert!(mid.iter().all(|&b| b == 0x52));
+    dev.read_at(65536, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x53));
+    dev.read_at(1048064, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x54));
+    dev.read_at(262144, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0));
+    assert!(BackendSpec::parse(&format!(
+        "qcow2@key:\"utf8:wrong\":file:{}",
+        fixture.display()
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+    let missing = BackendSpec::parse(&format!("qcow2:file:{}", fixture.display()))
+        .unwrap()
+        .open(true);
+    assert!(missing.is_err());
+
+    let dir = temp_dir("qcow2-luks");
+    let copy = dir.join("enc.qcow2");
+    std::fs::copy(&fixture, &copy).unwrap();
+    let copy_spec = format!("qcow2@key:\"utf8:luks-pass\":file:{}", copy.display());
+    let parsed = BackendSpec::parse(&copy_spec).unwrap();
+    let rw = parsed.open(false).unwrap();
+    let patch = vec![0x5Au8; 100];
+    rw.write_at(262144 + 1000, &patch).unwrap();
+    rw.write_at(4096 + 300, &pattern(0x77, 600)).unwrap();
+    drop(rw);
+    let reopened = BackendSpec::parse(&copy_spec).unwrap().open(true).unwrap();
+    let mut got = vec![0u8; 100];
+    reopened.read_at(262144 + 1000, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let mut cluster = vec![0u8; 512];
+    reopened.read_at(262144, &mut cluster).unwrap();
+    assert!(cluster.iter().all(|&b| b == 0));
+    let mut got = vec![0u8; 600];
+    reopened.read_at(4096 + 300, &mut got).unwrap();
+    assert_eq!(got, pattern(0x77, 600));
+    drop(reopened);
+    if qemu_img() {
+        let image_opts = format!(
+            "driver=qcow2,file.driver=file,file.filename={},encrypt.format=luks,encrypt.key-secret=sec0",
+            copy.display()
+        );
+        for check in ["read -P 0x5a 263144 100", "read -P 0x00 262144 1000"] {
+            let out = Command::new("qemu-io")
+                .args([
+                    "--object",
+                    "secret,id=sec0,data=luks-pass",
+                    "--image-opts",
+                    "-c",
+                    check,
+                    &image_opts,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "qemu-io {check} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
