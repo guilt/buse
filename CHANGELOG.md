@@ -59,6 +59,9 @@ All notable changes to `buse` are documented here. The format follows
   namespace (`iqn.2026-12.buse:...`).
 
 ### Documentation
+- Added an optional macOS iSCSI platform test (`macos_iscsi_iscsikit_roundtrip`)
+  that drives `buse iscsi` through iSCSIKit when the signed dext and
+  `iscsikitd` are available and skips cleanly otherwise.
 - Cleaned up test harness naming and CI mechanisms: renamed the Linux VM
   harness to `scripts/vm-test-linux-platform.sh` (ublk + open-iscsi), Windows
   attach tests now exercise the public `buse iscsi` helper through `MSiSCSI`,

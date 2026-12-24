@@ -289,7 +289,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2 (integrity HMAC/AEAD, re-encryption metadata, non-AES XTS), BitLocker (password/recovery, clear key, startup key, Elephant diffuser), FileVault and VeraCrypt fixtures (PIM, keyfiles, Argon2id, hidden volumes, backup headers, cascades, system-encrypted read-only, hidden-volume protection): read/write unlock, wrong keys, options grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/snapshot selection/external data/backing COW, VHD/VHDX/VMDK differencing and VHD `MacX` locators, VHDX partial blocks, VMDK flat/split/VMFS/stream-optimized, layering, `qemu-img check` | `cargo test --test formats` |
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
-| `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets | `cargo test` on macOS (runs automatically, no root) |
+| `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets; with `--features iscsi`: `buse iscsi` + optional iSCSIKit read test (skipped unless the signed dext and `iscsikitd` are available) | `cargo test` on macOS (runs automatically, no root); `cargo test --features iscsi --test platform_macos` |
 | `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount; with `--features iscsi`: real open-iscsi (`iscsiadm` + `iscsi_tcp`) discovery/login, `/dev/sdX` write/read | `scripts/vm-test-linux-platform.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error; with `--features iscsi`: `mem:` round-trip, read-only, and RAID1-over-two-VHDs persistence/mirroring | elevated PowerShell: `cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1` |
 
@@ -370,6 +370,8 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
     (7.0), each on x64 and arm64, plus `ubuntu-slim`.
   * macOS: `macos-15` and `macos-26` (arm64 and Intel) plus `xcode-27`
     (macOS 27 arm64); the DiskImages platform tests run on every macOS image.
+    The optional iSCSIKit iSCSI test runs when a signed dext + daemon is
+    installed and otherwise skips; hosted runners use the portable client test.
   * Windows: `windows-2022`, `windows-2025`, and `windows-11-arm`, with the
     elevated platform tests; VHD tests use the Virtual Disk API and iSCSI
     tests (`--features iscsi`) use the built-in `MSiSCSI` Initiator (skipping
