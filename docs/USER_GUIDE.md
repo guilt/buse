@@ -310,7 +310,7 @@ Rules:
 | `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are writable; `truecrypt` alias |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden, system-encrypted or hidden-system VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system and hidden-system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system, hidden-system and partially encrypted volumes are writable; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below; `@snapshot` selects an internal snapshot by name or id (read-only) |
 | `qcow2@key:"<key-spec>":<image>` | Legacy QEMU AES- or LUKS-encrypted qcow2 (`crypto` feature) | Encryption method is detected from the qcow2 header; for AES the key bytes are the 16-byte AES-128-CBC key, for LUKS the key spec is the LUKS passphrase (UTF-8); see the format table |
@@ -514,6 +514,8 @@ buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@hidden=normal;protect="utf8:hidden password":"utf8:outer password":(file:volume.hc)'
 # System-encrypted volume image (boot header at 0x7c00; read-only)
 buse info 'veracrypt@pim=1:"utf8:system password":(file:system-disk.img)'
+# Hidden system volume (hidden header at 64 KiB with the system flag)
+buse info 'veracrypt@hidden=hidden;pim=1:"utf8:system password":(file:system-disk.img)'
 ```
 
 VeraCrypt options use `;` between fields, e.g.
@@ -564,8 +566,11 @@ Notes:
   protection is enabled with `protect="<hidden key-spec>"` on an outer standard
   volume: writes overlapping the hidden volume's data range are rejected while
   other outer-volume writes remain allowed. `system=` is detected
-  automatically; system volumes have no hidden/backup headers (hidden system
-  volumes are not supported).
+  automatically. Hidden system volumes use the same 64 KiB hidden-header
+  location with the system flag and boot KDF schedules; both primary and
+  `backup=` hidden headers are supported and writes are allowed outside the
+  encrypted header areas. System volumes (including hidden system volumes)
+  have no separate outer-volume protection target.
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
 

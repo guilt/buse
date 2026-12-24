@@ -1,13 +1,13 @@
 //! VeraCrypt volume unlocker (`crypto` feature).
 //!
-//! Supports non-system VeraCrypt volumes (standard and hidden primary
-//! headers) with PBKDF2-HMAC-SHA512/SHA256 or Argon2id key derivation, any
-//! PIM, keyfiles, and the 256-bit XTS cipher list including VeraCrypt's
-//! cipher cascades. Hidden volumes are selected automatically by password
-//! (normal header checked first, then the hidden header at 64 KiB), or
-//! explicitly with the `hidden=normal` / `hidden=hidden` options.
-//! System-encrypted volumes, backup headers, and legacy non-XTS modes are
-//! rejected with clear errors.
+//! Supports standard, hidden, system-encrypted and hidden-system VeraCrypt
+//! volumes with primary and backup headers, PBKDF2-HMAC-SHA512/SHA256,
+//! BLAKE2s, Whirlpool, Streebog or Argon2id key derivation, any PIM,
+//! keyfiles, partial encryption, and the 256-bit XTS cipher list including
+//! VeraCrypt's cipher cascades. Hidden headers (ordinary hidden volumes and
+//! hidden system volumes) are selected automatically by password or with
+//! `hidden=normal` / `hidden=hidden`; system headers sit at 0x7c00 and are
+//! detected automatically. Legacy non-XTS modes are rejected.
 
 use super::veracrypt_options::{VeraCryptBackup, VeraCryptHidden, VeraCryptKdf, VeraCryptOptions};
 use crate::block::{check_bounds, BlockDevice};
@@ -259,19 +259,28 @@ fn parse_decrypted(
     } else {
         be_u32(&plain[64..68])
     };
-    let system = kind == HeaderKind::System;
-    if (flags & 0x1 != 0) != system {
-        return Ok(None);
-    }
+    let system_flag = flags & 0x1 != 0;
     let is_hidden = hidden_size != 0;
-    if system {
-        if is_hidden {
-            return Err(Error::unsupported(
-                "veracrypt: hidden system-encrypted volumes are not supported",
-            ));
+    let system = system_flag;
+    match kind {
+        HeaderKind::System => {
+            if !system_flag || is_hidden {
+                return Ok(None);
+            }
         }
-    } else if (kind == HeaderKind::Hidden) != is_hidden {
-        return Ok(None);
+        HeaderKind::Normal => {
+            if system_flag || is_hidden {
+                return Ok(None);
+            }
+        }
+        HeaderKind::Hidden => {
+            // Hidden headers sit at partition+64 KiB for both ordinary hidden
+            // volumes (flags 0) and hidden system volumes (flags 0x1). Both
+            // record the hidden data size in the hidden-size field.
+            if !is_hidden {
+                return Ok(None);
+            }
+        }
     }
     if is_hidden && hidden_size != volume_size {
         return Err(Error::invalid(
@@ -372,7 +381,7 @@ enum Kdf {
     Argon2,
 }
 
-fn kdf_order(mode: VeraCryptKdf, system: bool) -> &'static [Kdf] {
+fn kdf_order(mode: VeraCryptKdf, system: bool, hidden: bool) -> &'static [Kdf] {
     if system {
         match mode {
             VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256Boot],
@@ -386,6 +395,27 @@ fn kdf_order(mode: VeraCryptKdf, system: bool) -> &'static [Kdf] {
                 Kdf::Blake2sBoot,
                 Kdf::Whirlpool,
                 Kdf::Streebog,
+            ],
+        }
+    } else if hidden {
+        // A hidden header can be an ordinary hidden volume (standard
+        // schedule) or a hidden system volume (boot schedule for the
+        // SHA-256/BLAKE2s PRFs). Its flags are only visible after decryption.
+        match mode {
+            VeraCryptKdf::Pbkdf2 => &[Kdf::Sha512, Kdf::Sha256Boot, Kdf::Sha256],
+            VeraCryptKdf::Blake2s => &[Kdf::Blake2sBoot, Kdf::Blake2s],
+            VeraCryptKdf::Whirlpool => &[Kdf::Whirlpool],
+            VeraCryptKdf::Streebog => &[Kdf::Streebog],
+            VeraCryptKdf::Argon2 => &[Kdf::Argon2],
+            VeraCryptKdf::Auto => &[
+                Kdf::Sha512,
+                Kdf::Sha256Boot,
+                Kdf::Blake2sBoot,
+                Kdf::Sha256,
+                Kdf::Blake2s,
+                Kdf::Whirlpool,
+                Kdf::Streebog,
+                Kdf::Argon2,
             ],
         }
     } else {
@@ -712,7 +742,7 @@ fn parse_header(
         let mut encrypted = [0u8; ENCRYPTED_HEADER_LEN];
         encrypted.copy_from_slice(&raw[SALT_LEN..]);
         let system = kind == HeaderKind::System;
-        for kdf in kdf_order(options.kdf, system) {
+        for kdf in kdf_order(options.kdf, system, kind == HeaderKind::Hidden) {
             let mut header_key = Zeroizing::new(vec![0u8; HEADER_KEY_LEN]);
             derive_header_key(*kdf, &password, salt, options.pim, &mut header_key)?;
             for algorithm in ALGORITHMS {

@@ -234,7 +234,7 @@ pub fn open_filevault(
     unlock::open_filevault(dev, key, read_only)
 }
 
-/// Unlock a VeraCrypt standard or hidden volume with default options
+/// Unlock a VeraCrypt standard, hidden or system volume with default options
 /// (PBKDF2 SHA-512/SHA-256, PIM 0, single XTS cipher, no keyfiles).
 #[cfg(feature = "crypto")]
 pub fn open_veracrypt(

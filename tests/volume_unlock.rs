@@ -1064,3 +1064,60 @@ fn veracrypt_windows_option_path_grammar() {
     );
     assert_eq!(BackendSpec::parse(&printed).unwrap(), parsed);
 }
+
+#[test]
+fn veracrypt_hidden_system_volume_read_write() {
+    const DATA_LEN: usize = 0x1e0000;
+    let expected: Vec<u8> = (0..DATA_LEN).map(|i| ((i * 17 + 9) & 0xff) as u8).collect();
+    let name = "veracrypt-hidden-system.img";
+    for spec in [
+        format!(
+            "veracrypt@hidden=hidden;pim=1:\"utf8:hidden-system-TEST\":(file:{})",
+            veracrypt_fixture(name)
+        ),
+        format!(
+            "veracrypt@hidden=hidden;backup=backup;pim=1:\"utf8:hidden-system-TEST\":(file:{})",
+            veracrypt_fixture(name)
+        ),
+        format!(
+            "veracrypt@pim=1:\"utf8:hidden-system-TEST\":(file:{})",
+            veracrypt_fixture(name)
+        ),
+    ] {
+        let ro = BackendSpec::parse(&spec).unwrap().open(true).unwrap();
+        assert_eq!(ro.size(), DATA_LEN as u64, "{spec}");
+        let mut got = vec![0u8; DATA_LEN];
+        ro.read_at(0, &mut got).unwrap();
+        assert_eq!(got, expected, "{spec}");
+        assert!(ro.write_at(0, b"x").is_err());
+    }
+    assert!(BackendSpec::parse(&format!(
+        "veracrypt@hidden=normal;pim=1:\"utf8:hidden-system-TEST\":(file:{})",
+        veracrypt_fixture(name)
+    ))
+    .unwrap()
+    .open(true)
+    .is_err());
+
+    let member = fixture(name);
+    let options = buse::volumes::VeraCryptOptions::parse("hidden=hidden;pim=1").unwrap();
+    let rw = buse::volumes::open_veracrypt_with_options(
+        member.clone(),
+        b"hidden-system-TEST",
+        false,
+        &options,
+    )
+    .unwrap();
+    assert!(!rw.read_only());
+    let patch = b"hidden system write";
+    rw.write_at(1234, patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(1234, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened =
+        buse::volumes::open_veracrypt_with_options(member, b"hidden-system-TEST", true, &options)
+            .unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(1234, &mut again).unwrap();
+    assert_eq!(again, patch);
+}

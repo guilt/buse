@@ -7,6 +7,12 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VeraCrypt hidden system volumes: recognizes hidden headers at 64 KiB that
+  carry the system flag (as written for hidden OS volumes), verifies the hidden
+  and volume sizes, tries both standard and boot KDF schedules for the
+  SHA-256/BLAKE2s PRFs before the header flags are known, supports primary and
+  `backup=` hidden headers, and allows writes to the encrypted data area.
+  Native `veracrypt-hidden-system.img` fixture included.
 - VMDK read-only SESPARSE extents: 64-bit grain directories and grain
   tables, 4 KiB grains, zero/unmapped/allocated grain states, parent fallback
   for unallocated grains, strict header/geometry validation and no metadata or
