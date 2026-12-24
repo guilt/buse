@@ -1,0 +1,16 @@
+# Disk DescriptorFile
+version=1
+encoding="UTF-8"
+CID=12345678
+parentCID=ffffffff
+createType="seSparse"
+
+# Extent description
+RW 2048 SESPARSE "sesparse-extent.vmdk"
+
+# The Disk Data Base
+#DDB
+ddb.virtualHWVersion = "4"
+ddb.geometry.cylinders = "64"
+ddb.geometry.heads = "16"
+ddb.geometry.sectors = "2"

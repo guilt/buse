@@ -12,9 +12,12 @@
 //! * stream-optimized deflate-compressed sparse images (read-only; marker and
 //!   footer-based grain directories),
 //! * differencing disks with `parentFileNameHint` (unallocated grains read
-//!   from the parent and are seeded from it on write).
+//!   from the parent and are seeded from it on write),
+//! * read-only SESPARSE extents (64-bit grain directory/tables with their
+//!   index-based 4 KiB grain layout).
 //!
-//! SESPARSE extents are rejected with a clear error.
+//! Writes to SESPARSE extents are rejected; the containing disk opens
+//! read-only, and no journal replay or metadata mutation is performed.
 
 use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
@@ -47,6 +50,219 @@ enum Grain {
     Allocated(u64),
 }
 
+#[derive(Debug)]
+struct SesparseState {
+    grain_bytes: u64,
+    grain_sectors: u64,
+    l2_entries: u64,
+    dir_entries: u64,
+    dir_offset: u64,
+    l2_base_sector: u64,
+    clusters_base_sector: u64,
+}
+
+struct SesparseExtent {
+    inner: Arc<dyn BlockDevice>,
+    state: SesparseState,
+    size: u64,
+}
+
+impl SesparseExtent {
+    fn open(inner: Arc<dyn BlockDevice>) -> Result<Self> {
+        const SECTOR: u64 = 512;
+        if inner.size() < SECTOR {
+            return Err(Error::invalid("VMDK: SESPARSE image is too small"));
+        }
+        let mut header = [0u8; 512];
+        inner.read_at(0, &mut header)?;
+        if le_u64(&header[0..8]) != 0xcafe_babe {
+            return Err(Error::invalid(
+                "VMDK: invalid SESPARSE constant header magic",
+            ));
+        }
+        if le_u64(&header[8..16]) != 0x0000_0002_0000_0001 {
+            return Err(Error::unsupported(format!(
+                "VMDK: unsupported SESPARSE version {:#x}",
+                le_u64(&header[8..16])
+            )));
+        }
+        let capacity = le_u64(&header[16..24]);
+        let grain_sectors = le_u64(&header[24..32]);
+        let grain_table_sectors = le_u64(&header[32..40]);
+        let flags = le_u64(&header[40..48]);
+        if grain_sectors != 8 || grain_table_sectors != 64 || flags != 0 {
+            return Err(Error::unsupported(format!(
+                "VMDK: unsupported SESPARSE geometry (grain {grain_sectors} sectors, table {grain_table_sectors} sectors, flags {flags:#x})"
+            )));
+        }
+        if header[48..80].iter().any(|&b| b != 0) || header[208..512].iter().any(|&b| b != 0) {
+            return Err(Error::unsupported(
+                "VMDK: unsupported non-zero SESPARSE reserved fields",
+            ));
+        }
+        let volatile_offset = le_u64(&header[80..88]);
+        let volatile_size = le_u64(&header[88..96]);
+        let grain_dir_offset = le_u64(&header[128..136]);
+        let grain_dir_size = le_u64(&header[136..144]);
+        let grain_tables_offset = le_u64(&header[144..152]);
+        let grain_tables_size = le_u64(&header[152..160]);
+        let grains_offset = le_u64(&header[192..200]);
+        let grains_size = le_u64(&header[200..208]);
+        if volatile_size != 1 {
+            return Err(Error::invalid(
+                "VMDK: invalid SESPARSE volatile header size",
+            ));
+        }
+        let volatile_end = volatile_offset
+            .checked_mul(SECTOR)
+            .and_then(|off| off.checked_add(SECTOR))
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE volatile header overflows"))?;
+        if volatile_end > inner.size() {
+            return Err(Error::invalid(
+                "VMDK: SESPARSE volatile header out of range",
+            ));
+        }
+        let mut volatile = [0u8; 512];
+        inner.read_at(volatile_offset * SECTOR, &mut volatile)?;
+        if le_u64(&volatile[0..8]) != 0xcafe_cafe {
+            return Err(Error::invalid(
+                "VMDK: invalid SESPARSE volatile header magic",
+            ));
+        }
+        if le_u64(&volatile[24..32]) != 0 {
+            return Err(Error::unsupported(
+                "VMDK: SESPARSE journal replay is not supported",
+            ));
+        }
+        if volatile[32..512].iter().any(|&b| b != 0) {
+            return Err(Error::unsupported(
+                "VMDK: unsupported non-zero SESPARSE volatile header fields",
+            ));
+        }
+        let dir_entries = grain_dir_size
+            .checked_mul(SECTOR / 8)
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain directory size overflows"))?;
+        let l2_entries = grain_table_sectors
+            .checked_mul(SECTOR / 8)
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain table size overflows"))?;
+        if capacity == 0 || dir_entries == 0 || l2_entries == 0 {
+            return Err(Error::invalid("VMDK: invalid SESPARSE capacity"));
+        }
+        let check_region = |offset: u64, size: u64, what: &str| -> Result<()> {
+            let end = offset
+                .checked_mul(SECTOR)
+                .and_then(|off| {
+                    size.checked_mul(SECTOR)
+                        .and_then(|len| off.checked_add(len))
+                })
+                .ok_or_else(|| Error::invalid(format!("VMDK: SESPARSE {what} overflows")))?;
+            if end > inner.size() {
+                return Err(Error::invalid(format!(
+                    "VMDK: SESPARSE {what} extends beyond image"
+                )));
+            }
+            Ok(())
+        };
+        check_region(grain_dir_offset, grain_dir_size, "grain directory")?;
+        check_region(grain_tables_offset, grain_tables_size, "grain tables")?;
+        check_region(grains_offset, grains_size, "grains")?;
+        let size = capacity
+            .checked_mul(SECTOR)
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE virtual size overflows"))?;
+        Ok(Self {
+            inner,
+            state: SesparseState {
+                grain_bytes: grain_sectors * SECTOR,
+                grain_sectors,
+                l2_entries,
+                dir_entries,
+                dir_offset: grain_dir_offset * SECTOR,
+                l2_base_sector: grain_tables_offset,
+                clusters_base_sector: grains_offset,
+            },
+            size,
+        })
+    }
+
+    fn grain(&self, grain_index: u64) -> Result<Grain> {
+        let l1 = grain_index / self.state.l2_entries;
+        let l2 = grain_index % self.state.l2_entries;
+        if l1 >= self.state.dir_entries {
+            return Err(Error::invalid(
+                "VMDK: SESPARSE grain directory index out of range",
+            ));
+        }
+        let mut raw = [0u8; 8];
+        let dir_at = self
+            .state
+            .dir_offset
+            .checked_add(l1 * 8)
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain directory offset overflows"))?;
+        self.inner.read_at(dir_at, &mut raw)?;
+        let gd_entry = le_u64(&raw);
+        if gd_entry == 0 {
+            return Ok(Grain::Unallocated);
+        }
+        if gd_entry & 0xffff_ffff_0000_0000 != 0x1000_0000_0000_0000 {
+            return Err(Error::invalid(
+                "VMDK: invalid SESPARSE grain directory entry",
+            ));
+        }
+        let l2_table_index = gd_entry & 0x0000_0000_ffff_ffff;
+        let l2_sector = self
+            .state
+            .l2_base_sector
+            .checked_add(
+                l2_table_index
+                    .checked_mul(self.state.l2_entries * 8 / SECTOR_SIZE)
+                    .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain table offset overflows"))?,
+            )
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain table offset overflows"))?;
+        let gte_at = l2_sector
+            .checked_mul(SECTOR_SIZE)
+            .and_then(|base| base.checked_add(l2 * 8))
+            .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain table entry overflows"))?;
+        if gte_at + 8 > self.inner.size() {
+            return Err(Error::invalid(
+                "VMDK: SESPARSE grain table entry out of range",
+            ));
+        }
+        self.inner.read_at(gte_at, &mut raw)?;
+        let gte = le_u64(&raw);
+        match gte & 0xf000_0000_0000_0000 {
+            0x0000_0000_0000_0000 => {
+                if gte != 0 {
+                    return Err(Error::invalid(
+                        "VMDK: invalid SESPARSE unallocated grain entry",
+                    ));
+                }
+                Ok(Grain::Unallocated)
+            }
+            0x1000_0000_0000_0000 | 0x2000_0000_0000_0000 => Ok(Grain::Zero),
+            0x3000_0000_0000_0000 => {
+                let grain_number =
+                    ((gte & 0x0fff_0000_0000_0000) >> 48) | ((gte & 0x0000_ffff_ffff_ffff) << 12);
+                let sector = self
+                    .state
+                    .clusters_base_sector
+                    .checked_add(
+                        grain_number
+                            .checked_mul(self.state.grain_sectors)
+                            .ok_or_else(|| {
+                                Error::invalid("VMDK: SESPARSE grain offset overflows")
+                            })?,
+                    )
+                    .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain offset overflows"))?;
+                let offset = sector
+                    .checked_mul(SECTOR_SIZE)
+                    .ok_or_else(|| Error::invalid("VMDK: SESPARSE grain byte offset overflows"))?;
+                Ok(Grain::Allocated(offset))
+            }
+            _ => Err(Error::invalid("VMDK: invalid SESPARSE grain table entry")),
+        }
+    }
+}
+
 enum ExtentKind {
     Flat {
         dev: Arc<dyn BlockDevice>,
@@ -54,6 +270,7 @@ enum ExtentKind {
     },
     Zero,
     Sparse(Arc<VmdkBackend>),
+    Sesparse(Arc<SesparseExtent>),
 }
 
 struct Extent {
@@ -290,6 +507,22 @@ impl VmdkBackend {
                         )));
                     }
                     ExtentKind::Sparse(Arc::new(sparse))
+                }
+                "SESPARSE" => {
+                    let name = tokens
+                        .get(3)
+                        .ok_or_else(|| Error::invalid("VMDK: SESPARSE extent has no file name"))?;
+                    let file_path = resolve_extent(base_dir, name);
+                    let dev: Arc<dyn BlockDevice> = Arc::new(FileBackend::open(&file_path, true)?);
+                    let sesparse = SesparseExtent::open(dev)?;
+                    if sesparse.size < len {
+                        return Err(Error::invalid(format!(
+                            "VMDK: SESPARSE extent {} is smaller than its descriptor entry",
+                            file_path.display()
+                        )));
+                    }
+                    read_only = true;
+                    ExtentKind::Sesparse(Arc::new(sesparse))
                 }
                 other => {
                     return Err(Error::unsupported(format!(
@@ -694,6 +927,41 @@ impl VmdkBackend {
         Ok(())
     }
 
+    fn read_sesparse(
+        &self,
+        extent: &SesparseExtent,
+        offset: u64,
+        buf: &mut [u8],
+        base_offset: u64,
+    ) -> Result<()> {
+        let mut pos = offset;
+        let mut out = buf;
+        while !out.is_empty() {
+            let grain_index = pos / extent.state.grain_bytes;
+            let in_grain = pos % extent.state.grain_bytes;
+            let n = ((extent.state.grain_bytes - in_grain) as usize).min(out.len());
+            match extent.grain(grain_index)? {
+                Grain::Allocated(grain_off) => {
+                    let abs = grain_off + in_grain;
+                    if abs + n as u64 > extent.inner.size() {
+                        return Err(Error::invalid("VMDK: SESPARSE grain exceeds image size"));
+                    }
+                    extent.inner.read_at(abs, &mut out[..n])?;
+                }
+                Grain::Zero => out[..n].fill(0),
+                Grain::Unallocated => match self.parent.as_deref() {
+                    Some(parent) => {
+                        Self::read_parent_range(parent, base_offset + pos, &mut out[..n])?
+                    }
+                    None => out[..n].fill(0),
+                },
+            }
+            pos += n as u64;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
     fn read_extent(&self, extents: &[Extent], offset: u64, buf: &mut [u8]) -> Result<()> {
         let mut pos = offset;
         let mut out = buf;
@@ -723,6 +991,9 @@ impl VmdkBackend {
                         return Err(Error::invalid("VMDK: nested descriptor extent"))
                     }
                 },
+                ExtentKind::Sesparse(sesparse) => {
+                    self.read_sesparse(sesparse, within, &mut out[..n], extent.start)?;
+                }
             }
             pos += n as u64;
             out = &mut out[n..];
@@ -764,6 +1035,9 @@ impl VmdkBackend {
                             return Err(Error::invalid("VMDK: nested descriptor extent"))
                         }
                     }
+                }
+                ExtentKind::Sesparse(_) => {
+                    return Err(Error::ReadOnly);
                 }
             }
             pos += n as u64;
@@ -834,6 +1108,7 @@ impl BlockDevice for VmdkBackend {
                     match &extent.kind {
                         ExtentKind::Flat { dev, .. } => dev.flush()?,
                         ExtentKind::Sparse(sparse) => sparse.flush()?,
+                        ExtentKind::Sesparse(sesparse) => sesparse.inner.flush()?,
                         ExtentKind::Zero => {}
                     }
                 }

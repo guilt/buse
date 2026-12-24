@@ -1561,3 +1561,40 @@ fn vhdx_log_replay_read_only_and_writable() {
     assert_eq!(got, expected);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vmdk_sesparse_extent_read_only() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sesparse.vmdk");
+    let before = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sesparse-extent.vmdk"),
+    )
+    .unwrap();
+    let dev = BackendSpec::parse(&format!("vmdk:file:{}", path.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    assert!(dev.read_only());
+    assert_eq!(dev.size(), 1024 * 1024);
+    let mut grain = vec![0u8; 4096];
+    dev.read_at(0, &mut grain).unwrap();
+    let g0: Vec<u8> = (0..4096).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+    assert_eq!(grain, g0);
+    dev.read_at(4096, &mut grain).unwrap();
+    assert!(grain.iter().all(|&b| b == 0));
+    dev.read_at(8192, &mut grain).unwrap();
+    let g1: Vec<u8> = (0..4096).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+    assert_eq!(grain, g1);
+    dev.read_at(12288, &mut grain).unwrap();
+    assert!(grain.iter().all(|&b| b == 0));
+    // Unaligned read crossing two grains.
+    let mut cross = vec![0u8; 32];
+    dev.read_at(4096 - 16, &mut cross).unwrap();
+    assert_eq!(&cross[..16], &g0[4080..]);
+    assert!(cross[16..].iter().all(|&b| b == 0));
+    assert!(dev.write_at(0, b"x").is_err());
+    let after = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sesparse-extent.vmdk"),
+    )
+    .unwrap();
+    assert_eq!(before, after);
+}
