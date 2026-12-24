@@ -260,6 +260,47 @@ a freshly created raw file immediately readable even for partial-sector
 writes. For `split@` it writes share headers (fresh writable `split@` opens do
 this automatically; `buse init` is useful for explicit setup and scripts).
 
+### `vault` and native key slots
+
+The `crypto` feature adds a self-contained native authenticated volume:
+
+```text
+vault@<cipher>:<pass|mlkem768>:"<key-spec>":(member)
+```
+
+- `cipher` is the AEAD data cipher: `aes-256-gcm` or `chacha20-poly1305`.
+- `pass` derives a key-encryption key with Argon2id (per-slot random salt) from
+  a UTF-8 passphrase key spec and wraps a random 32-byte data key in the slot.
+- `mlkem768` takes a 64-byte ML-KEM-768 decapsulation-key seed (e.g. `file:` or
+  `hex:` with 128 hex digits), encapsulates a fresh shared secret in the slot,
+  and wraps the data key with it. This is the post-quantum key slot.
+- The first 4 KiB of the backing device hold the magic/version/cipher/slot
+  header and up to three 1280-byte key slots; the header and slot parameters
+  are authenticated by the wrapped-key AEAD (AAD). The rest of the backing
+  device is the ordinary 540-byte-per-sector AEAD record stream, exposing
+  `floor((physical_size - 4096) / 540) * 512` logical bytes.
+- A fresh all-zero backing store is formatted with a single slot by a writable
+  open or `buse init`; read-only opens require an existing header. After
+  formatting, run `buse init` once to write authenticated zero data records.
+- Wrong passphrases/keys, header tampering and slot tampering fail with
+  `vault: wrong passphrase/key or corrupted header`; data tampering fails AEAD
+  authentication.
+
+```sh
+# Passphrase slot (Argon2id)
+buse init 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
+buse info 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
+
+# Post-quantum ML-KEM-768 slot (64-byte seed file or hex spec)
+buse init 'vault@chacha20-poly1305:mlkem768:file:mlkem.seed:(file:pq-vault.img)'
+```
+
+Not yet included: hybrid X25519+ML-KEM slots, PQC signatures, multiple
+passphrase/PQC slot management/rekeying. (The header has room for up to three
+slots; the current creator writes one slot.) Use `buse init` on a backing file
+sized manually (`4 KiB + records * 540` bytes), or let the trailing bytes be
+ignored as with `aead@`.
+
 ### `ciphers`
 
 ```text
@@ -323,6 +364,7 @@ Rules:
 | `enc@CIPHER:"KEY-SPEC":(m)` | Sector encryption | Requires `crypto` feature; raw XTS/stream ciphers are deterministic and unauthenticated; `aes-256-gcm`/`chacha20-poly1305` automatically use the AEAD record layout (see [Encryption](#6-encryption-and-key-specs)) |
 | `aead@CIPHER:"KEY-SPEC":(m)` | Explicit authenticated per-sector encryption | Requires `crypto` feature; alias of `enc@` with `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; run `buse init` once on blank backing (see [Encryption](#6-encryption-and-key-specs)) |
 | `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members, headers carry share index/threshold; per-512-byte chunk generation + two slots; any `T` readable shares reconstruct; writes update every member; unmatched generations detected on read and `repair()` fills missing/stale slots; `T` must be 1..=members |
+| `vault@CIPHER:<pass\|mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 4 KiB header + one key slot (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed), `aes-256-gcm` or `chacha20-poly1305` data records; run `buse init` on a new backing |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |

@@ -133,6 +133,7 @@ fn fuzz_smoke_parsers_and_specs() {
         "raid1@quorum=2:mem:4K,mem:4K",
         "aead@aes-256-gcm:\"hex:0011\":(mem:1080)",
         "split@2:mem:8K,mem:8K,mem:8K",
+        "vault@aes-256-gcm:pass:\"utf8:pw\":(mem:16384)",
         "luks:env:KEY:(file:disk.img)",
         "bitlocker:\"utf8:password\":(file:disk.img)",
         "filevault:env:KEY:(file:disk.img)",

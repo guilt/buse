@@ -288,6 +288,7 @@ pub enum DriverKind {
     Enc,
     Aead,
     Split,
+    Vault,
     Md,
     Luks,
     BitLocker,
@@ -321,6 +322,7 @@ impl DriverKind {
             DriverKind::Enc => "enc",
             DriverKind::Aead => "aead",
             DriverKind::Split => "split",
+            DriverKind::Vault => "vault",
             DriverKind::Md => "md",
             DriverKind::Luks => "luks",
             DriverKind::BitLocker => "bitlocker",
@@ -354,6 +356,7 @@ impl DriverKind {
             "enc" => Some(DriverKind::Enc),
             "aead" => Some(DriverKind::Aead),
             "split" => Some(DriverKind::Split),
+            "vault" => Some(DriverKind::Vault),
             "md" => Some(DriverKind::Md),
             "luks" => Some(DriverKind::Luks),
             "bitlocker" => Some(DriverKind::BitLocker),
@@ -398,6 +401,7 @@ impl DriverKind {
     pub fn is_single_member(self) -> bool {
         self == DriverKind::Enc
             || self == DriverKind::Aead
+            || self == DriverKind::Vault
             || self == DriverKind::Cache
             || matches!(
                 self,
@@ -519,6 +523,7 @@ impl BackendSpec {
                 if d.kind == DriverKind::Enc
                     || d.kind == DriverKind::Aead
                     || d.kind == DriverKind::Split
+                    || d.kind == DriverKind::Vault
                     || d.kind.is_keyed_volume()
                     || (d.kind == DriverKind::Qcow2 && d.key.is_some())
                 {
@@ -617,6 +622,27 @@ impl BackendSpec {
                     }
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Split => unreachable!("checked above"),
+                    #[cfg(feature = "crypto")]
+                    DriverKind::Vault => {
+                        let cipher = d
+                            .cipher
+                            .as_deref()
+                            .ok_or_else(|| Error::invalid("vault: missing cipher"))?;
+                        let key_kind = d
+                            .selector
+                            .as_deref()
+                            .ok_or_else(|| Error::invalid("vault: missing key kind"))?;
+                        let key = zeroize::Zeroizing::new(
+                            d.key
+                                .as_ref()
+                                .ok_or_else(|| Error::invalid("vault: missing key specification"))?
+                                .resolve()?,
+                        );
+                        let member = single_member(d.kind, members)?;
+                        Arc::new(crate::drivers::Vault::new(member, cipher, key_kind, &key)?)
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    DriverKind::Vault => unreachable!("checked above"),
                     #[cfg(feature = "crypto")]
                     DriverKind::Luks
                     | DriverKind::BitLocker
@@ -844,6 +870,20 @@ impl fmt::Display for DriverSpec {
         if self.kind == DriverKind::Split {
             write!(f, "{}@{}:", self.kind.name(), self.param.unwrap_or(0))?;
             write_members(f, &self.members)?;
+            return Ok(());
+        }
+        if self.kind == DriverKind::Vault {
+            let cipher = self.cipher.as_deref().unwrap_or("");
+            let key_kind = self.selector.as_deref().unwrap_or("pass");
+            let key = self
+                .key
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            write!(f, "vault@{cipher}:{key_kind}:{}:", quote_always(&key))?;
+            if let Some(member) = self.members.first() {
+                write!(f, "({member})")?;
+            }
             return Ok(());
         }
         if self.kind.is_keyed_volume() {
@@ -1375,6 +1415,38 @@ impl<'a> SpecParser<'a> {
                 kind,
                 param: None,
                 selector: None,
+                cipher: Some(cipher),
+                key: Some(key),
+                extra_keys: Vec::new(),
+                members: vec![member],
+            }));
+        }
+        if kind == DriverKind::Vault {
+            let raw_cipher = param_str.ok_or_else(|| {
+                Error::invalid("vault: expected vault@<cipher>:<pass|mlkem768>:<key-spec>:<member>")
+            })?;
+            let cipher = crate::aead::normalize(raw_cipher)?.name.to_string();
+            self.skip_ws();
+            let colon = self.find_colon().ok_or_else(|| {
+                Error::invalid("vault: expected ':' after key kind (pass or mlkem768)")
+            })?;
+            let key_kind = self.input[self.pos..colon].trim().to_string();
+            if !matches!(key_kind.as_str(), "pass" | "mlkem768") {
+                return Err(Error::invalid(format!(
+                    "vault: unknown key kind '{key_kind}' (use pass or mlkem768)"
+                )));
+            }
+            self.pos = colon + 1;
+            let key = self.parse_key_spec(kind)?;
+            let member = self.parse_member(kind, depth)?;
+            self.skip_ws();
+            if matches!(self.peek(), Some(',')) {
+                return Err(Error::invalid("vault: expects exactly one member device"));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                selector: Some(key_kind),
                 cipher: Some(cipher),
                 key: Some(key),
                 extra_keys: Vec::new(),

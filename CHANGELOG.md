@@ -7,6 +7,14 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Native authenticated volume format `vault@<cipher>:<pass|mlkem768>:"KEY-SPEC":(member)`:
+  4 KiB authenticated header (magic/version/cipher/slot count) + up to three
+  1280-byte key slots, wrapping a random 32-byte data key over the AEAD sector
+  record stream. Passphrase slots derive an Argon2id KEK from a random salt;
+  ML-KEM-768 slots use a 64-byte decapsulation-key seed and encapsulate a fresh
+  shared secret (RustCrypto `ml-kem`). Wrong keys/header tampering are rejected
+  via slot AAD; fresh backing formats on writable open/`buse init`, with
+  tamper, read-only, CLI `init`/`info`, and PQC key-slot tests.
 - Safest default write quorums for replication: `escrow` defaults to a strict
   majority (`k/2+1`) and `raid1` defaults to all members, preventing silent
   divergence unless `@quorum=N` is explicitly set for degraded writes.

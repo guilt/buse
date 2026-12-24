@@ -33,6 +33,8 @@ mod raidz;
 mod sector;
 #[cfg(feature = "crypto")]
 mod split;
+#[cfg(feature = "crypto")]
+mod vault;
 
 #[cfg(feature = "crypto")]
 pub use aead::Aead;
@@ -49,3 +51,5 @@ pub use raid5::Raid5;
 pub use raidz::RaidZ;
 #[cfg(feature = "crypto")]
 pub use split::Split;
+#[cfg(feature = "crypto")]
+pub use vault::Vault;

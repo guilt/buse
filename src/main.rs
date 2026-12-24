@@ -95,6 +95,11 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     split@<t>:<m>,<m>,...               threshold secret sharing (crypto feature;
                                         any t of N shares reconstruct; writes
                                         update all members; 2..255 members)
+    vault@CIPHER:<pass|mlkem768>:\"<key-spec>\":(<image>)
+                                        native authenticated volume with 4 KiB
+                                        header + key slot (crypto feature; pass =
+                                        Argon2id, mlkem768 = ML-KEM-768 PQC; run
+                                        `buse init` once before reading)
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;

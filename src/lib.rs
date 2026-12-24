@@ -31,7 +31,7 @@ pub mod volumes;
 pub use backends::BackendSpec;
 pub use block::BlockDevice;
 #[cfg(feature = "crypto")]
-pub use drivers::{Aead, Enc, Split};
+pub use drivers::{Aead, Enc, Split, Vault};
 pub use drivers::{Cache, Escrow, Multipath, Raid0, Raid1, Raid4, Raid5, RaidZ};
 pub use error::{Error, Result};
 pub use keys::KeySpec;
