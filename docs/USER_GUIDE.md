@@ -592,11 +592,8 @@ buse parts 'md:file:disk1.img,file:disk2.img,file:disk3.img'
 Requirements: `ublk_drv` loaded and the `ublk` management tool from
 [ublksrv](https://github.com/ublk-org/ublksrv) on `PATH`.
 
-buse does not link `libublksrv`; it drives the real `/dev/ublkbN` device
-through the `ublk` CLI and serves its backend over the in-process NBD
-server. Direct libublksrv integration would only remove the external `ublk`
-tool and the NBD hop, so it is an optional optimization rather than a
-functional requirement.
+buse drives the real `/dev/ublkbN` device through the `ublk` CLI and serves
+its backend over the in-process NBD server.
 
 ```sh
 sudo modprobe ublk_drv
@@ -624,9 +621,11 @@ Uses `diskutil image attach --mountPolicy noMount [--readOnly] <image>` on
 macOS 26+ with an `hdiutil attach` fallback on older systems. Host `attach`
 operates only on a single raw/sparse image file; it cannot directly consume
 `mem:`, RAID/md, encrypted volumes, qcow2/VMDK/VHD/VHDX, or other composed
-topologies. macOS has no built-in host NBD block client (and no modern
-`vnconfig`), so host use of those topologies requires a third-party NBD/iSCSI
-initiator or materializing/converting to a raw file first.
+topologies. For those topologies, serve them with `buse iscsi` and connect
+through an installed iSCSI initiator (for example a signed DriverKit
+dext), or serve with `buse nbd` and connect with any NBD client. macOS has no
+built-in host NBD/iSCSI block client (and no modern `vnconfig`); materializing
+or converting to a raw file first also works.
 
 For **guest VMs**, Apple Virtualization.framework supplies an NBD client for
 its virtual block devices: `VZNetworkBlockDeviceStorageDeviceAttachment`
@@ -720,7 +719,7 @@ command (with `--quiet`) as its detached helper.
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
 | Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system-encrypted images use the boot header at 0x7c00 with PBKDF2 SHA-256/Blake2s boot schedules, SHA-512, Whirlpool or Streebog. qcow2 snapshots are addressed with `qcow2@<name-or-id>:` and are read-only. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
-| `attach` rejects a driver spec or `mem:` backend on macOS | Host attach supports only raw/sparse image files via DiskImages. Use `buse nbd` with a third-party NBD client, or attach the NBD export to an Apple Virtualization.framework VM via `VZNetworkBlockDeviceStorageDeviceAttachment` (guest disk, macOS 14+). |
+| `attach` rejects a driver spec or `mem:` backend on macOS | Host attach supports only raw/sparse image files via DiskImages. Serve the topology with `buse iscsi` and connect with an installed iSCSI initiator, or with `buse nbd` and an NBD client / Apple Virtualization.framework guest (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+). |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
 | Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |

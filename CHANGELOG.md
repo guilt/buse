@@ -71,10 +71,12 @@ All notable changes to `buse` are documented here. The format follows
   (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+), which consumes
   `buse nbd` exports as virtio-blk disks inside VMs, and clarified that it is
   guest-only while macOS host attach remains DiskImages on a raw/sparse file.
-- Clarified frontend boundaries: no buse Windows service is required for
-  on-demand iSCSI attach (detached helper plus built-in `MSiSCSI`), direct
-  `libublksrv` integration is optional rather than a functional gap, and
-  Linux live attach already uses the `ublk` CLI plus buse's NBD server.
+- Clarified frontend scope: `buse attach` stays file-based on macOS while
+  arbitrary topologies use `buse iscsi`/`buse nbd` with an available
+  initiator; Linux live attach uses the `ublk` CLI plus buse's NBD server;
+  Windows uses the public `buse iscsi --quiet` helper plus built-in
+  `MSiSCSI`. `libublksrv` direct linkage is not a feature gap—it would only
+  replace the external `ublk` tool and NBD hop.
 
 ## [0.10.0] - 2026-12-23
 
