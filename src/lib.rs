@@ -8,12 +8,14 @@
 //! * Windows — Virtual Disk API (`virtdisk.dll`: VHD/VHDX attach) and,
 //!   with the optional `iscsi` feature, a local iSCSI target for any backend
 
+pub mod aead;
 pub mod backends;
 pub mod block;
 pub mod ciphers;
 pub mod drivers;
 pub mod error;
 pub mod formats;
+mod gf256;
 #[cfg(feature = "iscsi")]
 pub mod iscsi;
 pub mod keys;
@@ -28,7 +30,7 @@ pub mod volumes;
 pub use backends::BackendSpec;
 pub use block::BlockDevice;
 #[cfg(feature = "crypto")]
-pub use drivers::Enc;
+pub use drivers::{Aead, Enc, Split};
 pub use drivers::{Cache, Escrow, Multipath, Raid0, Raid1, Raid4, Raid5, RaidZ};
 pub use error::{Error, Result};
 pub use keys::KeySpec;

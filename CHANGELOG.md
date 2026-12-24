@@ -7,6 +7,27 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Configurable write/flush/discard quorum for `raid1` and `escrow`:
+  `raid1@quorum=N:...` and `escrow@quorum=N:...` require at least `N` member
+  acknowledgements (default remains 1 for compatibility), with clear
+  insufficient-quorum errors. Covered by parser, constructor and degraded-write
+  tests; shared `quorum_op` helper replaces duplicated best-effort loops.
+- Authenticated per-sector encryption driver `aead@<cipher>:<key-spec>:(member)`
+  (`crypto` feature) for `aes-256-gcm` and `chacha20-poly1305`: each 512-byte
+  logical sector is stored as a 540-byte record (`nonce[12] || ciphertext ||
+  tag[16]`) with a fresh random nonce per write and sector index authenticated
+  as AAD. Uninitialized zero records fail authentication; `Aead::initialize`
+  writes authenticated zero sectors. Shared sector RMW/loop handling is
+  factored into a `SectorDevice`/`SectorCodec` wrapper used by both `enc` and
+  `aead`; tamper, movement, partial-write, read-only, escrow composition and
+  round-trip tests added.
+- Threshold secret-sharing driver `split@<threshold>:<member>,...`
+  (`crypto` feature): per-byte Shamir sharing over GF(2^8) across 2–255 ordered
+  members; any `threshold` readable shares reconstruct, writes use fresh random
+  polynomials and update every member, and the device is read-only if any
+  member is read-only. Shared GF(2^8) arithmetic is factored into `gf256`
+  (also used by md/LVM RAID-6 parity) with tests for interpolation, subset
+  recovery, partial writes and `enc@` composition.
 - LVM2 thin/snapshot LV writes: unmapped chunk writes allocate free pool data
   blocks (data space-map bitmap/refcount updates, mapping B-tree insertion and
   balanced rebuilds, device mapped-block details, metadata space-map

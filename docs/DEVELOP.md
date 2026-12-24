@@ -36,7 +36,7 @@ Everything is a `BlockDevice`; layers compose in any order:
 ```mermaid
 flowchart BT
     A["byte sources<br/>file: / mem: / nbd: / nbds:"] --> B["image formats<br/>vhd / vhdx / qcow2 / vmdk"]
-    B --> C["transforms<br/>RAID / escrow / multipath / cache / enc"]
+    B --> C["transforms<br/>RAID / escrow / multipath / cache / enc / aead / split"]
     C --> D["volumes / partitions<br/>gpt / mbr / apm / disklabel / disklabel64 / vtoc / slice / lvm / md / unlock"]
     D --> E["filesystem / application"]
 ```
@@ -110,7 +110,9 @@ flowchart TB
 | `src/ciphers.rs` | cipher registry metadata + RustCrypto XTS/stream builders behind `crypto` |
 | `src/error.rs` | `Error` / `Result` types |
 | `src/vhd.rs` | fixed VHD footer writer/parser |
-| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow, multipath, cache and `enc` `BlockDevice` transforms |
+| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow/mirror quorum writes, multipath, cache, shared sector wrapper, `enc`, `aead` and `split` `BlockDevice` transforms |
+| `src/aead.rs` | AEAD cipher registry (`aes-256-gcm`, `chacha20-poly1305`), record constants and `AeadCipher` builders behind `crypto` |
+| `src/gf256.rs` | shared GF(2^8) arithmetic (RAID-6 parity and `split` Shamir interpolation) |
 | `src/volumes/` | partition-table parsers (GPT, MBR, APM, BSD disklabel/disklabel64, Sun VTOC), `SliceDevice`, LVM2 logical volume assembly (`lvm.rs`), md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault/VeraCrypt unlock adapters (`unlock.rs`, `veracrypt.rs`, `veracrypt_options.rs`; crypto backends gated by `crypto`) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK), raw-deflate/zlib inflate helper, and format auto-detection |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix; optional STARTTLS) |
@@ -139,7 +141,7 @@ is not implemented yet.
 |---|---|---|
 | Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), optional TLS NBD server/client with `NBD_OPT_STARTTLS` (`nbds://host[:port]/export[?ca=PEM&name=NAME]` and `buse nbd --tls-cert/--tls-key`, `tls` feature: rustls, PEM chains/keys, root verification, required-TLS policy), multipath failover driver, bounded LRU read-through/write-through cache driver, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
 | OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS non-file topologies use `buse iscsi`/`buse nbd` with an available initiator) |
-| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, multipath path failover, bounded LRU read cache, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares |
+| Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, configurable write quorum on `raid1`/`escrow`, multipath path failover, bounded LRU read cache, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), `aead` authenticated per-sector transform (`aes-256-gcm`, `chacha20-poly1305`, random nonce + tag + AAD sector binding), `split` Shamir threshold sharing, nested `enc`/`aead` cascades | native header/KDF volume formats, PQC key slots |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts, XOR checksum, sanity/version, head×sector-track cylinder geometry, partition tags including system/VxVM/BIOS-boot/FreeBSD, and permission flags; `v_bootinfo` and timestamps are ignored as in illumos `read_vtoc`, and `extvtoc` is an in-memory view of the same label), Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 and thin/snapshot LVs across one or more PVs (dm-thin metadata B-trees, CRC32C and tag/data area layout; writable thin LVs with data-block allocation, mapping/device-details B-tree updates, data/metadata bitmap space maps, refcounts, balanced mapping-tree rebuilds, snapshot COW, and no mutation on read-only opens; validated with `thin_check` and real LVM activation), arbitrary `slice`, `buse parts` auto-probe | opening a thin-pool LV directly (control device with no data-address space; select a thin/snapshot LV) |
 | md / encrypted volumes | **md** 0.90 and 1.x metadata for linear (including expanded multi-member concatenation), RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates, degraded assembly for RAID-1/4/5/6/10 (including mid-reshape), and active reshape (old/new geometry, level/chunk/layout changes, per-member `new_offset`, backwards flag, old-capacity sizing); clustered metadata accepted single-host; RAID-4/5/6 write-intent journal replay (4 KiB ring log metadata and payload pages validated with seeded CRC32C; sequential DATA/PARITY/FLUSH payloads, data-only parity recomputation, read-only opens expose the replayed pages only through an in-memory overlay without writing members or metadata, writable opens apply pending pages and parity, flush, write an empty journal checkpoint, advance the journal tail and rewrite/checksum all v1 superblocks); **LUKS1/LUKS2** (AES-XTS/CBC plus XTS/CBC Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, PBKDF2/Argon2; dm-integrity segments with HMAC-SHA1/SHA256/SHA512, AES-CMAC, AEAD AES-GCM/AES-CCM or ChaCha20-Poly1305 tags, tag verification and re-encryption; online-re-encryption metadata with active-segment/keyslot filtering, backup segments, and active hotzone/multi-key segments (concatenated per-segment keys, ciphers, IV tweaks and sector sizes, with multi-passphrase `luks:"k1"+"k2":` unlock when active segment keyslots use different passwords)), **BitLocker** (password/recovery password, clear key, startup key via 32-byte key or `.bek`, AES-CBC/XTS and Elephant-diffuser CBC), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard, hidden, system-encrypted and hidden-system volumes (boot-loader header at 0x7c00 or hidden-system header at 64 KiB with the system flag; primary/`backup=` headers; PBKDF2 SHA-512/SHA-256/SHA-256-boot/BLAKE2s/BLAKE2s-boot/Whirlpool/Streebog or Argon2id, PIM 0–65535, keyfiles, XTS ciphers/cascades, partial encryption (including hidden volumes), and system/hidden-system volumes writable, `protect=` hidden-volume write protection) with options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=` and safe-write fallback (`crypto` feature for encrypted formats) | linear arrays carrying an active reshape flag (kernel linear has no generic reshape; growing linear arrays adds a contiguous role and is supported); LUKS2 non-`none` `journal_encryption`/`journal_integrity` metadata (cryptsetup requires and emits only `none`; it rejects journal-encrypted LUKS2 segments); BitLocker TPM-only/TPM-hybrid protectors requiring TPM hardware |
 | Image formats | **VHD** fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, `Max ` Mac alias/bookmark blobs, parent-name fallback); **VHDX** dynamic and differencing read/write for BAT states 0/2/3/6 plus state-7 partial blocks via sector bitmaps, and validated VHDX log replay (writable opens apply log entries and clear the log GUID; read-only opens overlay the logged state in memory without modifying the image); **qcow2** v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshot-preserving active-image writes, read-only snapshot selection (`qcow2@<name-or-id>`), external data files, legacy internal AES-128-CBC and embedded LUKS encryption (`qcow2@key:"<key-spec>":<image>`, `crypto` feature), and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1, flat/split descriptors (FLAT/VMFS/ZERO/SPARSE extents), read-only SESPARSE extents (64-bit grain directory/tables, 4 KiB grains; no journal replay), stream-optimized compressed read-only, and differencing parent chains read/write | — |
@@ -162,12 +164,14 @@ is not implemented yet.
 | Driver | Spec | Layout | Capacity |
 |---|---|---|---|
 | `raid0` | `raid0[@CHUNK]:m,m,...` | chunk `k` on member `k % N` at offset `(k / N) * CHUNK` | `N * usable` |
-| `raid1` | `raid1:m,m,...` | every write goes to every member; reads fall back to the first healthy copy | `min(member size)` |
+| `raid1` | `raid1[@quorum=N]:m,m,...` | every write goes to every member; reads fall back to the first healthy copy; writes/flushes/discards require `N` acknowledgements (default 1) | `min(member size)` |
 | `raid4` | `raid4[@CHUNK]:m,m,m,...` | data chunks on members `0..N-2`, dedicated XOR parity on the last member; partial writes use read-modify-write | `(N-1) * usable` |
 | `raid5` | `raid5[@CHUNK]:m,m,m,...` | stripe `s` has parity on member `s % N`; data chunk `j` on `(p + 1 + j) % N`; RMW for partial stripes | `(N-1) * usable` |
 | `raidz` | `raidz[@SECTOR]:m,m,...` | ZFS-like variable-width stripes: widths cycle `1..N-1`; stripe `s` uses slots `start..start+w` for data and `start+w` for XOR parity, where `start = q*C + k*(k+3)/2`, `q = s/(N-1)`, `k = s%(N-1)`, `S = N(N-1)/2`, `C = S + N - 1`; ring slot `t` maps to member `t % N` at offset `(t / N) * SECTOR` | dense logical stripes up to the largest `T` with total chunks `<= N * floor(member_size / SECTOR)` |
-| `escrow` | `escrow:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member | `min(member size)` |
+| `escrow` | `escrow[@quorum=N]:m,m,...,m` | writes every copy to all `k` members; reads collect successful copies and take a per-bit majority vote, breaking ties with the lowest-index readable member; writes/flushes/discards require `N` acknowledgements (default 1) | `min(member size)` |
 | `enc` | `enc@CIPHER:"KEY-SPEC":(m)` | raw sector encryption via the cipher registry (`buse ciphers`): XTS for 128-bit block ciphers and sector-nonce stream mode for `chacha20` / `xchacha20`; deterministic and unauthenticated, no on-disk header | `m` size (must be a multiple of 512) |
+| `aead` | `aead@CIPHER:"KEY-SPEC":(m)` | authenticated 512-byte logical sectors (`aes-256-gcm` or `chacha20-poly1305`): each record is `nonce[12] || ciphertext[512] || tag[16]` = 540 bytes with random nonce and sector-index AAD; all-zero records fail authentication (call `Aead::initialize` before partial writes); partial-sector RMW is under the shared sector lock | `floor(physical_size / 540) * 512` |
+| `split` | `split@T:m,m,...,m` | per-byte Shamir secret sharing over GF(2^8) across 2–255 ordered members (points `1..=N`); any `T` readable shares reconstruct; writes use fresh random polynomials and must succeed on every member; read-only if any member is read-only; compose with `enc`/`aead` for integrity | `min(member size)` |
 
 Notes:
 
@@ -187,13 +191,16 @@ Notes:
 Algorithm implementations come from the RustCrypto crates through the generic
 `cipher` traits; `src/ciphers.rs` is a registry of names, key lengths, modes
 and metadata, with one generic XTS wrapper for every 128-bit block cipher.
-`buse ciphers` prints the registry (canonical name, key bytes, mode, audit
+`src/aead.rs` is the corresponding authenticated-cipher registry. `buse
+ciphers` prints both registries (canonical name, key bytes, mode, audit
 status, hardware support, availability, aliases).
 
 | Cipher family | Mode | Key bytes | Upstream status |
 |---|---|---|---|
 | `aes-128-xts`, `aes-256-xts` | XTS | 32, 64 | audited, constant-time, runtime AES-NI / VAES / ARMv8 AES |
 | `chacha20`, `xchacha20` | sector-nonce stream | 32 | audited, constant-time, runtime SIMD (AVX2/AVX-512/SSE2/NEON) |
+| `aes-256-gcm` | AEAD (12-byte nonce, 16-byte tag) | 32 | audited (NCC Group), runtime AES-NI / CLMUL |
+| `chacha20-poly1305` | AEAD (12-byte nonce, 16-byte tag) | 32 | audited (NCC Group), runtime SIMD |
 | `sm4-xts` | XTS | 32 | standard cipher, unaudited RustCrypto implementation |
 | `camellia-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
 | `aria-{128,192,256}-xts` | XTS | 32, 48, 64 | standard cipher, unaudited |
@@ -204,14 +211,19 @@ status, hardware support, availability, aliases).
 | `cast6-{128,192,256}-xts` | XTS | 32, 48, 64 | older 128-bit block cipher, unaudited |
 | `rc6-{128,192,256}-xts` | XTS | 32, 48, 64 | AES finalist, unaudited |
 
-Only `aes` and `chacha20` have independent security audits and constant-time
-implementations upstream; the other cipher crates are standard RustCrypto
-implementations with test vectors but without an audit or constant-time
-guarantee. Prefer AES-XTS or (X)ChaCha20 for new volumes; the other families
-exist for interoperability and algorithm agility. XTS requires a 128-bit block
-cipher, so legacy 64-bit block ciphers (DES, Blowfish, CAST5, IDEA, ...) are
-intentionally not exposed. Aliases such as `aes256-xts`, `camellia256-xts`,
-`sm4-128-xts` and `kuznyechik-256-xts` are accepted and canonicalized.
+Only `aes`/`chacha20` (and the `aes-gcm`/`chacha20poly1305` AEAD crates) have
+independent security audits and constant-time implementations upstream; the
+other cipher crates are standard RustCrypto implementations with test vectors
+but without an audit or constant-time guarantee. Prefer AES-XTS,
+(X)ChaCha20, `aes-256-gcm` or `chacha20-poly1305` for new volumes; the other
+families exist for interoperability and algorithm agility. XTS requires a
+128-bit block cipher, so legacy 64-bit block ciphers (DES, Blowfish, CAST5,
+IDEA, ...) are intentionally not exposed. Aliases such as `aes256-xts`,
+`camellia256-xts`, `sm4-128-xts` and `kuznyechik-256-xts` are accepted and
+canonicalized. `aead@` records are 540 bytes per 512-byte sector; both AEAD
+ciphers use a random 12-byte nonce per write and the little-endian sector index
+as AAD, so rewrites are non-deterministic and record movement/truncation is
+detected.
 
 XTS uses the 512-byte sector index as the IEEE 1619 tweak. Stream ciphers use
 the sector index (little-endian, in the first 8 nonce bytes) as a unique
@@ -225,13 +237,15 @@ string contains the key, so prefer `env:`/`file:` for real deployments.
 ## Adding a cipher
 
 1. Add the optional RustCrypto crate/feature in `Cargo.toml` under `crypto`.
-2. Add a `CipherInfo` row in `src/ciphers.rs` with canonical name, aliases,
-   key length, mode, audit status and hardware support.
-3. Add the constructor arm in `ciphers::build` using generic `make_xts::<T>`
-   for 128-bit block ciphers or a custom `SectorCipher` for stream modes.
+2. Add a `CipherInfo` row in `src/ciphers.rs` (or `AeadInfo` in `src/aead.rs`
+   for an `aead@` cipher) with canonical name, aliases, key length, mode,
+   audit status and hardware support.
+3. Add the constructor arm in `ciphers::build` (or `aead::build`) using
+   generic `make_xts::<T>` for 128-bit block ciphers, a custom `SectorCipher`
+   for stream modes, or the AEAD crate wrapper.
 4. Add the name to the registry test and update docs/`buse ciphers` snapshot
    via `make docs`.
-5. Run `cargo test --features crypto --test crypto --test keys --test fuzz_smoke`.
+5. Run `cargo test --features crypto --test crypto --test aead --test split --test keys --test fuzz_smoke`.
 
 ## Adding an image format
 
@@ -291,16 +305,18 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 
 | Suite | Scope | How to run |
 |---|---|---|
-| `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar | `cargo test --test drivers` |
+| `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, quorum writes (`@quorum=N`), nested grammar | `cargo test --test drivers` |
+| `tests/aead.rs` (`crypto`) | `aead@` AEAD registry, record layout, nonce/AAD tamper rejection, initialization, partial writes, read-only/spec errors, escrow majority + AEAD composition | `cargo test --features crypto --test aead` |
+| `tests/split.rs` (`crypto`) | `split@` Shamir threshold sharing, any-`T`-of-`N` reconstruction, unavailable shares, partial writes, validation/read-only, nested `enc@` composition | `cargo test --features crypto --test split` |
 | `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client; with `--features tls`: STARTTLS client/server/CLI round-trip, plaintext policy, hostname verification and CA/name spec canonicalization | `cargo test --test integration`, or `cargo test --features iscsi --test integration`, or `cargo test --features tls --test integration` |
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
-| `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
+| `tests/crypto.rs` (`crypto`) | all registered sector/AEAD ciphers listed, sector ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
 | `tests/partition_canaries.rs` + `tests/fixtures/partitions/` | committed golden disklabel/disklabel64/VTOC/LVM fixture bytes (linear/striped/mirror/RAID1/RAID5/RAID6/thin/snapshot), CLI `parts` canaries, corruption/truncation/random-input robustness, writable dm-thin allocation/COW and read-only raw-byte invariance | `cargo test --test partition_canaries` |
 | `tests/md.rs` | md 0.90/1.x metadata, linear/RAID-0/1/4/5/6/10 (near/far/offset/far-sets) assembly, degraded reconstruction and writes, parity updates, native RAID-10, active-reshape and write-intent-journal fixtures, journal read-only overlay and writable replay/checkpointing, malformed metadata | `cargo test --test md` |
 | `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2 (integrity HMAC/AEAD, re-encryption metadata including distinct multi-passphrase active segments, non-AES XTS), BitLocker (password/recovery, clear key, startup key, Elephant diffuser), FileVault and VeraCrypt fixtures (PIM, keyfiles, Argon2id, hidden volumes, hidden-system, backup headers, cascades, system-encrypted writable, hidden-volume protection): read/write unlock, wrong keys, options grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
 | `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/snapshot selection/external data/backing COW, legacy AES and embedded LUKS encryption, VHD/VHDX/VMDK differencing and VHD `W2ru`/`W2ku`/`MacX`/`Max ` alias/bookmark locators, VHDX partial blocks and dirty-log replay, VMDK flat/split/VMFS/stream-optimized/SESPARSE, layering, `qemu-img check` | `cargo test --test formats` |
-| `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
+| `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness, including mutated `aead`/`split`/quorum specs | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets; with `--features iscsi`: `buse iscsi` + optional iSCSIKit read test (skipped unless the signed dext and `iscsikitd` are available) | `cargo test` on macOS (runs automatically, no root); `cargo test --features iscsi --test platform_macos` |
 | `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount; with `--features iscsi`: real open-iscsi (`iscsiadm` + `iscsi_tcp`) discovery/login, `/dev/sdX` write/read | `scripts/vm-test-linux-platform.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error; with `--features iscsi`: `mem:` round-trip, read-only, and RAID1-over-two-VHDs persistence/mirroring | elevated PowerShell: `cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1` |
@@ -517,12 +533,14 @@ specifications:
   development.
 * **Rust** (The Rust Project Developers) and the tools around it — `rustc`,
   `cargo`, `rustfmt`, and `clippy`.
-* **RustCrypto** (`cipher`, `aes`, `chacha20`, `camellia`, `aria`, `sm4`,
-  `kuznyechik`, `serpent`, `twofish`, `cast6`, `rc6`, `gift-cipher`,
-  `belt-block`, `sha2`, `pbkdf2`, `argon2`, `zeroize`) and **`xts-mode`** by
-  Aphek/pheki — the optional `crypto` feature's cipher implementations,
-  PBKDF2/Argon2id key derivation for VeraCrypt, generic XTS sector transform and key
-  wiping.
+* **RustCrypto** (`cipher`, `aes`, `aes-gcm`, `chacha20`, `chacha20poly1305`,
+  `camellia`, `aria`, `sm4`, `kuznyechik`, `serpent`, `twofish`, `cast6`,
+  `rc6`, `gift-cipher`, `belt-block`, `sha2`, `pbkdf2`, `argon2`, `zeroize`)
+  and **`xts-mode`** by Aphek/pheki — the optional `crypto` feature's cipher
+  implementations, authenticated encryption (AEAD), PBKDF2/Argon2id key
+  derivation for VeraCrypt, generic XTS sector transform and key wiping.
+  `getrandom` supplies per-write AEAD nonces and `split` polynomial
+  coefficients.
 * **rustls** ([rustls/rustls](https://github.com/rustls/rustls), with the
   `ring` provider, `rustls-native-certs`, and `rustls-pemfile`) — the
   optional `tls` feature's TLS 1.2/1.3 transport, PEM certificate/key parsing,

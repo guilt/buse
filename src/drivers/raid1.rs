@@ -6,24 +6,39 @@ use std::sync::Arc;
 /// RAID-1: N-way mirror. Every write goes to every member; reads fall back to
 /// the next member when one fails. Capacity is the smallest member size.
 ///
-/// A write succeeds if at least one member accepts it (degraded mirror). The
-/// device reports `read_only` only when *all* members are read-only.
+/// A write succeeds if at least `quorum` members accept it (default 1,
+/// degraded mirror; configure with `raid1@quorum=N`). The device reports
+/// `read_only` only when *all* members are read-only.
 pub struct Raid1 {
     members: Vec<Arc<dyn BlockDevice>>,
     size: u64,
     read_only: bool,
+    quorum: usize,
 }
 
 impl Raid1 {
     pub fn new(members: Vec<Arc<dyn BlockDevice>>) -> Result<Self> {
+        Self::with_quorum(members, 1)
+    }
+
+    /// Require at least `quorum` member acknowledgements for writes, flushes
+    /// and discards.
+    pub fn with_quorum(members: Vec<Arc<dyn BlockDevice>>, quorum: usize) -> Result<Self> {
         require_members(&members, 2, "raid1")?;
+        validate_quorum("raid1", members.len(), quorum)?;
         let size = min_size(&members);
         let read_only = all_read_only(&members);
         Ok(Self {
             members,
             size,
             read_only,
+            quorum,
         })
+    }
+
+    /// Required member acknowledgements for writes/flushes/discards.
+    pub fn quorum(&self) -> usize {
+        self.quorum
     }
 }
 
@@ -57,11 +72,13 @@ impl BlockDevice for Raid1 {
             return Err(Error::ReadOnly);
         }
         check_bounds(self.size, offset, buf.len() as u64)?;
-        best_effort(&self.members, |m| m.write_at(offset, buf))
+        quorum_op(&self.members, self.quorum, "raid1 write", |_, m| {
+            m.write_at(offset, buf)
+        })
     }
 
     fn flush(&self) -> Result<()> {
-        best_effort(&self.members, |m| m.flush())
+        quorum_op(&self.members, self.quorum, "raid1 flush", |_, m| m.flush())
     }
 
     fn discard(&self, offset: u64, len: u64) -> Result<()> {
@@ -69,6 +86,8 @@ impl BlockDevice for Raid1 {
             return Err(Error::ReadOnly);
         }
         check_bounds(self.size, offset, len)?;
-        best_effort(&self.members, |m| m.discard(offset, len))
+        quorum_op(&self.members, self.quorum, "raid1 discard", |_, m| {
+            m.discard(offset, len)
+        })
     }
 }

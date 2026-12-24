@@ -81,16 +81,34 @@ pub(crate) fn xor_chunks(data: &[u8], chunk: usize) -> Vec<u8> {
     parity
 }
 
-/// Succeed if at least one member succeeds; otherwise return the first error.
-pub(crate) fn best_effort<F>(members: &[Arc<dyn BlockDevice>], mut op: F) -> Result<()>
+/// Validate a mirror/escrow write quorum against the member count.
+pub(crate) fn validate_quorum(name: &str, members: usize, quorum: usize) -> Result<()> {
+    if quorum == 0 || quorum > members {
+        return Err(Error::invalid(format!(
+            "{name}: quorum {quorum} must be between 1 and {members}"
+        )));
+    }
+    Ok(())
+}
+
+/// Run `op` on every member and succeed only when at least `quorum` succeed.
+///
+/// Returns the original error when no member succeeded, otherwise a concise
+/// quorum error when some but too few succeeded.
+pub(crate) fn quorum_op<F>(
+    members: &[Arc<dyn BlockDevice>],
+    quorum: usize,
+    what: &str,
+    mut op: F,
+) -> Result<()>
 where
-    F: FnMut(&Arc<dyn BlockDevice>) -> Result<()>,
+    F: FnMut(usize, &Arc<dyn BlockDevice>) -> Result<()>,
 {
-    let mut ok = false;
+    let mut ok = 0usize;
     let mut first_err = None;
-    for m in members {
-        match op(m) {
-            Ok(()) => ok = true,
+    for (index, member) in members.iter().enumerate() {
+        match op(index, member) {
+            Ok(()) => ok += 1,
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -98,9 +116,14 @@ where
             }
         }
     }
-    if ok {
+    if ok >= quorum {
         Ok(())
-    } else {
+    } else if ok == 0 {
         Err(first_err.unwrap_or_else(|| Error::invalid("no member devices")))
+    } else {
+        Err(Error::invalid(format!(
+            "{what}: only {ok} of {} members acknowledged (quorum {quorum})",
+            members.len()
+        )))
     }
 }

@@ -73,15 +73,22 @@ BACKENDS:
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
     raid0[@CHUNK]:<m>,<m>,...           stripe, no redundancy
-    raid1:<m>,<m>,...                   N-way mirror
+    raid1[@quorum=N]:<m>,<m>,...        N-way mirror (quorum write acknowledgements)
     raid4[@CHUNK]:<m>,<m>,<m>,...       dedicated parity disk
     raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
     raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
-    escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
+    escrow[@quorum=N]:<m>,...,<m>       k-way bit escrow + majority vote (write quorum)
     multipath:<path>,<path>,...         identical paths; failover reads/writes
     cache[@SIZE]:<member>               bounded LRU read cache (write-through)
-    enc@CIPHER:"<key-spec>":(<m>)       sector encryption (crypto feature;
-                                        see `buse ciphers`; e.g. aes-256-xts)
+    enc@CIPHER:"<key-spec>":(<m>)       raw sector encryption (crypto feature;
+                                        unauthenticated; see `buse ciphers`)
+    aead@CIPHER:"<key-spec>":(<m>)      authenticated per-sector encryption
+                                        (crypto feature; aes-256-gcm or
+                                        chacha20-poly1305; 540-byte record per
+                                        512-byte sector, random nonce + tag)
+    split@<t>:<m>,<m>,...               threshold secret sharing (crypto feature;
+                                        any t of N shares reconstruct; writes
+                                        update all members; 2..255 members)
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
@@ -120,7 +127,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 
-KEY SPECS (for enc@.../luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
+KEY SPECS (for enc@.../aead@.../luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
     hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
     file:<path>   utf8:<text> | text:<text>
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img);
@@ -161,4 +168,6 @@ cast6-256-xts          64 xts            unaudited none         yes        cast6
 rc6-128-xts            32 xts            unaudited none         yes        rc6-128
 rc6-192-xts            48 xts            unaudited none         yes        rc6-192
 rc6-256-xts            64 xts            unaudited none         yes        rc6-256
+aes-256-gcm            32 aead           audited   runtime      yes        aes256-gcm
+chacha20-poly1305      32 aead           audited   runtime      yes        chacha20poly1305
 ```

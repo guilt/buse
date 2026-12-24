@@ -1129,3 +1129,73 @@ fn nested_raid5_over_mirrors_preserves_parity() {
         );
     }
 }
+
+// ---------------------------------------------------------------- Quorum writes
+
+#[test]
+fn escrow_and_raid1_quorum_writes_and_specs() {
+    // Escrow: two healthy writers satisfy quorum=2 despite one dead member.
+    let a = mem(16 * 1024);
+    let b = mem(16 * 1024);
+    let c = mem(16 * 1024);
+    let bad: Arc<dyn BlockDevice> = Arc::new(Failing::new(as_dev(&b), true, true));
+    let escrow = Escrow::with_quorum(vec![as_dev(&a), bad.clone(), as_dev(&c)], 2).unwrap();
+    assert_eq!(escrow.quorum(), 2);
+    escrow.write_at(0, b"escrow-q").unwrap();
+    assert_eq!(read_chunk(&a, 0, 8), b"escrow-q".to_vec());
+    assert_eq!(read_chunk(&c, 0, 8), b"escrow-q".to_vec());
+
+    // Requiring all three rejects the same write.
+    let strict = Escrow::with_quorum(vec![as_dev(&a), bad.clone(), as_dev(&c)], 3).unwrap();
+    assert!(strict.write_at(0, b"strict").is_err());
+    assert!(Escrow::with_quorum(devs(&mems(2, 4096)), 0).is_err());
+    assert!(Escrow::with_quorum(devs(&mems(2, 4096)), 3).is_err());
+
+    // RAID-1: quorum=2 with 3 members tolerates one failing writer.
+    let r0 = mem(16 * 1024);
+    let r1 = mem(16 * 1024);
+    let r2 = mem(16 * 1024);
+    let rbad: Arc<dyn BlockDevice> = Arc::new(Failing::new(as_dev(&r1), true, true));
+    let mirror = Raid1::with_quorum(vec![as_dev(&r0), rbad.clone(), as_dev(&r2)], 2).unwrap();
+    assert_eq!(mirror.quorum(), 2);
+    mirror.write_at(0, b"raid1-q").unwrap();
+    assert_eq!(read_chunk(&r0, 0, 7), b"raid1-q".to_vec());
+    assert_eq!(read_chunk(&r2, 0, 7), b"raid1-q".to_vec());
+    let strict = Raid1::with_quorum(vec![as_dev(&r0), rbad, as_dev(&r2)], 3).unwrap();
+    assert!(strict.write_at(0, b"strict").is_err());
+    assert!(Raid1::with_quorum(devs(&mems(2, 4096)), 0).is_err());
+    assert!(Raid1::with_quorum(devs(&mems(2, 4096)), 3).is_err());
+
+    // Spec grammar canonicalizes only explicit quorum selectors.
+    for spec in [
+        "escrow@quorum=2:mem:16K,mem:16K,mem:16K",
+        "raid1@quorum=3:mem:16K,mem:16K,mem:16K",
+    ] {
+        let parsed = BackendSpec::parse(spec).unwrap();
+        assert_eq!(parsed.to_string(), spec);
+        match parsed {
+            BackendSpec::Driver(d) => assert!(d.param.is_some()),
+            other => panic!("expected driver, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        BackendSpec::parse("escrow:mem:4K,mem:4K")
+            .unwrap()
+            .to_string(),
+        "escrow:mem:4K,mem:4K"
+    );
+    for bad_spec in [
+        "escrow@quorum=0:mem:4K,mem:4K",
+        "escrow@quorum=3:mem:4K,mem:4K",
+        "escrow@2:mem:4K,mem:4K",
+        "escrow@quorum=x:mem:4K,mem:4K",
+        "raid1@quorum=0:mem:4K,mem:4K",
+        "raid1@quorum=3:mem:4K,mem:4K",
+        "raid1@4K:mem:4K,mem:4K",
+    ] {
+        assert!(
+            BackendSpec::parse(bad_spec).is_err(),
+            "{bad_spec} should fail"
+        );
+    }
+}

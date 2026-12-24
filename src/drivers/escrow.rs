@@ -12,30 +12,45 @@ use std::sync::Arc;
 /// * For odd `k`, up to `(k-1)/2` members may hold corrupted bits (or fail)
 ///   and reads still return the original data.
 /// * For even `k`, a tie is resolved using the lowest-index readable member.
-/// * A write succeeds if at least one member accepts it (degraded mode).
+/// * A write succeeds if at least `quorum` members accept it (default 1,
+///   degraded mode; configure with `escrow@quorum=N`).
 ///
 /// Capacity is the smallest member size.
 pub struct Escrow {
     members: Vec<Arc<dyn BlockDevice>>,
     size: u64,
     read_only: bool,
+    quorum: usize,
 }
 
 impl Escrow {
     pub fn new(members: Vec<Arc<dyn BlockDevice>>) -> Result<Self> {
+        Self::with_quorum(members, 1)
+    }
+
+    /// Require at least `quorum` member acknowledgements for writes, flushes
+    /// and discards.
+    pub fn with_quorum(members: Vec<Arc<dyn BlockDevice>>, quorum: usize) -> Result<Self> {
         require_members(&members, 2, "escrow")?;
+        validate_quorum("escrow", members.len(), quorum)?;
         let size = min_size(&members);
         let read_only = all_read_only(&members);
         Ok(Self {
             members,
             size,
             read_only,
+            quorum,
         })
     }
 
     /// Number of escrow ways (member devices).
     pub fn ways(&self) -> usize {
         self.members.len()
+    }
+
+    /// Required member acknowledgements for writes/flushes/discards.
+    pub fn quorum(&self) -> usize {
+        self.quorum
     }
 }
 
@@ -101,11 +116,13 @@ impl BlockDevice for Escrow {
             return Err(Error::ReadOnly);
         }
         check_bounds(self.size, offset, buf.len() as u64)?;
-        best_effort(&self.members, |m| m.write_at(offset, buf))
+        quorum_op(&self.members, self.quorum, "escrow write", |_, m| {
+            m.write_at(offset, buf)
+        })
     }
 
     fn flush(&self) -> Result<()> {
-        best_effort(&self.members, |m| m.flush())
+        quorum_op(&self.members, self.quorum, "escrow flush", |_, m| m.flush())
     }
 
     fn discard(&self, offset: u64, len: u64) -> Result<()> {
@@ -113,6 +130,8 @@ impl BlockDevice for Escrow {
             return Err(Error::ReadOnly);
         }
         check_bounds(self.size, offset, len)?;
-        best_effort(&self.members, |m| m.discard(offset, len))
+        quorum_op(&self.members, self.quorum, "escrow discard", |_, m| {
+            m.discard(offset, len)
+        })
     }
 }

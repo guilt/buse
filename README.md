@@ -64,7 +64,7 @@ need. `file:disk.img` is already a usable backend.
 ```mermaid
 flowchart LR
     SRC["byte sources<br/>file: · mem: · nbd: · nbds:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
-    FMT --> XFORM["transforms<br/>RAID · escrow · multipath · cache · enc"]
+    FMT --> XFORM["transforms<br/>RAID · escrow · multipath · cache · enc · aead · split"]
     XFORM --> PARTS["volumes / partitions<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · md · unlock · slice"]
     PARTS --> USE["info / parts / nbd / iscsi / attach"]
 ```
@@ -135,11 +135,13 @@ command and option.
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
 | `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs allocate/COW on write) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
-| `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
+| `raid0`, `raid1[@quorum=N]`, `raid4`, `raid5`, `raidz`, `escrow[@quorum=N]` | Software RAID, mirroring, and escrow transforms (quorum sets required member write acknowledgements; default 1) |
 | `multipath:<path>,<path>,...` | Failover across multiple paths to the same block device |
 | `cache[@SIZE]:<member>` | Bounded LRU read cache (write-through; default `16M`) |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; write-intent journal replay; degraded assembly where reconstructable) |
-| `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
+| `enc@CIPHER:"KEY-SPEC":(member)` | Raw sector encryption (requires the `crypto` feature; deterministic and unauthenticated) |
+| `aead@CIPHER:"KEY-SPEC":(member)` | Authenticated per-sector encryption (`crypto` feature; `aes-256-gcm` or `chacha20-poly1305`, 540-byte record per 512-byte logical sector) |
+| `split@T:<m>,<m>,...` | Threshold secret sharing (`crypto` feature; Shamir shares over GF(2^8), any `T` readable members reconstruct, writes update all members) |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), AES-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
@@ -180,7 +182,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 ## Encryption
 
 The optional `crypto` feature (included in standard release packages) adds
-sector encryption:
+sector encryption, authenticated encryption and threshold sharing:
 
 ```sh
 buse ciphers
@@ -188,11 +190,21 @@ buse ciphers
 # Prefer env:/file: key specs so keys do not appear in shell history or ps
 export BUSE_KEY="hex:$(openssl rand -hex 64)"
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
+
+# Authenticated per-sector encryption (AES-256-GCM or ChaCha20-Poly1305)
+export AEAD_KEY="hex:$(openssl rand -hex 32)"
+buse info 'aead@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'
+
+# Threshold shares: any 2 of 3 members reconstruct (shares stay distinct)
+buse info 'split@2:file:share1.img,file:share2.img,file:share3.img'
 ```
 
 Key specs: `hex:`, `base64:` / `b64:`, `env:`, `file:`, `utf8:` / `text:`, or
-plain hex/base64. AES-XTS and (X)ChaCha20 are the recommended ciphers. See the
-[user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for more examples.
+plain hex/base64. AES-XTS and (X)ChaCha20 are the recommended raw ciphers;
+`aead@aes-256-gcm` and `aead@chacha20-poly1305` add integrity and bind each
+sector to its offset. See the
+[user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for examples and
+the AEAD record/initialization details.
 
 The `crypto` feature also unlocks existing encrypted volumes, including
 partitions inside them:

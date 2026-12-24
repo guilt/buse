@@ -286,6 +286,8 @@ pub enum DriverKind {
     Multipath,
     Cache,
     Enc,
+    Aead,
+    Split,
     Md,
     Luks,
     BitLocker,
@@ -317,6 +319,8 @@ impl DriverKind {
             DriverKind::Multipath => "multipath",
             DriverKind::Cache => "cache",
             DriverKind::Enc => "enc",
+            DriverKind::Aead => "aead",
+            DriverKind::Split => "split",
             DriverKind::Md => "md",
             DriverKind::Luks => "luks",
             DriverKind::BitLocker => "bitlocker",
@@ -348,6 +352,8 @@ impl DriverKind {
             "multipath" => Some(DriverKind::Multipath),
             "cache" => Some(DriverKind::Cache),
             "enc" => Some(DriverKind::Enc),
+            "aead" => Some(DriverKind::Aead),
+            "split" => Some(DriverKind::Split),
             "md" => Some(DriverKind::Md),
             "luks" => Some(DriverKind::Luks),
             "bitlocker" => Some(DriverKind::BitLocker),
@@ -391,6 +397,7 @@ impl DriverKind {
 
     pub fn is_single_member(self) -> bool {
         self == DriverKind::Enc
+            || self == DriverKind::Aead
             || self == DriverKind::Cache
             || matches!(
                 self,
@@ -503,6 +510,8 @@ impl BackendSpec {
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
                 if d.kind == DriverKind::Enc
+                    || d.kind == DriverKind::Aead
+                    || d.kind == DriverKind::Split
                     || d.kind.is_keyed_volume()
                     || (d.kind == DriverKind::Qcow2 && d.key.is_some())
                 {
@@ -522,7 +531,10 @@ impl BackendSpec {
                         Some(chunk) => Raid0::with_chunk(members, chunk)?,
                         None => Raid0::new(members)?,
                     }),
-                    DriverKind::Raid1 => Arc::new(Raid1::new(members)?),
+                    DriverKind::Raid1 => Arc::new(match d.param {
+                        Some(quorum) => Raid1::with_quorum(members, quorum)?,
+                        None => Raid1::new(members)?,
+                    }),
                     DriverKind::Raid4 => Arc::new(match d.param {
                         Some(chunk) => Raid4::with_chunk(members, chunk)?,
                         None => Raid4::new(members)?,
@@ -535,7 +547,10 @@ impl BackendSpec {
                         Some(sector) => RaidZ::with_sector(members, sector)?,
                         None => RaidZ::new(members)?,
                     }),
-                    DriverKind::Escrow => Arc::new(Escrow::new(members)?),
+                    DriverKind::Escrow => Arc::new(match d.param {
+                        Some(quorum) => Escrow::with_quorum(members, quorum)?,
+                        None => Escrow::new(members)?,
+                    }),
                     DriverKind::Multipath => Arc::new(crate::drivers::Multipath::new(members)?),
                     DriverKind::Cache => {
                         let member = single_member(d.kind, members)?;
@@ -565,6 +580,32 @@ impl BackendSpec {
                     }
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Enc => unreachable!("checked above"),
+                    #[cfg(feature = "crypto")]
+                    DriverKind::Aead => {
+                        let cipher = d
+                            .cipher
+                            .as_deref()
+                            .ok_or_else(|| Error::invalid("aead: missing cipher"))?;
+                        let key = zeroize::Zeroizing::new(
+                            d.key
+                                .as_ref()
+                                .ok_or_else(|| Error::invalid("aead: missing key specification"))?
+                                .resolve()?,
+                        );
+                        let member = single_member(d.kind, members)?;
+                        Arc::new(crate::drivers::Aead::new(member, cipher, &key)?)
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    DriverKind::Aead => unreachable!("checked above"),
+                    #[cfg(feature = "crypto")]
+                    DriverKind::Split => {
+                        let threshold = d
+                            .param
+                            .ok_or_else(|| Error::invalid("split: missing threshold"))?;
+                        Arc::new(crate::drivers::Split::new(members, threshold)?)
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    DriverKind::Split => unreachable!("checked above"),
                     #[cfg(feature = "crypto")]
                     DriverKind::Luks
                     | DriverKind::BitLocker
@@ -763,17 +804,22 @@ impl fmt::Display for BackendSpec {
 
 impl fmt::Display for DriverSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.kind == DriverKind::Enc {
+        if self.kind == DriverKind::Enc || self.kind == DriverKind::Aead {
             let cipher = self.cipher.as_deref().unwrap_or("");
             let key = self
                 .key
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            write!(f, "enc@{cipher}:{}:", quote_always(&key))?;
+            write!(f, "{}@{cipher}:{}:", self.kind.name(), quote_always(&key))?;
             if let Some(member) = self.members.first() {
                 write!(f, "({member})")?;
             }
+            return Ok(());
+        }
+        if self.kind == DriverKind::Split {
+            write!(f, "{}@{}:", self.kind.name(), self.param.unwrap_or(0))?;
+            write_members(f, &self.members)?;
             return Ok(());
         }
         if self.kind.is_keyed_volume() {
@@ -840,20 +886,28 @@ impl fmt::Display for DriverSpec {
         }
         write!(f, "{}", self.kind.name())?;
         if let Some(param) = self.param {
-            write!(f, "@{}", format_size(param as u64))?;
+            if matches!(self.kind, DriverKind::Raid1 | DriverKind::Escrow) {
+                write!(f, "@quorum={param}")?;
+            } else {
+                write!(f, "@{}", format_size(param as u64))?;
+            }
         }
         write!(f, ":")?;
-        for (i, member) in self.members.iter().enumerate() {
-            if i > 0 {
-                write!(f, ",")?;
-            }
-            match member {
-                BackendSpec::Driver(_) => write!(f, "({member})")?,
-                _ => write!(f, "{member}")?,
-            }
-        }
-        Ok(())
+        write_members(f, &self.members)
     }
+}
+
+fn write_members(f: &mut fmt::Formatter<'_>, members: &[BackendSpec]) -> fmt::Result {
+    for (i, member) in members.iter().enumerate() {
+        if i > 0 {
+            write!(f, ",")?;
+        }
+        match member {
+            BackendSpec::Driver(_) => write!(f, "({member})")?,
+            _ => write!(f, "{member}")?,
+        }
+    }
+    Ok(())
 }
 
 fn quote_always(s: &str) -> String {
@@ -1226,15 +1280,26 @@ impl<'a> SpecParser<'a> {
         param_str: Option<&str>,
         depth: usize,
     ) -> Result<BackendSpec> {
-        if kind == DriverKind::Enc {
-            let cipher = param_str
-                .ok_or_else(|| Error::invalid("enc: expected enc@<cipher>:<key-spec>:<member>"))?;
-            let cipher = normalize_cipher(cipher)?;
+        if kind == DriverKind::Enc || kind == DriverKind::Aead {
+            let raw_cipher = param_str.ok_or_else(|| {
+                Error::invalid(format!(
+                    "{}: expected {0}@<cipher>:<key-spec>:<member>",
+                    kind.name()
+                ))
+            })?;
+            let cipher = if kind == DriverKind::Enc {
+                normalize_cipher(raw_cipher)?
+            } else {
+                crate::aead::normalize(raw_cipher)?.name.to_string()
+            };
             let key = self.parse_key_spec(kind)?;
             let member = self.parse_member(kind, depth)?;
             self.skip_ws();
             if matches!(self.peek(), Some(',')) {
-                return Err(Error::invalid("enc: expects exactly one member device"));
+                return Err(Error::invalid(format!(
+                    "{}: expects exactly one member device",
+                    kind.name()
+                )));
             }
             return Ok(BackendSpec::Driver(DriverSpec {
                 kind,
@@ -1244,6 +1309,37 @@ impl<'a> SpecParser<'a> {
                 key: Some(key),
                 extra_keys: Vec::new(),
                 members: vec![member],
+            }));
+        }
+        if kind == DriverKind::Split {
+            let raw = param_str.ok_or_else(|| {
+                Error::invalid("split: expected split@<threshold>:<share>,(<share>)...")
+            })?;
+            let raw = raw.trim();
+            let threshold: usize = raw
+                .parse()
+                .map_err(|_| Error::invalid(format!("split: invalid threshold '{raw}'")))?;
+            let members = self.parse_members(kind, depth)?;
+            if members.len() < 2 || members.len() > 255 {
+                return Err(Error::invalid(format!(
+                    "split: requires 2 to 255 member devices (got {})",
+                    members.len()
+                )));
+            }
+            if threshold == 0 || threshold > members.len() {
+                return Err(Error::invalid(format!(
+                    "split: threshold {threshold} must be between 1 and {}",
+                    members.len()
+                )));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: Some(threshold),
+                selector: None,
+                cipher: None,
+                key: None,
+                extra_keys: Vec::new(),
+                members,
             }));
         }
         if kind.is_keyed_volume() {
@@ -1404,12 +1500,47 @@ impl<'a> SpecParser<'a> {
                 members,
             }));
         }
-        if param_str.is_some()
-            && matches!(
+        if matches!(kind, DriverKind::Raid1 | DriverKind::Escrow) {
+            let quorum = match param_str {
+                None => None,
+                Some(raw) => {
+                    let raw = raw.trim();
+                    let value = raw.strip_prefix("quorum=").ok_or_else(|| {
+                        Error::invalid(format!("{}: only @quorum=<n> is accepted", kind.name()))
+                    })?;
+                    let quorum: usize = value.trim().parse().map_err(|_| {
+                        Error::invalid(format!("{}: invalid quorum '{value}'", kind.name()))
+                    })?;
+                    if quorum == 0 {
+                        return Err(Error::invalid(format!(
+                            "{}: quorum must be at least 1",
+                            kind.name()
+                        )));
+                    }
+                    Some(quorum)
+                }
+            };
+            let members = self.parse_members(kind, depth)?;
+            if let Some(quorum) = quorum {
+                if quorum > members.len() {
+                    return Err(Error::invalid(format!(
+                        "{}: quorum {quorum} exceeds member count {}",
+                        kind.name(),
+                        members.len()
+                    )));
+                }
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
                 kind,
-                DriverKind::Raid1 | DriverKind::Escrow | DriverKind::Md | DriverKind::Multipath
-            )
-        {
+                param: quorum,
+                selector: None,
+                cipher: None,
+                key: None,
+                extra_keys: Vec::new(),
+                members,
+            }));
+        }
+        if param_str.is_some() && matches!(kind, DriverKind::Md | DriverKind::Multipath) {
             return Err(Error::invalid(format!(
                 "{}: does not accept an @parameter",
                 kind.name()

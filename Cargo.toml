@@ -27,10 +27,13 @@ tls = ["dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
 # Only `aes` and `chacha20` are independently audited / constant-time upstream.
 crypto = [
     "dep:aes",
+    "dep:aes-gcm",
     "dep:cipher",
     "dep:xts-mode",
     "dep:zeroize",
     "dep:chacha20",
+    "dep:chacha20poly1305",
+    "dep:getrandom",
     "dep:camellia",
     "dep:aria",
     "dep:sm4",
@@ -55,10 +58,13 @@ crypto = [
 
 [dependencies]
 aes = { version = "0.9", optional = true, default-features = false }
+aes-gcm = { version = "0.11", optional = true, default-features = false, features = ["aes", "alloc", "zeroize"] }
 cipher = { version = "0.5", optional = true }
 xts-mode = { version = "0.6", optional = true }
 zeroize = { version = "1", optional = true }
 chacha20 = { version = "0.10", optional = true, default-features = false, features = ["cipher", "xchacha"] }
+chacha20poly1305 = { version = "0.11", optional = true, default-features = false, features = ["alloc", "zeroize"] }
+getrandom = { version = "0.2", optional = true }
 camellia = { version = "0.2", optional = true, features = ["zeroize"] }
 aria = { version = "0.2", optional = true, features = ["zeroize"] }
 sm4 = { version = "0.6", optional = true, features = ["zeroize"] }

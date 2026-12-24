@@ -3,6 +3,7 @@
 //! All member devices are `MemoryBackend`s (RAM), so no disk I/O.
 #![cfg(feature = "crypto")]
 
+use buse::aead::AEAD_CIPHERS;
 use buse::backends::{BackendSpec, MemoryBackend};
 use buse::ciphers::CIPHERS;
 use buse::drivers::{Enc, Raid0, Raid1};
@@ -351,9 +352,19 @@ fn ciphers_cli_lists_registry() {
             info.name
         );
     }
+    for info in AEAD_CIPHERS {
+        assert!(
+            stdout.contains(info.name),
+            "missing AEAD {} in:\n{stdout}",
+            info.name
+        );
+    }
     assert!(stdout.contains("aes-256-xts"));
     assert!(stdout.contains("sm4-xts"));
     assert!(stdout.contains("chacha20"));
+    assert!(stdout.contains("aes-256-gcm"));
+    assert!(stdout.contains("chacha20-poly1305"));
+    assert!(stdout.contains("aead"));
     assert!(stdout.contains("audited"));
     assert!(stdout.contains("yes"));
 }

@@ -10,6 +10,7 @@
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
+use crate::gf256::{inv as gf_inv, mul as gf_mul};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -1860,39 +1861,6 @@ impl MdDevice {
             _ => unreachable!(),
         }
     }
-}
-
-fn gf_inv(a: u8) -> Result<u8> {
-    if a == 0 {
-        return Err(Error::invalid("md: division by zero in GF(2^8)"));
-    }
-    let mut base = a;
-    let mut exp = 254u8;
-    let mut result = 1u8;
-    while exp > 0 {
-        if exp & 1 != 0 {
-            result = gf_mul(result, base);
-        }
-        base = gf_mul(base, base);
-        exp >>= 1;
-    }
-    Ok(result)
-}
-
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            p ^= a;
-        }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1d;
-        }
-        b >>= 1;
-    }
-    p
 }
 
 impl BlockDevice for MdDevice {

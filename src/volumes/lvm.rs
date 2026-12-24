@@ -15,6 +15,7 @@
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
+use crate::gf256::{mul as gf_mul, pow_two as gf_pow_two};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -1705,30 +1706,6 @@ fn build_thin_pool(
     }
     thin_pools.insert(pool_name.to_owned(), Arc::clone(&pool));
     Ok(pool)
-}
-
-fn gf_pow_two(exponent: usize) -> u8 {
-    let mut value = 1u8;
-    for _ in 0..exponent {
-        value = gf_mul(value, 2);
-    }
-    value
-}
-
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut product = 0u8;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            product ^= a;
-        }
-        let high = a & 0x80;
-        a <<= 1;
-        if high != 0 {
-            a ^= 0x1d;
-        }
-        b >>= 1;
-    }
-    product
 }
 
 #[derive(Debug, Clone)]
