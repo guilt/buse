@@ -18,10 +18,10 @@ attach helpers. Optional capabilities are feature-gated:
 [dependencies]
 # Core only (no external crates). The crates.io package is buse-rs; its
 # library target is named buse, so Rust code still uses `use buse::...`.
-buse-rs = "0.13"
+buse-rs = "0.14"
 
 # Or enable the standard feature set:
-# buse-rs = { version = "0.13", features = ["crypto", "iscsi", "tls"] }
+# buse-rs = { version = "0.14", features = ["crypto", "iscsi", "tls"] }
 ```
 
 Install the CLI with `cargo install buse-rs --features crypto,iscsi,tls`; the
