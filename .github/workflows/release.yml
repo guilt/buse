@@ -35,6 +35,17 @@ jobs:
       - name: Test (crypto + iscsi + tls features)
         run: cargo test --release --locked --features crypto,iscsi,tls
 
+      - name: Example driver unit tests
+        run: cargo test --release --locked --examples
+
+      - name: Run example drivers
+        run: |
+          set -euo pipefail
+          cargo run --release --locked --example byte_sequence
+          cargo run --release --locked --example chaos -- mem:1M --seed 7 --read-fail 25 --write-fail 25 --corrupt 15 --ops 12
+          cargo run --release --locked --example data_loss -- mem:64K --seed 11 --drop-write 25 --torn-write 25 --zero-read 20 --ops 8
+          cargo run --release --locked --example s3_block
+
   build:
     name: Build ${{ matrix.platform }}
     needs: [test]

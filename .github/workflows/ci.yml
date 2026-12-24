@@ -55,6 +55,38 @@ jobs:
       - name: Test (tls feature)
         run: cargo test --release --locked --features tls
 
+  examples:
+    name: Example drivers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Example driver unit tests
+        run: cargo test --release --locked --examples
+
+      - name: Run byte_sequence example
+        run: cargo run --release --locked --example byte_sequence
+
+      - name: Run chaos example
+        run: cargo run --release --locked --example chaos -- mem:1M --seed 7 --read-fail 25 --write-fail 25 --corrupt 15 --ops 12
+
+      - name: Run data_loss example
+        run: cargo run --release --locked --example data_loss -- mem:64K --seed 11 --drop-write 25 --torn-write 25 --zero-read 20 --ops 8
+
+      - name: Run s3_block example
+        run: cargo run --release --locked --example s3_block
+
   # Every standard GitHub-hosted runner image (free for public repositories).
   # This covers old Ubuntu kernels (22.04 = 5.15, 24.04 = 6.8), the latest
   # Ubuntu 26.04, arm64 Linux, old/new Intel and Apple Silicon macOS, and
