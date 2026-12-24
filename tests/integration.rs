@@ -1,6 +1,7 @@
 use buse::backends::{parse_size, BackendSpec, FileBackend, MemoryBackend};
 use buse::block::BlockDevice;
 use buse::nbd::{NbdListener, NbdServer};
+use buse::nbd_client::NbdClient;
 use buse::vhd;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -259,6 +260,77 @@ fn backend_spec_and_sizes() {
         BackendSpec::File(p) => assert_eq!(p, PathBuf::from("/tmp/plain.raw")),
         _ => panic!("expected file backend"),
     }
+    let nbd = BackendSpec::parse("nbd://127.0.0.1:10810/buse").unwrap();
+    assert_eq!(nbd.to_string(), "nbd://127.0.0.1:10810/buse");
+    match &nbd {
+        BackendSpec::Nbd { host, port, export } => {
+            assert_eq!(host, "127.0.0.1");
+            assert_eq!(*port, 10810);
+            assert_eq!(export, "buse");
+        }
+        _ => panic!("expected NBD backend"),
+    }
+    assert_eq!(
+        BackendSpec::parse("nbd://host/export").unwrap().to_string(),
+        "nbd://host:10809/export"
+    );
+    assert_eq!(
+        BackendSpec::parse("nbd://[::1]:10810/disk")
+            .unwrap()
+            .to_string(),
+        "nbd://[::1]:10810/disk"
+    );
+    for bad in [
+        "nbd://host",
+        "nbd://host/",
+        "nbd:///export",
+        "nbd://host:0/export",
+        "nbd://host:notaport/export",
+        "nbd://[::1/export",
+    ] {
+        assert!(BackendSpec::parse(bad).is_err(), "{bad} should fail");
+    }
+}
+
+#[test]
+fn nbd_client_backend_roundtrip() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let addr = spawn_server(dev, false);
+    let host_port = addr.rsplit_once(':').unwrap();
+    let client =
+        NbdClient::connect(host_port.0, host_port.1.parse().unwrap(), "buse", false).unwrap();
+    assert_eq!(client.size(), 64 * 1024);
+    assert!(!client.read_only());
+    client.write_at(4096, b"nbd client").unwrap();
+    let mut buf = [0u8; 10];
+    client.read_at(4096, &mut buf).unwrap();
+    assert_eq!(&buf, b"nbd client");
+    client.flush().unwrap();
+    client.discard(4096, 512).unwrap();
+    let mut zeroed = [0xFFu8; 10];
+    client.read_at(4096, &mut zeroed).unwrap();
+    assert_eq!(&zeroed, &[0u8; 10]);
+    assert!(client.read_at(64 * 1024 - 4, &mut [0u8; 8]).is_err());
+
+    // BackendSpec routes through the same client, and Display round-trips.
+    let spec = BackendSpec::parse(&format!("nbd://{addr}/buse")).unwrap();
+    let opened = spec.open(false).unwrap();
+    assert_eq!(opened.size(), 64 * 1024);
+    opened.write_at(0, b"via spec").unwrap();
+    let mut buf = [0u8; 8];
+    opened.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"via spec");
+
+    let ro = NbdClient::connect(host_port.0, host_port.1.parse().unwrap(), "buse", true).unwrap();
+    assert!(ro.read_only());
+    assert!(ro.write_at(0, b"x").is_err());
+
+    let ro_seed: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(8 * 1024, false).unwrap());
+    let addr = spawn_server(ro_seed, true);
+    let host_port = addr.rsplit_once(':').unwrap();
+    let ro = NbdClient::connect(host_port.0, host_port.1.parse().unwrap(), "buse", false).unwrap();
+    assert!(ro.read_only());
+    assert!(ro.write_at(0, b"x").is_err());
 }
 
 #[test]

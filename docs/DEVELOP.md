@@ -104,6 +104,7 @@ flowchart TB
 | `src/volumes/` | partition-table parsers (GPT, MBR, APM, BSD disklabel/disklabel64, Sun VTOC), `SliceDevice`, LVM2 logical volume assembly (`lvm.rs`), md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault/VeraCrypt unlock adapters (`unlock.rs`, `veracrypt.rs`, `veracrypt_options.rs`; crypto backends gated by `crypto`) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK), raw-deflate/zlib inflate helper, and format auto-detection |
 | `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
+| `src/nbd_client.rs` | synchronous fixed-newstyle NBD client (`nbd://` backend) |
 | `src/iscsi.rs` | portable iSCSI target adapter (`iscsi` feature) exposing a `BlockDevice` as a SCSI disk |
 | `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk + iSCSI frontends |
 | `vendor/iscsi-target/` | vendored `iscsi-target` 1.0.0 with Windows initiator fixes (`BUSE-PATCHES.md`) |
@@ -125,7 +126,7 @@ is not implemented yet.
 
 | Area | Implemented and tested | Not implemented / explicitly rejected |
 |---|---|---|
-| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | TLS NBD; NBD client backend; multipath; caching. Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
+| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | TLS NBD; multipath; caching. Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
 | OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS non-file topologies use `buse iscsi`/`buse nbd` with an available initiator) |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts), Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 and thin/snapshot LVs across one or more PVs (dm-thin metadata B-trees, CRC32C and tag/data area layout; thin/snapshot LVs read-only), arbitrary `slice`, `buse parts` auto-probe | Sun extended VTOC features, LVM thin metadata writes/allocation, opening a thin-pool LV directly |

@@ -55,6 +55,8 @@ COMMANDS:
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
+    nbd://host[:port]/export
+                    NBD client backend (default port 10809)
 
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):

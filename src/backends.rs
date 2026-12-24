@@ -427,7 +427,8 @@ pub struct DriverSpec {
 }
 
 /// A backend description parsed from the CLI: `file:<path>`, `mem:<size>`,
-/// `raid5[@chunk]:<m>,<m>,...` driver specs, or a bare filesystem path.
+/// `nbd://host:port/export`, `raid5[@chunk]:<m>,<m>,...` driver specs, or a
+/// bare filesystem path.
 ///
 /// Nested driver specs are written in parentheses, for example a RAID-0 array
 /// of RAID-1 pairs:
@@ -442,6 +443,11 @@ pub struct DriverSpec {
 pub enum BackendSpec {
     File(PathBuf),
     Memory(u64),
+    Nbd {
+        host: String,
+        port: u16,
+        export: String,
+    },
     Driver(DriverSpec),
 }
 
@@ -458,6 +464,9 @@ impl BackendSpec {
         match self {
             BackendSpec::File(path) => Ok(Arc::new(FileBackend::open(path, read_only)?)),
             BackendSpec::Memory(size) => Ok(Arc::new(MemoryBackend::new(*size, read_only)?)),
+            BackendSpec::Nbd { host, port, export } => Ok(Arc::new(
+                crate::nbd_client::NbdClient::connect(host, *port, export, read_only)?,
+            )),
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
                 if d.kind == DriverKind::Enc || d.kind.is_keyed_volume() {
@@ -630,7 +639,7 @@ impl BackendSpec {
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             BackendSpec::File(p) => Some(p),
-            BackendSpec::Memory(_) | BackendSpec::Driver(_) => None,
+            BackendSpec::Memory(_) | BackendSpec::Nbd { .. } | BackendSpec::Driver(_) => None,
         }
     }
 }
@@ -640,6 +649,13 @@ impl fmt::Display for BackendSpec {
         match self {
             BackendSpec::File(path) => write!(f, "{}", format_path(path)),
             BackendSpec::Memory(size) => write!(f, "mem:{}", format_size(*size)),
+            BackendSpec::Nbd { host, port, export } => {
+                if host.contains(':') {
+                    write!(f, "nbd://[{host}]:{port}/{export}")
+                } else {
+                    write!(f, "nbd://{host}:{port}/{export}")
+                }
+            }
             BackendSpec::Driver(d) => write!(f, "{d}"),
         }
     }
@@ -815,6 +831,49 @@ fn split_driver_head(head: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn parse_nbd_url(raw: &str) -> Result<(String, u16, String)> {
+    let (authority, export) = raw
+        .split_once('/')
+        .ok_or_else(|| Error::invalid("nbd: expected nbd://<host>[:<port>]/<export>"))?;
+    if authority.is_empty() {
+        return Err(Error::invalid("nbd: missing host in nbd URL"));
+    }
+    if export.is_empty() {
+        return Err(Error::invalid("nbd: missing export name in nbd URL"));
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| Error::invalid("nbd: missing ']' in IPv6 host"))?;
+        let port = if tail.is_empty() {
+            10809
+        } else if let Some(p) = tail.strip_prefix(':') {
+            parse_nbd_port(p)?
+        } else {
+            return Err(Error::invalid("nbd: unexpected text after IPv6 host"));
+        };
+        (host.to_string(), port)
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(Error::invalid("nbd: missing host in nbd URL"));
+        }
+        (host.to_string(), parse_nbd_port(port_str)?)
+    } else {
+        (authority.to_string(), 10809)
+    };
+    if host.is_empty() {
+        return Err(Error::invalid("nbd: missing host in nbd URL"));
+    }
+    Ok((host, port, export.to_string()))
+}
+
+fn parse_nbd_port(raw: &str) -> Result<u16> {
+    raw.parse::<u16>()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| Error::invalid(format!("nbd: invalid port '{raw}'")))
+}
+
 fn normalize_cipher(cipher: &str) -> Result<String> {
     crate::ciphers::normalize(cipher).map(|info| info.name.to_string())
 }
@@ -912,6 +971,9 @@ impl<'a> SpecParser<'a> {
         }
         if self.rest().starts_with("mem:") {
             return self.parse_mem_leaf();
+        }
+        if self.rest().starts_with("nbd://") {
+            return self.parse_nbd_leaf();
         }
         if let Some(colon) = self.find_colon() {
             let head = self.input[self.pos..colon].trim();
@@ -1244,6 +1306,9 @@ impl<'a> SpecParser<'a> {
                 if self.rest().starts_with("mem:") {
                     return self.parse_mem_leaf();
                 }
+                if self.rest().starts_with("nbd://") {
+                    return self.parse_nbd_leaf();
+                }
                 if let Some(colon) = self.find_colon() {
                     let head = self.input[self.pos..colon].trim();
                     let (name, _) = split_driver_head(head);
@@ -1264,6 +1329,20 @@ impl<'a> SpecParser<'a> {
                 Ok(BackendSpec::File(PathBuf::from(path)))
             }
         }
+    }
+
+    fn parse_nbd_leaf(&mut self) -> Result<BackendSpec> {
+        self.pos += "nbd://".len();
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if matches!(c, ',' | ')' | '(') || c.is_whitespace() {
+                break;
+            }
+            self.bump();
+        }
+        let raw = &self.input[start..self.pos];
+        let (host, port, export) = parse_nbd_url(raw)?;
+        Ok(BackendSpec::Nbd { host, port, export })
     }
 
     fn parse_file_leaf(&mut self) -> Result<BackendSpec> {

@@ -7,6 +7,10 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- NBD client backend: `nbd://host[:port]/export` (default port 10809) opens
+  a remote fixed-newstyle NBD export as a synchronous `BlockDevice`, with
+  read/write/flush/trim, bounds checks, and read-only propagation; usable
+  anywhere a backend spec is accepted.
 - VeraCrypt extended KDFs (`kdf=blake2s|whirlpool|streebog|auto`, with
   BLAKE2s boot-schedule iterations on system volumes) and writable system and
   partially encrypted volumes (writes transform the encrypted area and leave

@@ -122,6 +122,7 @@ command and option.
 |---|---|
 | `file:<path>` or a bare path | Raw image file |
 | `mem:<size>` | In-memory RAM disk, e.g. `mem:64M` |
+| `nbd://host[:port]/export` | NBD client backend (default port 10809) |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX disk image |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 (optionally a read-only internal snapshot) / VMware sparse image |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |

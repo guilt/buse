@@ -288,6 +288,7 @@ Rules:
 |---|---|---|
 | `file:<path>` / bare path | Raw image file | — |
 | `mem:<size>` | In-memory RAM disk | e.g. `mem:64M` |
+| `nbd://host[:port]/export` | Synchronous NBD client (default port 10809) | e.g. `nbd://127.0.0.1:10809/buse` |
 | `raid0[@CHUNK]:m,m,...` | Striping | Default chunk `64K`, minimum 512, power of two |
 | `raid1:m,m,...` | N-way mirror | Degraded reads allowed |
 | `raid4[@CHUNK]:m,m,m,...` | Dedicated XOR parity | Read-modify-write for partial writes |
