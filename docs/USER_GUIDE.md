@@ -243,8 +243,8 @@ buse parts <backend>
 ```
 
 Probes GPT, MBR, APM, BSD disklabel/disklabel64, or Sun VTOC and prints the
-scheme, sector size, partition index, type, name, start offset, size, and
-scheme-specific raw flags (when nonzero).
+scheme, sector size, optional disk id, and each partition's index, type, name,
+start offset, size, boot flag, and scheme-specific raw flags (when nonzero).
 
 ### `ciphers`
 
@@ -270,16 +270,18 @@ buse --help
 spec   := "(" spec ")" | file leaf | mem leaf | driver | bare path
 driver := kind ["@" selector] ":" member ("," member)*
 member := "(" spec ")" | leaf
-leaf   := "file:" path | "mem:" size | quoted-path | path
+leaf   := "file:" path | "mem:" size | nbd URL | nbds URL | quoted-path | path
 ```
 
 Rules:
 
-- Multi-member drivers (RAID, escrow, `lvm`) take comma-separated members.
+- Multi-member drivers (RAID, escrow, `multipath`, `md`, `lvm`) take
+  comma-separated members.
 - A driver used as a member of another driver must be parenthesized:
   `raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)`.
-- Single-member drivers (`enc`, `gpt`, `mbr`, `apm`, `disklabel`,
-  `disklabel64`, `vtoc`, `slice`, image formats) take exactly one member.
+- Single-member drivers (`enc`, `cache`, `luks`/`bitlocker`/`filevault`/
+  `veracrypt`, partition schemes, `slice`, image formats) take exactly one
+  member.
 - Quote paths containing commas, parentheses, spaces, or quotes with `"..."` or
   `'...'`; `\\` and `\"` escapes are supported.
 - Nesting is limited to 32 levels.
@@ -314,7 +316,7 @@ Rules:
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase(s) in key spec (multiple quoted specs joined by `+` for active re-encryption segments with different keyslots); AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden, system-encrypted or hidden-system VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system and hidden-system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system, hidden-system and partially encrypted volumes are writable; `truecrypt` alias |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden, system-encrypted or hidden-system VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); SHA-512/SHA-256/BLAKE2s/Whirlpool/Streebog KDFs (boot schedules on system and hidden-system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system, hidden-system and partially encrypted volumes are writable; `truecrypt` alias |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX container | See format table below |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 / VMware sparse container | See format table below; `@snapshot` selects an internal snapshot by name or id (read-only) |
 | `qcow2@key:"<key-spec>":<image>` | Legacy QEMU AES- or LUKS-encrypted qcow2 (`crypto` feature) | Encryption method is detected from the qcow2 header; for AES the key bytes are the 16-byte AES-128-CBC key, for LUKS the key spec is the LUKS passphrase (UTF-8); see the format table |
@@ -429,6 +431,44 @@ format drivers (creating other container formats is out of scope; use
   the thin-pool LV itself (the pool is a control device with no data-address
   space). LVM RAID5/6 use the default layouts (left-symmetric /
   rotating-zero-restart).
+
+### Linux md RAID arrays
+
+`md:m,m,...` reads Linux md metadata (0.90 and 1.x) and assembles an array
+from its member devices. It supports linear, RAID-0, RAID-1, RAID-4, RAID-5,
+RAID-6 and RAID-10 (near, far, offset and far-sets layouts), with in-place parity
+updates for writes. Linear arrays grown by adding a contiguous member
+(`mdadm --grow --add`, incrementing `raid_disks`) concatenate all roles in
+order. An active reshape flag on a linear array is rejected because the kernel
+linear personality has no generic reshape.
+RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
+subset of their members when the remaining members can reconstruct the data:
+RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
+RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
+Clustered-array metadata is accepted for single-host access. Arrays with a
+RAID-4/5/6 write-intent journal replay the pending 4 KiB journal pages after
+validating the ring log metadata and payload checksums (seeded CRC32C). Data,
+parity and flush payloads are processed in order, including parity recomputation
+for data-only stripes. A read-only open exposes the replayed pages through an
+in-memory overlay without modifying any member or journal metadata; a writable
+open applies the pending pages and parity to the data members, writes a new
+empty journal checkpoint, and updates the journal tail and superblock
+checksums. Arrays with an active reshape (`reshape_position`,
+disk-count/layout/chunk changes and per-member `new_offset`) map sectors before
+the reshape position with the new geometry and sectors after it with the old
+geometry (or the reverse for a backwards reshape), with the kernel's old
+capacity during the reshape. Spare/faulty members and unknown layouts are
+rejected with a clear error; combining an active reshape with a write-intent
+journal is rejected.
+
+```sh
+# Inspect and serve a three-disk RAID-5 array
+buse info 'md:file:disk1.img,file:disk2.img,file:disk3.img'
+buse nbd 'md:file:disk1.img,file:disk2.img,file:disk3.img' --export md0
+
+# Probe partitions inside the assembled array
+buse parts 'md:file:disk1.img,file:disk2.img,file:disk3.img'
+```
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and
 filesystem-level encryption (including APFS-native encryption and FileVault on
@@ -580,44 +620,6 @@ Notes:
   volumes have no separate outer-volume protection target.
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
-
-### Linux md RAID arrays
-
-`md:m,m,...` reads Linux md metadata (0.90 and 1.x) and assembles an array
-from its member devices. It supports linear, RAID-0, RAID-1, RAID-4, RAID-5,
-RAID-6 and RAID-10 (near, far, offset and far-sets layouts), with in-place parity
-updates for writes. Linear arrays grown by adding a contiguous member
-(`mdadm --grow --add`, incrementing `raid_disks`) concatenate all roles in
-order. An active reshape flag on a linear array is rejected because the kernel
-linear personality has no generic reshape.
-RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
-subset of their members when the remaining members can reconstruct the data:
-RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
-RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
-Clustered-array metadata is accepted for single-host access. Arrays with a
-RAID-4/5/6 write-intent journal replay the pending 4 KiB journal pages after
-validating the ring log metadata and payload checksums (seeded CRC32C). Data,
-parity and flush payloads are processed in order, including parity recomputation
-for data-only stripes. A read-only open exposes the replayed pages through an
-in-memory overlay without modifying any member or journal metadata; a writable
-open applies the pending pages and parity to the data members, writes a new
-empty journal checkpoint, and updates the journal tail and superblock
-checksums. Arrays with an active reshape (`reshape_position`,
-disk-count/layout/chunk changes and per-member `new_offset`) map sectors before
-the reshape position with the new geometry and sectors after it with the old
-geometry (or the reverse for a backwards reshape), with the kernel's old
-capacity during the reshape. Spare/faulty members and unknown layouts are
-rejected with a clear error; combining an active reshape with a write-intent
-journal is rejected.
-
-```sh
-# Inspect and serve a three-disk RAID-5 array
-buse info 'md:file:disk1.img,file:disk2.img,file:disk3.img'
-buse nbd 'md:file:disk1.img,file:disk2.img,file:disk3.img' --export md0
-
-# Probe partitions inside the assembled array
-buse parts 'md:file:disk1.img,file:disk2.img,file:disk3.img'
-```
 
 ## 7. Platform setup
 
@@ -771,7 +773,7 @@ command (with `--quiet`) as its detached helper.
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
-| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system-encrypted images use the boot header at 0x7c00 with PBKDF2 SHA-256/Blake2s boot schedules, SHA-512, Whirlpool or Streebog. qcow2 snapshots are addressed with `qcow2@<name-or-id>:` and are read-only. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
+| Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system/hidden-system images use the boot or hidden-system header with boot SHA-256/BLAKE2s schedules, SHA-512, Whirlpool or Streebog. qcow2 snapshots are addressed with `qcow2@<name-or-id>:` and are read-only. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | Host attach supports only raw/sparse image files via DiskImages. Serve the topology with `buse iscsi` and connect with an installed iSCSI initiator, or with `buse nbd` and an NBD client / Apple Virtualization.framework guest (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+). |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |

@@ -24,16 +24,16 @@ COMMANDS:
         to append in place.
 
     info <backend>
-        Print size and block size of a backend.
+        Print size, block size and read-only state of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
         [--tls-cert PEM --tls-key PEM]
         Serve a backend over NBD (default listen: 127.0.0.1:10809);
-        --tls-cert/--tls-key require the tls feature and require TLS clients.
+        --tls-cert/--tls-key require the tls feature and reject plaintext clients.
 
     iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
-        Serve a backend over iSCSI (iscsi feature; default listen:
-        127.0.0.1:3260, default target: iqn.2026-12.buse:disk).
+        Serve a backend over iSCSI (iscsi feature; --listen also accepts --bind;
+        default listen: 127.0.0.1:3260, default target: iqn.2026-12.buse:disk).
 
     attach <backend> [--read-only] [--export NAME]
         Attach a backend as an OS block volume:
@@ -50,14 +50,16 @@ COMMANDS:
                      \\.\PhysicalDriveN
 
     list
-        List attached volumes using the OS tooling.
+        List attached volumes using the OS tooling (alias: ls).
 
     ciphers
-        List supported encryption ciphers, key lengths, modes and status.
+        List supported encryption ciphers, key lengths, modes, audit/hardware
+        status, availability and aliases.
 
     parts <backend>
         Probe a backend for GPT, MBR, APM, BSD disklabel/disklabel64 or Sun
-        VTOC and list its partitions (index, type, name, start offset, size).
+        VTOC and print scheme, sector size, optional disk id and partitions
+        (index, type, name, start offset, size, boot, raw flags).
 
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
@@ -83,7 +85,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
-                                        active reshape; journal replay;
+                                        active reshape; write-intent journal;
                                         clustered metadata)
     luks:"<key-spec>":(<image>)         unlock LUKS1/LUKS2 (crypto feature;
                                         XTS/CBC ciphers, dm-integrity HMAC/AEAD,
@@ -97,8 +99,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         unlock VeraCrypt standard/hidden/system/
                                         hidden-system volume (crypto feature;
                                         opts: pim=,kdf=,hidden=,backup=,protect=,
-                                        keyfile=; PBKDF2-SHA/Blake2s/Whirlpool/
-                                        Streebog, Argon2id, cascades; system/
+                                        keyfile=; SHA-512/SHA-256/BLAKE2s/Whirlpool/
+                                        Streebog KDFs, Argon2id, cascades; system/
                                         hidden-system/partial writable)
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
@@ -111,8 +113,10 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
     qcow2[@snapshot]:<image>             qcow2 image wrapper (snapshot = read-only)
-    qcow2@key:"<key-spec>":<image>       legacy AES or embedded LUKS qcow2 (crypto feature)
-    vmdk:<image>                         VMware sparse image wrapper
+    qcow2@key:"<key-spec>":<image>
+                                        legacy AES or embedded LUKS qcow2 (crypto feature)
+    vmdk:<image>                         VMware sparse/flat/stream-optimized/
+                                        SESPARSE image wrapper
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 

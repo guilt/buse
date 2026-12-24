@@ -141,7 +141,7 @@ command and option.
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; write-intent journal replay; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
-| `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
+| `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), AES-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted/hidden-system volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`; system/hidden-system writable) |
 
@@ -202,6 +202,9 @@ partitions inside them:
 export LUKS_KEY="my passphrase"
 buse info 'luks:env:LUKS_KEY:(file:disk.img)'
 buse parts 'luks:env:LUKS_KEY:(file:disk.img)'
+
+# LUKS2 active re-encryption using different passphrases per active segment
+buse info 'luks:"utf8:old"+"utf8:new":(file:disk.img)'
 
 # BitLocker (password/recovery, clear key, startup key or Elephant diffuser)
 buse info 'bitlocker:"utf8:123456-...":(file:windows.img)'
