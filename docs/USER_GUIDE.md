@@ -595,7 +595,10 @@ Notes:
 `md:m,m,...` reads Linux md metadata (0.90 and 1.x) and assembles an array
 from its member devices. It supports linear, RAID-0, RAID-1, RAID-4, RAID-5,
 RAID-6 and RAID-10 (near, far, offset and far-sets layouts), with in-place parity
-updates for writes.
+updates for writes. Linear arrays grown by adding a contiguous member
+(`mdadm --grow --add`, incrementing `raid_disks`) concatenate all roles in
+order. An active reshape flag on a linear array is rejected because the kernel
+linear personality has no generic reshape.
 RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
 subset of their members when the remaining members can reconstruct the data:
 RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and

@@ -1074,3 +1074,44 @@ fn md_native_journal_flush_and_parity_payloads() {
     md.read_at(0, &mut got).unwrap();
     assert_eq!(got, parity_pattern[..512]);
 }
+
+#[test]
+fn md_linear_expanded_member_role_topology() {
+    // Growing a linear array with `mdadm --grow --add` bumps raid_disks and
+    // adds the next contiguous role without any reshape flag.
+    let sizes = [8u64, 16, 4];
+    let members: Vec<Arc<MemoryBackend>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(role, &sectors)| {
+            Arc::new(make_member(
+                Meta::V12,
+                role,
+                role as u16,
+                -1,
+                0,
+                3,
+                0,
+                sectors,
+            ))
+        })
+        .collect();
+    let total: u64 = sizes.iter().sum();
+    let devs: Vec<Arc<dyn BlockDevice>> = members.iter().map(|m| m.clone() as _).collect();
+    let md = MdDevice::assemble(devs).unwrap();
+    assert_eq!(md.size(), total * 512);
+    let data = pattern(0xB7, (total * 512) as usize);
+    md.write_at(0, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    let base = data_offset_bytes(Meta::V12) as usize;
+    let mut cursor = 0usize;
+    for (role, size) in sizes.iter().enumerate() {
+        let len = (*size * 512) as usize;
+        let mut raw = vec![0u8; len];
+        members[role].read_at(base as u64, &mut raw).unwrap();
+        assert_eq!(raw, data[cursor..cursor + len], "linear role {role}");
+        cursor += len;
+    }
+}

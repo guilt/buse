@@ -7,6 +7,11 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- md linear-array expansion topology: contiguous added member roles
+  (`raid_disks` bumped by `mdadm --grow --add`, no reshape flag) concatenate
+  with unequal member sizes; covered by a generated regression test. Linear
+  arrays carrying an active reshape flag remain rejected (kernel linear has no
+  generic reshape).
 - LUKS2 active re-encryption with different keyslot passwords: multi-passphrase
   unlock (`luks:"utf8:old"+"utf8:new":(image)`, `open_luks_multi`,
   `unlock_source_multi`/`unlock_target_multi`) accumulates keyslot keys across
