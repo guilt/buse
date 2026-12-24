@@ -842,3 +842,235 @@ fn md_rejects_invalid_metadata_and_grammar() {
     let devs: Vec<Arc<dyn BlockDevice>> = vec![a, b];
     assert!(MdDevice::assemble(devs).is_err());
 }
+
+fn journal_fixture_bytes(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/md")
+        .join(name);
+    std::fs::read(path).unwrap()
+}
+
+fn journal_members(read_only: bool, skip: Option<&str>) -> Vec<Arc<MemoryBackend>> {
+    [
+        "journal-0.img",
+        "journal-1.img",
+        "journal-2.img",
+        "journal-j.img",
+    ]
+    .iter()
+    .filter(|name| skip != Some(**name))
+    .map(|name| {
+        let bytes = journal_fixture_bytes(name);
+        Arc::new(MemoryBackend::from_bytes(bytes, read_only))
+    })
+    .collect()
+}
+
+#[test]
+fn md_native_write_intent_journal_replay_read_only_and_degraded() {
+    let expected: Vec<u8> = (0..32 * 4096)
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let before: Vec<Vec<u8>> = [
+        "journal-0.img",
+        "journal-1.img",
+        "journal-2.img",
+        "journal-j.img",
+    ]
+    .iter()
+    .map(|name| journal_fixture_bytes(name))
+    .collect();
+
+    // Read-only opens expose the pending logged data through memory only.
+    let ro_members = journal_members(true, None);
+    let ro: Vec<Arc<dyn BlockDevice>> = ro_members.iter().map(|m| m.clone() as _).collect();
+    let md = MdDevice::assemble(ro).unwrap();
+    assert!(md.read_only());
+    let mut got = vec![0u8; expected.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    assert!(md.write_at(0, b"x").is_err());
+    // The raw backing bytes of every member (including superblocks and the
+    // journal) are untouched.
+    for (i, member) in ro_members.iter().enumerate() {
+        let mut raw = vec![0u8; before[i].len()];
+        member.read_at(0, &mut raw).unwrap();
+        assert_eq!(raw, before[i], "read-only member {i} changed");
+    }
+
+    // Missing data role 0 in read-only mode: replay must recompute parity in
+    // the overlay so degraded reconstruction returns the logged data.
+    let degraded_ro = journal_members(true, Some("journal-0.img"));
+    let devs: Vec<Arc<dyn BlockDevice>> = degraded_ro.iter().map(|m| m.clone() as _).collect();
+    let md = MdDevice::assemble(devs).unwrap();
+    let mut got = vec![0u8; expected.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn md_native_write_intent_journal_replay_writable_clears_log() {
+    let expected: Vec<u8> = (0..32 * 4096)
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let members = journal_members(false, None);
+    let devs: Vec<Arc<dyn BlockDevice>> = members.iter().map(|m| m.clone() as _).collect();
+    let md = MdDevice::assemble(devs).unwrap();
+    assert!(!md.read_only());
+    let mut got = vec![0u8; expected.len()];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+
+    // The replay wrote the logged pages and recomputed parity to the member
+    // devices, then invalidated the journal (new tail + rewritten superblocks).
+    let mut journal_sb = vec![0u8; 4096];
+    members[3].read_at(4096, &mut journal_sb).unwrap();
+    let new_tail = u64::from_le_bytes(journal_sb[152..160].try_into().unwrap());
+    assert_ne!(new_tail, 8);
+    let mut meta = vec![0u8; 4096];
+    members[3]
+        .read_at((2048 + new_tail) * 512, &mut meta)
+        .unwrap();
+    assert_eq!(
+        u32::from_le_bytes(meta[0..4].try_into().unwrap()),
+        0x6433_c509
+    );
+    assert_eq!(
+        u64::from_le_bytes(meta[24..32].try_into().unwrap()),
+        new_tail
+    );
+
+    // A write after replay must survive reassembly: the cleared journal does
+    // not overwrite it.
+    let patch = pattern(0x5A, 4096);
+    md.write_at(4096 * 7, &patch).unwrap();
+    drop(md);
+    let devs: Vec<Arc<dyn BlockDevice>> = members.iter().map(|m| m.clone() as _).collect();
+    let again = MdDevice::assemble(devs).unwrap();
+    let mut got = vec![0u8; expected.len()];
+    again.read_at(0, &mut got).unwrap();
+    let mut want = expected.clone();
+    want[4096 * 7..4096 * 8].copy_from_slice(&patch);
+    assert_eq!(got, want);
+
+    // Degraded replay path: replay from a fresh copy omitting data role 0,
+    // then assemble the remaining members and reconstruct role 0 from parity.
+    let degraded = journal_members(false, Some("journal-0.img"));
+    let devs: Vec<Arc<dyn BlockDevice>> = degraded.iter().map(|m| m.clone() as _).collect();
+    let replayed = MdDevice::assemble(devs).unwrap();
+    let mut got = vec![0u8; expected.len()];
+    replayed.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    drop(replayed);
+    let devs: Vec<Arc<dyn BlockDevice>> = degraded.iter().map(|m| m.clone() as _).collect();
+    let reassembled = MdDevice::assemble(devs).unwrap();
+    let mut got = vec![0u8; expected.len()];
+    reassembled.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+}
+
+fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+        }
+    }
+    crc
+}
+
+fn journal_seed(bytes: &[u8]) -> u32 {
+    crc32c_raw(0xffff_ffff, &bytes[4096 + 16..4096 + 32])
+}
+
+fn journal_checksum_v1(sb: &mut [u8]) {
+    let max_dev = u32::from_le_bytes(sb[220..224].try_into().unwrap()) as usize;
+    checksum_v1(sb, max_dev);
+}
+
+#[test]
+fn md_native_journal_flush_and_parity_payloads() {
+    // Appending a valid FLUSH meta block after the native data-page meta blocks
+    // drops all pending pages: raw member data (zeros) is exposed instead.
+    let mut jb = journal_fixture_bytes("journal-j.img");
+    let seed = journal_seed(&jb);
+    let last_seq = {
+        let at = (2048 + 152) * 512;
+        u64::from_le_bytes(jb[at + 16..at + 24].try_into().unwrap())
+    };
+    let mut meta = [0u8; 4096];
+    meta[0..4].copy_from_slice(&0x6433_c509u32.to_le_bytes());
+    meta[8] = 1;
+    let flush = (0..16u64).map(|i| i * 8).collect::<Vec<_>>();
+    let meta_size = 32 + 8 + flush.len() * 8;
+    meta[12..16].copy_from_slice(&(meta_size as u32).to_le_bytes());
+    meta[16..24].copy_from_slice(&(last_seq + 1).to_le_bytes());
+    meta[24..32].copy_from_slice(&288u64.to_le_bytes());
+    meta[32..34].copy_from_slice(&2u16.to_le_bytes()); // R5LOG_PAYLOAD_FLUSH
+    meta[34..36].fill(0);
+    meta[36..40].copy_from_slice(&((flush.len() * 8) as u32).to_le_bytes());
+    for (i, stripe) in flush.iter().enumerate() {
+        let at = 40 + i * 8;
+        meta[at..at + 8].copy_from_slice(&stripe.to_le_bytes());
+    }
+    let crc = crc32c_raw(seed, &meta);
+    meta[4..8].copy_from_slice(&crc.to_le_bytes());
+    let at = (2048 + 288) * 512;
+    jb[at..at + 4096].copy_from_slice(&meta);
+
+    let mut members: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    for name in ["journal-0.img", "journal-1.img", "journal-2.img"] {
+        members.push(Arc::new(MemoryBackend::from_bytes(
+            journal_fixture_bytes(name),
+            true,
+        )));
+    }
+    members.push(Arc::new(MemoryBackend::from_bytes(jb, true)));
+    let md = MdDevice::assemble(members).unwrap();
+    let mut got = vec![1u8; 32 * 4096];
+    md.read_at(0, &mut got).unwrap();
+    assert!(got.iter().all(|&b| b == 0), "FLUSH must clear logged pages");
+
+    // A synthetic log at a fresh tail containing one PARITY payload. With data
+    // role 0 missing, reading logical sector 0 reconstructs it from the
+    // replayed parity page in the read-only overlay.
+    let mut jb = journal_fixture_bytes("journal-j.img");
+    let seed = journal_seed(&jb);
+    let parity_pattern: Vec<u8> = (0..4096).map(|i| ((i * 53 + 5) & 0xff) as u8).collect();
+    let pos = 1024u64;
+    let mut meta = [0u8; 4096];
+    meta[0..4].copy_from_slice(&0x6433_c509u32.to_le_bytes());
+    meta[8] = 1;
+    let meta_size = 32 + 16 + 4;
+    meta[12..16].copy_from_slice(&(meta_size as u32).to_le_bytes());
+    meta[16..24].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+    meta[24..32].copy_from_slice(&pos.to_le_bytes());
+    meta[32..34].copy_from_slice(&1u16.to_le_bytes()); // R5LOG_PAYLOAD_PARITY
+    meta[34..36].fill(0);
+    meta[36..40].copy_from_slice(&8u32.to_le_bytes());
+    meta[40..48].copy_from_slice(&0u64.to_le_bytes());
+    meta[48..52].copy_from_slice(&crc32c_raw(seed, &parity_pattern).to_le_bytes());
+    let crc = crc32c_raw(seed, &meta);
+    meta[4..8].copy_from_slice(&crc.to_le_bytes());
+    let at = ((2048 + pos) * 512) as usize;
+    jb[at..at + 4096].copy_from_slice(&meta);
+    let payload_at = ((2048 + pos + 8) * 512) as usize;
+    jb[payload_at..payload_at + 4096].copy_from_slice(&parity_pattern);
+    jb[4096 + 152..4096 + 160].copy_from_slice(&pos.to_le_bytes());
+    journal_checksum_v1(&mut jb[4096..8192]);
+
+    let mut members: Vec<Arc<dyn BlockDevice>> = Vec::new();
+    for name in ["journal-1.img", "journal-2.img"] {
+        members.push(Arc::new(MemoryBackend::from_bytes(
+            journal_fixture_bytes(name),
+            true,
+        )));
+    }
+    members.push(Arc::new(MemoryBackend::from_bytes(jb, true)));
+    let md = MdDevice::assemble(members).unwrap();
+    assert!(md.read_only());
+    let mut got = vec![0u8; 512];
+    md.read_at(0, &mut got).unwrap();
+    assert_eq!(got, parity_pattern[..512]);
+}

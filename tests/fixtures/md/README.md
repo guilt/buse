@@ -20,3 +20,13 @@ checks the tags, and verifies degraded writes reach the surviving copy. It also
 assembles the reshape fixture, checks the old 6 MiB capacity and pattern across
 both the new-geometry and old-geometry sides of the reshape position, and
 writes through both sides.
+
+- `journal-0.img` .. `journal-2.img`, `journal-j.img` — a native Linux md
+  RAID5 array (metadata 1.2, 64 KiB chunks, 2 MiB loop devices) with an
+  external write-intent journal device created by `mdadm --create
+  --write-journal`; the array was set to write-back journal mode and 128 KiB
+  of deterministic pattern was written through `/dev/md127` with direct I/O.
+  The backing files were copied while the stripes were still pending in the
+  journal (data members zero, log holding DATA payload pages). Tests read the
+  pattern through the read-only in-memory overlay, replay it writable, and
+  verify flush and parity payload handling.

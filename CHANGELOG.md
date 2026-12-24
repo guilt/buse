@@ -7,6 +7,14 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- md RAID-4/5/6 write-intent journal replay: validates ring-log metadata and
+  DATA/PARITY/FLUSH payload pages with seeded CRC32C, applies payloads in
+  order, recomputes parity for data-only stripes, exposes pending pages through
+  an in-memory overlay on read-only opens without modifying any member or
+  metadata, and on writable opens applies pending pages/parity, flushes, writes
+  a new empty journal checkpoint, advances the journal tail and rewrites v1
+  superblock checksums. Native `md/journal-{0,1,2,j}.img` fixtures included,
+  plus flush/parity payload coverage.
 - VeraCrypt hidden system volumes: recognizes hidden headers at 64 KiB that
   carry the system flag (as written for hidden OS volumes), verifies the hidden
   and volume sizes, tries both standard and boot KDF schedules for the

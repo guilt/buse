@@ -584,14 +584,21 @@ RAID-1, RAID-4, RAID-5, RAID-6 and RAID-10 arrays can be assembled from a
 subset of their members when the remaining members can reconstruct the data:
 RAID-1/10 tolerate missing copies, RAID-4/5 tolerate one missing member, and
 RAID-6 tolerates up to two. Linear and RAID-0 arrays require every member.
-Clustered-array metadata is accepted for single-host access, and arrays with
-write-intent-journal metadata are assembled from their data members (the
-journal member is skipped; journal replay is not implemented). Arrays with an
-active reshape (`reshape_position`, disk-count/layout/chunk changes and
-per-member `new_offset`) map sectors before the reshape position with the new
-geometry and sectors after it with the old geometry (or the reverse for a
-backwards reshape), with the kernel's old capacity during the reshape.
-Spare/faulty members and unknown layouts are rejected with a clear error.
+Clustered-array metadata is accepted for single-host access. Arrays with a
+RAID-4/5/6 write-intent journal replay the pending 4 KiB journal pages after
+validating the ring log metadata and payload checksums (seeded CRC32C). Data,
+parity and flush payloads are processed in order, including parity recomputation
+for data-only stripes. A read-only open exposes the replayed pages through an
+in-memory overlay without modifying any member or journal metadata; a writable
+open applies the pending pages and parity to the data members, writes a new
+empty journal checkpoint, and updates the journal tail and superblock
+checksums. Arrays with an active reshape (`reshape_position`,
+disk-count/layout/chunk changes and per-member `new_offset`) map sectors before
+the reshape position with the new geometry and sectors after it with the old
+geometry (or the reverse for a backwards reshape), with the kernel's old
+capacity during the reshape. Spare/faulty members and unknown layouts are
+rejected with a clear error; combining an active reshape with a write-intent
+journal is rejected.
 
 ```sh
 # Inspect and serve a three-disk RAID-5 array

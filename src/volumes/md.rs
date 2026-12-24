@@ -10,6 +10,7 @@
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
 use crate::error::{Error, Result};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const MD_MAGIC: u32 = 0xa92b_4efc;
@@ -23,7 +24,14 @@ const MD_SUPER_BYTES: usize = 4096;
 const FEATURE_RESHAPE_ACTIVE: u32 = 1 << 2;
 const FEATURE_RESHAPE_BACKWARDS: u32 = 1 << 5;
 const FEATURE_NEW_OFFSET: u32 = 1 << 6;
+const FEATURE_JOURNAL: u32 = 1 << 9;
 const MAX_SECTOR: u64 = u64::MAX;
+const JOURNAL_BLOCK_SECTORS: u64 = 8;
+const R5LOG_MAGIC: u32 = 0x6433_c509;
+const R5LOG_VERSION: u8 = 1;
+const R5LOG_PAYLOAD_DATA: u16 = 0;
+const R5LOG_PAYLOAD_PARITY: u16 = 1;
+const R5LOG_PAYLOAD_FLUSH: u16 = 2;
 
 fn le_u16(b: &[u8]) -> u16 {
     u16::from_le_bytes([b[0], b[1]])
@@ -93,13 +101,17 @@ struct Reshape {
 struct Superblock {
     major: u8,
     uuid: [u8; 16],
+    feature_map: u32,
     level: i32,
     layout: u32,
     chunk_sectors: u64,
     raid_disks: usize,
     data_offset_sectors: u64,
+    data_size_sectors: u64,
     new_data_offset_sectors: u64,
     component_sectors: u64,
+    journal_tail: u64,
+    superblock_offset: u64,
     role: usize,
     reshape: Option<Reshape>,
 }
@@ -262,19 +274,23 @@ fn parse_v1(buf: &[u8], offset: u64) -> Result<Superblock> {
     Ok(Superblock {
         major: 1,
         uuid,
+        feature_map,
         level,
         layout,
         chunk_sectors,
         raid_disks,
         data_offset_sectors,
+        data_size_sectors: le_u64(&buf[136..144]),
         new_data_offset_sectors,
         component_sectors,
+        journal_tail: le_u64(&buf[152..160]),
+        superblock_offset: offset,
         role,
         reshape,
     })
 }
 
-fn parse_v0(buf: &[u8], _offset: u64) -> Result<Superblock> {
+fn parse_v0(buf: &[u8], offset: u64) -> Result<Superblock> {
     if buf.len() < MD_SUPER_BYTES {
         return Err(Error::invalid("md: 0.90 superblock is truncated"));
     }
@@ -331,13 +347,17 @@ fn parse_v0(buf: &[u8], _offset: u64) -> Result<Superblock> {
     Ok(Superblock {
         major: 0,
         uuid,
+        feature_map: 0,
         level,
         layout,
         chunk_sectors,
         raid_disks,
         data_offset_sectors: 0,
+        data_size_sectors: 0,
         new_data_offset_sectors: 0,
         component_sectors,
+        journal_tail: 0,
+        superblock_offset: offset,
         role,
         reshape: None,
     })
@@ -553,6 +573,90 @@ fn build_geometry(
     ))
 }
 
+type JournalEntry = BTreeMap<usize, Box<[u8; 4096]>>;
+type JournalPages = BTreeMap<u64, JournalEntry>;
+type StripeLayout = (usize, usize, Vec<(usize, u64)>);
+
+enum JournalOp {
+    Data {
+        location: u64,
+        page: Box<[u8; 4096]>,
+    },
+    Parity {
+        location: u64,
+        pages: Vec<Box<[u8; 4096]>>,
+    },
+    Flush(Vec<u64>),
+}
+
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+        }
+    }
+    crc
+}
+
+fn journal_ring_add(start: u64, delta: u64, size: u64) -> Result<u64> {
+    if size == 0 {
+        return Err(Error::invalid("md: empty journal ring"));
+    }
+    Ok(((start % size) + (delta % size)) % size)
+}
+
+fn journal_read_page(dev: &dyn BlockDevice, data_offset: u64, pos: u64) -> Result<[u8; 4096]> {
+    let offset = data_offset
+        .checked_add(pos)
+        .and_then(|sector| sector.checked_mul(SECTOR))
+        .ok_or_else(|| Error::invalid("md: journal page offset overflows"))?;
+    let end = offset
+        .checked_add(4096)
+        .ok_or_else(|| Error::invalid("md: journal page offset overflows"))?;
+    if end > dev.size() {
+        return Err(Error::invalid(
+            "md: journal page extends past the journal device",
+        ));
+    }
+    let mut page = [0u8; 4096];
+    dev.read_at(offset, &mut page)?;
+    Ok(page)
+}
+
+fn journal_rw(value: &[u8], bytes: &mut [u8]) {
+    bytes.copy_from_slice(value);
+}
+
+fn update_v1_superblock(
+    dev: &dyn BlockDevice,
+    offset: u64,
+    journal_tail: Option<u64>,
+) -> Result<()> {
+    let mut buf = vec![0u8; 4096];
+    dev.read_at(offset, &mut buf)?;
+    if le_u32(&buf[0..4]) != MD_MAGIC || le_u32(&buf[4..8]) != 1 {
+        return Err(Error::invalid(
+            "md: member superblock changed while replaying journal",
+        ));
+    }
+    let max_dev = le_u32(&buf[220..224]) as usize;
+    if max_dev == 0 || max_dev > (MD_SUPER_BYTES - 256) / 2 {
+        return Err(Error::invalid("md: invalid max_dev in member superblock"));
+    }
+    let events = le_u64(&buf[200..208]).wrapping_add(1);
+    journal_rw(&events.to_le_bytes(), &mut buf[200..208]);
+    if let Some(tail) = journal_tail {
+        journal_rw(&tail.to_le_bytes(), &mut buf[152..160]);
+    }
+    buf[216..220].fill(0);
+    let checksum = checksum_v1(&buf, max_dev)?;
+    journal_rw(&checksum.to_le_bytes(), &mut buf[216..220]);
+    dev.write_at(offset, &buf)?;
+    dev.flush()
+}
+
 /// An assembled Linux md array exposed as a [`BlockDevice`].
 pub struct MdDevice {
     members: Vec<Option<Member>>,
@@ -564,6 +668,12 @@ pub struct MdDevice {
     reshape: Option<Reshape>,
     size: u64,
     read_only: bool,
+    /// Replayed journal pages exposed in memory on read-only opens, keyed by
+    /// 4 KiB page sector and then member role.
+    journal_pages: Option<JournalPages>,
+    /// Version-1 superblocks of all supplied members (for writable journal
+    /// invalidation).
+    superblocks: Vec<(Arc<dyn BlockDevice>, u64)>,
     io_lock: Mutex<()>,
 }
 
@@ -574,11 +684,22 @@ impl MdDevice {
             return Err(Error::invalid("md: at least one member device is required"));
         }
         let mut infos = Vec::with_capacity(members.len());
+        let mut journal: Option<(usize, Superblock)> = None;
+        let mut superblocks = Vec::new();
         for (idx, dev) in members.iter().enumerate() {
             let sb = find_superblock(&**dev)?;
+            if sb.major == 1 {
+                superblocks.push((members[idx].clone(), sb.superblock_offset));
+            }
             if sb.role == usize::MAX {
                 // Write-intent journal member: the data mapping does not
-                // depend on it. Journal replay is not implemented here.
+                // depend on it, but a valid log is replayed below.
+                if sb.major == 1 && sb.feature_map & FEATURE_JOURNAL != 0 {
+                    if journal.is_some() {
+                        return Err(Error::invalid("md: duplicate journal member"));
+                    }
+                    journal = Some((idx, sb));
+                }
                 continue;
             }
             let dev_sectors = dev.size() / SECTOR;
@@ -610,6 +731,20 @@ impl MdDevice {
             ));
         }
         let first = infos[0].1.clone();
+        if let Some((idx, sb)) = &journal {
+            if sb.major != first.major
+                || sb.uuid != first.uuid
+                || sb.level != first.level
+                || sb.layout != first.layout
+                || sb.chunk_sectors != first.chunk_sectors
+                || sb.raid_disks != first.raid_disks
+                || sb.reshape != first.reshape
+            {
+                return Err(Error::invalid(format!(
+                    "md: journal member {idx} metadata does not match the array metadata"
+                )));
+            }
+        }
         for (idx, sb) in &infos[1..] {
             if sb.major != first.major
                 || sb.uuid != first.uuid
@@ -749,16 +884,26 @@ impl MdDevice {
         if size == 0 {
             return Err(Error::invalid("md: array has zero size"));
         }
-        let read_only = roles.iter().flatten().any(|member| member.dev.read_only());
-        Ok(Self {
+        let read_only = roles.iter().flatten().any(|member| member.dev.read_only())
+            || journal
+                .as_ref()
+                .is_some_and(|(idx, _)| members[*idx].read_only());
+        let mut device = Self {
             members: roles,
             old,
             new_geometry,
             reshape: first.reshape.clone(),
             size,
             read_only,
+            journal_pages: None,
+            superblocks,
             io_lock: Mutex::new(()),
-        })
+        };
+        if let Some((idx, sb)) = journal {
+            let journal_dev = members[idx].clone();
+            device.load_journal(journal_dev, &sb)?;
+        }
+        Ok(device)
     }
 
     fn has_member(&self, role: usize) -> bool {
@@ -796,6 +941,13 @@ impl MdDevice {
         buf: &mut [u8; 512],
         new_offset: bool,
     ) -> Result<()> {
+        if !new_offset {
+            if let Some(page) = self.journal_page(role, member_sector) {
+                let within = ((member_sector & 7) * SECTOR) as usize;
+                buf.copy_from_slice(&page[within..within + 512]);
+                return Ok(());
+            }
+        }
         let off = self.member_offset(role, member_sector, new_offset)?;
         let member = self
             .members
@@ -803,6 +955,418 @@ impl MdDevice {
             .and_then(|member| member.as_ref())
             .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
         member.dev.read_at(off, buf)
+    }
+
+    fn journal_page(&self, role: usize, member_sector: u64) -> Option<&[u8; 4096]> {
+        let pages = self.journal_pages.as_ref()?;
+        pages
+            .get(&(member_sector & !7))
+            .and_then(|roles| roles.get(&role))
+            .map(|page| &**page)
+    }
+
+    fn effective_member_page(
+        &self,
+        pending: &JournalPages,
+        role: usize,
+        page_sector: u64,
+    ) -> Result<Box<[u8; 4096]>> {
+        if let Some(page) = pending.get(&page_sector).and_then(|roles| roles.get(&role)) {
+            return Ok(page.clone());
+        }
+        let off = self.member_offset(role, page_sector, false)?;
+        let member = self
+            .members
+            .get(role)
+            .and_then(|member| member.as_ref())
+            .ok_or_else(|| Error::invalid(format!("md: member role {role} is missing")))?;
+        let end = off
+            .checked_add(4096)
+            .ok_or_else(|| Error::invalid("md: journal member page offset overflows"))?;
+        if end > member.dev.size() {
+            return Err(Error::invalid(
+                "md: journal member page extends past the member device",
+            ));
+        }
+        let mut page = Box::new([0u8; 4096]);
+        member.dev.read_at(off, &mut page[..])?;
+        Ok(page)
+    }
+
+    fn journal_stripe_layout(&self, geom: &Geometry, page_sector: u64) -> Result<StripeLayout> {
+        let data_disks = match geom.level {
+            4 | 5 => geom.raid_disks - 1,
+            6 => geom.raid_disks - 2,
+            level => {
+                return Err(Error::unsupported(format!(
+                    "md: journal replay is not supported for RAID level {level}"
+                )))
+            }
+        };
+        let chunk = geom.chunk_sectors;
+        if chunk == 0 {
+            return Err(Error::invalid("md: journal stripe has zero chunk size"));
+        }
+        let stripe = page_sector / chunk;
+        let within = page_sector % chunk;
+        let mut data_roles = Vec::with_capacity(data_disks);
+        let mut pd_idx = None;
+        let mut qd_idx = 0usize;
+        for dd0 in 0..data_disks as u64 {
+            let logical = stripe
+                .checked_mul(data_disks as u64)
+                .and_then(|value| value.checked_add(dd0))
+                .and_then(|value| value.checked_mul(chunk))
+                .and_then(|value| value.checked_add(within))
+                .ok_or_else(|| Error::invalid("md: journal logical sector overflows"))?;
+            let (dd, pd, qd, member_sector) = self.raid56_map(geom, logical)?;
+            if member_sector != page_sector {
+                return Err(Error::invalid("md: journal stripe mapping mismatch"));
+            }
+            if let Some(previous) = pd_idx {
+                if previous != pd {
+                    return Err(Error::invalid("md: journal parity role mismatch"));
+                }
+            } else {
+                pd_idx = Some(pd);
+            }
+            qd_idx = qd;
+            data_roles.push((dd, logical));
+        }
+        Ok((
+            pd_idx.ok_or_else(|| Error::invalid("md: empty journal stripe"))?,
+            qd_idx,
+            data_roles,
+        ))
+    }
+
+    fn complete_journal_parity(&self, pending: &mut JournalPages) -> Result<()> {
+        let keys: Vec<u64> = pending.keys().copied().collect();
+        for key in keys {
+            let (pd_idx, qd_idx, data_roles) = self.journal_stripe_layout(&self.old, key)?;
+            let (has_data, has_p, has_q) = {
+                let Some(entry) = pending.get(&key) else {
+                    continue;
+                };
+                let has_data = entry
+                    .keys()
+                    .any(|role| *role != pd_idx && (self.old.level != 6 || *role != qd_idx));
+                let has_p = entry.contains_key(&pd_idx);
+                let has_q = self.old.level != 6 || entry.contains_key(&qd_idx);
+                (has_data, has_p, has_q)
+            };
+            if !has_data || (has_p && has_q) {
+                continue;
+            }
+            let mut p = Box::new([0u8; 4096]);
+            let mut q = Box::new([0u8; 4096]);
+            for (role, _) in data_roles {
+                let page = self.effective_member_page(pending, role, key)?;
+                let coeff = if self.old.level == 6 {
+                    self.raid6_coeff(&self.old, role, pd_idx, qd_idx)
+                } else {
+                    0
+                };
+                for i in 0..4096 {
+                    p[i] ^= page[i];
+                    if self.old.level == 6 {
+                        q[i] ^= gf_mul(page[i], coeff);
+                    }
+                }
+            }
+            let entry = pending
+                .get_mut(&key)
+                .ok_or_else(|| Error::invalid("md: journal stripe disappeared"))?;
+            if !has_p {
+                entry.insert(pd_idx, p);
+            }
+            if self.old.level == 6 && !has_q {
+                entry.insert(qd_idx, q);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_journal(&mut self, journal_dev: Arc<dyn BlockDevice>, sb: &Superblock) -> Result<()> {
+        if !(4..=6).contains(&self.old.level) {
+            return Ok(());
+        }
+        if self.reshape.is_some() {
+            return Err(Error::unsupported(
+                "md: journal replay with an active reshape is not supported",
+            ));
+        }
+        let data_offset = sb.data_offset_sectors;
+        let device_size = sb
+            .data_size_sectors
+            .checked_sub(sb.data_size_sectors % JOURNAL_BLOCK_SECTORS)
+            .ok_or_else(|| Error::invalid("md: invalid journal size"))?;
+        if device_size < JOURNAL_BLOCK_SECTORS {
+            return Ok(());
+        }
+        let tail = sb.journal_tail;
+        if tail >= device_size || !tail.is_multiple_of(JOURNAL_BLOCK_SECTORS) {
+            return Ok(());
+        }
+        let seed = crc32c_update(0xFFFF_FFFF, &sb.uuid);
+        let mut pending: JournalPages = BTreeMap::new();
+        let mut pos = tail;
+        let mut expected_seq: Option<u64> = None;
+        let mut next_pos = tail;
+        let mut next_seq = 0u64;
+        let mut scanned = false;
+        let max_blocks = device_size / JOURNAL_BLOCK_SECTORS;
+        let mut iterations = 0u64;
+        loop {
+            iterations += 1;
+            if iterations > max_blocks {
+                break;
+            }
+            let page = match journal_read_page(&*journal_dev, data_offset, pos) {
+                Ok(page) => page,
+                Err(_) => break,
+            };
+            if le_u32(&page[0..4]) != R5LOG_MAGIC || page[8] != R5LOG_VERSION {
+                break;
+            }
+            let meta_size = le_u32(&page[12..16]) as usize;
+            let seq = le_u64(&page[16..24]);
+            let meta_pos = le_u64(&page[24..32]);
+            if !(32..=4096).contains(&meta_size) || meta_pos != pos {
+                break;
+            }
+            if let Some(expected) = expected_seq {
+                if seq != expected {
+                    break;
+                }
+            }
+            let stored_crc = le_u32(&page[4..8]);
+            let mut check = page;
+            check[4..8].fill(0);
+            if crc32c_update(seed, &check) != stored_crc {
+                break;
+            }
+            let mut ops = Vec::new();
+            let mut offset = 32usize;
+            let mut payload_sectors = JOURNAL_BLOCK_SECTORS;
+            let mut valid = true;
+            while offset < meta_size {
+                if offset + 4 > meta_size {
+                    valid = false;
+                    break;
+                }
+                let kind = le_u16(&page[offset..offset + 2]);
+                let flags = le_u16(&page[offset + 2..offset + 4]);
+                if flags != 0 {
+                    return Err(Error::unsupported(
+                        "md: unsupported write-intent journal payload flags",
+                    ));
+                }
+                match kind {
+                    R5LOG_PAYLOAD_DATA | R5LOG_PAYLOAD_PARITY => {
+                        if offset + 16 > meta_size {
+                            valid = false;
+                            break;
+                        }
+                        let size = u64::from(le_u32(&page[offset + 4..offset + 8]));
+                        let location = le_u64(&page[offset + 8..offset + 16]);
+                        if size == 0 || size % JOURNAL_BLOCK_SECTORS != 0 {
+                            valid = false;
+                            break;
+                        }
+                        let pages = usize::try_from(size / JOURNAL_BLOCK_SECTORS)
+                            .map_err(|_| Error::invalid("md: journal payload size overflows"))?;
+                        let expected_pages = if kind == R5LOG_PAYLOAD_DATA {
+                            1
+                        } else if self.old.level == 6 {
+                            2
+                        } else {
+                            1
+                        };
+                        if pages != expected_pages || offset + 16 + pages * 4 > meta_size {
+                            return Err(Error::unsupported(
+                                "md: unsupported write-intent journal payload size",
+                            ));
+                        }
+                        let mut payload_pages = Vec::with_capacity(pages);
+                        for index in 0..pages {
+                            let checksum_offset = offset + 16 + index * 4;
+                            let stored = le_u32(&page[checksum_offset..checksum_offset + 4]);
+                            let page_pos = journal_ring_add(
+                                pos,
+                                payload_sectors + index as u64 * JOURNAL_BLOCK_SECTORS,
+                                device_size,
+                            )?;
+                            let payload_page =
+                                match journal_read_page(&*journal_dev, data_offset, page_pos) {
+                                    Ok(page) => page,
+                                    Err(_) => {
+                                        valid = false;
+                                        break;
+                                    }
+                                };
+                            if crc32c_update(seed, &payload_page) != stored {
+                                valid = false;
+                                break;
+                            }
+                            payload_pages.push(Box::new(payload_page));
+                        }
+                        if !valid {
+                            break;
+                        }
+                        payload_sectors = payload_sectors
+                            .checked_add(size)
+                            .ok_or_else(|| Error::invalid("md: journal payload overflows"))?;
+                        if payload_sectors >= device_size {
+                            return Err(Error::invalid(
+                                "md: journal meta block payload exceeds the log",
+                            ));
+                        }
+                        if kind == R5LOG_PAYLOAD_DATA {
+                            ops.push(JournalOp::Data {
+                                location,
+                                page: payload_pages.pop().ok_or_else(|| {
+                                    Error::invalid("md: empty journal data payload")
+                                })?,
+                            });
+                        } else {
+                            ops.push(JournalOp::Parity {
+                                location,
+                                pages: payload_pages,
+                            });
+                        }
+                        offset += 16 + pages * 4;
+                    }
+                    R5LOG_PAYLOAD_FLUSH => {
+                        if offset + 8 > meta_size {
+                            valid = false;
+                            break;
+                        }
+                        let size = le_u32(&page[offset + 4..offset + 8]) as usize;
+                        if size == 0 || !size.is_multiple_of(8) || offset + 8 + size > meta_size {
+                            valid = false;
+                            break;
+                        }
+                        let mut stripes = Vec::with_capacity(size / 8);
+                        for index in 0..size / 8 {
+                            let at = offset + 8 + index * 8;
+                            stripes.push(le_u64(&page[at..at + 8]));
+                        }
+                        ops.push(JournalOp::Flush(stripes));
+                        offset += 8 + size;
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || offset != meta_size {
+                break;
+            }
+            for op in ops {
+                match op {
+                    JournalOp::Data { location, page } => {
+                        if location % JOURNAL_BLOCK_SECTORS != 0 {
+                            return Err(Error::invalid(
+                                "md: journal data location is not page aligned",
+                            ));
+                        }
+                        let array_sectors = self.size / SECTOR;
+                        if location
+                            .checked_add(JOURNAL_BLOCK_SECTORS)
+                            .is_none_or(|end| end > array_sectors)
+                        {
+                            return Err(Error::invalid(
+                                "md: journal data payload is outside the array",
+                            ));
+                        }
+                        let (dd_idx, _, _, member_sector) = self.raid56_map(&self.old, location)?;
+                        pending
+                            .entry(member_sector)
+                            .or_default()
+                            .insert(dd_idx, page);
+                    }
+                    JournalOp::Parity { location, pages } => {
+                        if location % JOURNAL_BLOCK_SECTORS != 0 {
+                            return Err(Error::invalid(
+                                "md: journal parity location is not page aligned",
+                            ));
+                        }
+                        let (pd_idx, qd_idx, _) =
+                            self.journal_stripe_layout(&self.old, location)?;
+                        let entry = pending.entry(location).or_default();
+                        entry.insert(pd_idx, pages[0].clone());
+                        if self.old.level == 6 {
+                            entry.insert(qd_idx, pages[1].clone());
+                        }
+                    }
+                    JournalOp::Flush(stripes) => {
+                        for stripe in stripes {
+                            pending.remove(&stripe);
+                        }
+                    }
+                }
+            }
+            scanned = true;
+            next_pos = journal_ring_add(pos, payload_sectors, device_size)?;
+            next_seq = seq.wrapping_add(1);
+            expected_seq = Some(next_seq);
+            pos = next_pos;
+        }
+        if !scanned || pending.is_empty() {
+            return Ok(());
+        }
+        self.complete_journal_parity(&mut pending)?;
+        if self.read_only {
+            self.journal_pages = Some(pending);
+            return Ok(());
+        }
+        for (member_sector, roles) in &pending {
+            for (role, page) in roles {
+                if self.has_member(*role) {
+                    let offset = self.member_offset(*role, *member_sector, false)?;
+                    let member = self
+                        .members
+                        .get(*role)
+                        .and_then(|member| member.as_ref())
+                        .ok_or_else(|| Error::invalid("md: journal member disappeared"))?;
+                    member.dev.write_at(offset, &page[..])?;
+                }
+            }
+        }
+        for member in self.members.iter().flatten() {
+            member.dev.flush()?;
+        }
+        let mut empty = [0u8; 4096];
+        empty[0..4].copy_from_slice(&R5LOG_MAGIC.to_le_bytes());
+        empty[8] = R5LOG_VERSION;
+        empty[12..16].copy_from_slice(&32u32.to_le_bytes());
+        let empty_seq = next_seq.wrapping_add(10_000);
+        empty[16..24].copy_from_slice(&empty_seq.to_le_bytes());
+        empty[24..32].copy_from_slice(&next_pos.to_le_bytes());
+        let crc = crc32c_update(seed, &empty);
+        empty[4..8].copy_from_slice(&crc.to_le_bytes());
+        let empty_offset = data_offset
+            .checked_add(next_pos)
+            .and_then(|sector| sector.checked_mul(SECTOR))
+            .ok_or_else(|| Error::invalid("md: journal tail offset overflows"))?;
+        if empty_offset
+            .checked_add(4096)
+            .is_none_or(|end| end > journal_dev.size())
+        {
+            return Err(Error::invalid(
+                "md: journal tail extends past the journal device",
+            ));
+        }
+        journal_dev.write_at(empty_offset, &empty)?;
+        journal_dev.flush()?;
+        for (dev, offset) in &self.superblocks {
+            let is_journal = Arc::ptr_eq(dev, &journal_dev) && *offset == sb.superblock_offset;
+            update_v1_superblock(&**dev, *offset, is_journal.then_some(next_pos))?;
+        }
+        self.journal_pages = None;
+        Ok(())
     }
 
     fn write_member(
