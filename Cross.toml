@@ -27,3 +27,11 @@ pre-build = [
     "cp -a /tmp/netbsd/usr/lib/libexecinfo.so* /usr/local/x86_64-unknown-netbsd/lib/",
     "rm -rf /tmp/netbsd",
 ]
+
+# illumos / Solaris targets are not mapped by cross 0.2.5; point at the
+# maintained images (current illumos and Solaris sysroots).
+[target.x86_64-unknown-illumos]
+image = "ghcr.io/cross-rs/x86_64-unknown-illumos:main"
+
+[target.x86_64-pc-solaris]
+image = "ghcr.io/cross-rs/x86_64-pc-solaris:main"

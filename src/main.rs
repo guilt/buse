@@ -40,11 +40,14 @@ COMMANDS:
           DragonFly -> vnode disk via vnconfig (/dev/vnN)
           NetBSD    -> vnode disk via vndconfig (/dev/vndNd)
           OpenBSD   -> vnode disk via vnconfig (/dev/vndNc)
+          illumos   -> lofi loopback device via lofiadm (/dev/lofi/N)
+          Solaris   -> same lofi frontend as illumos (/dev/lofi/N)
           Windows   -> VHD/VHDX via Virtual Disk API, or any backend via
                        iSCSI (--features iscsi; Administrator + MSiSCSI)
-        On macOS and the BSDs, attach takes a single raw/sparse image file;
-        serve other topologies with `buse nbd` (or `buse iscsi` with an
-        initiator). Linux supports any backend; Windows uses VHD/VHDX or iSCSI.
+        On macOS, the BSDs and illumos/Solaris, attach takes a single
+        raw/sparse image file; serve other topologies with `buse nbd` (or
+        `buse iscsi` with an initiator). Linux supports any backend; Windows
+        uses VHD/VHDX or iSCSI.
 
     detach <target>
         Detach a volume:
@@ -54,6 +57,8 @@ COMMANDS:
           DragonFly -> vnN or /dev/vnN
           NetBSD    -> vndN or /dev/vndNd
           OpenBSD   -> vndN or /dev/vndNc
+          illumos   -> /dev/lofi/N, lofiN or a unit number
+          Solaris   -> /dev/lofi/N, lofiN or a unit number
           Windows   -> .vhd/.vhdx path, backend spec, iSCSI target IQN, or
                        \\\\.\\PhysicalDriveN
 

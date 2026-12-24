@@ -12,6 +12,8 @@ pub mod bsd;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub mod solaris;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(all(target_os = "windows", feature = "iscsi"))]
@@ -23,6 +25,8 @@ pub mod windows_iscsi;
 /// * macOS     — attaches a raw image via DiskImages (`diskutil image attach`).
 /// * BSDs      — attaches a raw image as a vnode disk (`mdconfig` on FreeBSD,
 ///   `vnconfig` on DragonFly/OpenBSD, `vndconfig` on NetBSD).
+/// * illumos / Solaris — attaches a raw image as a lofi loopback device
+///   (`lofiadm`).
 /// * Windows   — attaches a VHD/VHDX via the Virtual Disk API (`virtdisk.dll`),
 ///   or any backend through a local iSCSI target when built with
 ///   `--features iscsi`.
@@ -46,6 +50,11 @@ pub fn attach(spec: &BackendSpec, read_only: bool, export: &str) -> Result<()> {
         let _ = export;
         bsd::attach(spec, read_only)
     }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        let _ = export;
+        solaris::attach(spec, read_only)
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = export;
@@ -58,7 +67,9 @@ pub fn attach(spec: &BackendSpec, read_only: bool, export: &str) -> Result<()> {
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "netbsd",
-        target_os = "openbsd"
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris"
     )))]
     {
         let _ = (spec, read_only, export);
@@ -87,6 +98,10 @@ pub fn detach(target: &str) -> Result<()> {
     {
         bsd::detach(target)
     }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        solaris::detach(target)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::detach(target)
@@ -98,7 +113,9 @@ pub fn detach(target: &str) -> Result<()> {
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "netbsd",
-        target_os = "openbsd"
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris"
     )))]
     {
         let _ = target;
@@ -127,6 +144,10 @@ pub fn list() -> Result<String> {
     {
         bsd::list()
     }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        solaris::list()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::list()
@@ -138,7 +159,9 @@ pub fn list() -> Result<String> {
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "netbsd",
-        target_os = "openbsd"
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris"
     )))]
     {
         Err(crate::Error::unsupported(
