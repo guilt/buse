@@ -428,8 +428,11 @@ pub struct DriverSpec {
     pub selector: Option<String>,
     /// Cipher name for `enc` (e.g. `aes-256-xts`).
     pub cipher: Option<String>,
-    /// Key specification for `enc`.
+    /// Key specification for `enc` (or the first passphrase for `luks`).
     pub key: Option<KeySpec>,
+    /// Additional passphrase specifications (`luks` active re-encryption with
+    /// different keyslot passwords).
+    pub extra_keys: Vec<KeySpec>,
     pub members: Vec<BackendSpec>,
 }
 
@@ -567,6 +570,12 @@ impl BackendSpec {
                     | DriverKind::BitLocker
                     | DriverKind::FileVault
                     | DriverKind::VeraCrypt => {
+                        if d.kind != DriverKind::Luks && !d.extra_keys.is_empty() {
+                            return Err(Error::invalid(format!(
+                                "{}: multiple key specifications are only supported for luks",
+                                d.kind.name()
+                            )));
+                        }
                         let key = zeroize::Zeroizing::new(
                             d.key
                                 .as_ref()
@@ -578,9 +587,18 @@ impl BackendSpec {
                                 })?
                                 .resolve()?,
                         );
+                        let mut extra_resolved = Vec::with_capacity(d.extra_keys.len());
+                        for extra in &d.extra_keys {
+                            extra_resolved.push(zeroize::Zeroizing::new(extra.resolve()?));
+                        }
+                        let mut keys: Vec<&[u8]> = Vec::with_capacity(1 + extra_resolved.len());
+                        keys.push(&key);
+                        for extra in &extra_resolved {
+                            keys.push(extra);
+                        }
                         let member = single_member(d.kind, members)?;
                         match d.kind {
-                            DriverKind::Luks => volumes::open_luks(member, &key, read_only)?,
+                            DriverKind::Luks => volumes::open_luks_multi(member, &keys, read_only)?,
                             DriverKind::BitLocker => {
                                 volumes::open_bitlocker(member, &key, read_only)?
                             }
@@ -765,7 +783,11 @@ impl fmt::Display for DriverSpec {
             }
             write!(f, ":")?;
             if let Some(key) = &self.key {
-                write!(f, "{}:", quote_always(&key.to_string()))?;
+                write!(f, "{}", quote_always(&key.to_string()))?;
+                for extra in &self.extra_keys {
+                    write!(f, "+{}", quote_always(&extra.to_string()))?;
+                }
+                write!(f, ":")?;
             }
             if let Some(member) = self.members.first() {
                 write!(f, "({member})")?;
@@ -1220,6 +1242,7 @@ impl<'a> SpecParser<'a> {
                 selector: None,
                 cipher: Some(cipher),
                 key: Some(key),
+                extra_keys: Vec::new(),
                 members: vec![member],
             }));
         }
@@ -1241,7 +1264,14 @@ impl<'a> SpecParser<'a> {
                 }
                 None
             };
-            let key = self.parse_key_spec(kind)?;
+            let mut keys = self.parse_key_specs(kind)?;
+            if kind != DriverKind::Luks && keys.len() != 1 {
+                return Err(Error::invalid(format!(
+                    "{}: multiple key specifications are only supported for luks",
+                    kind.name()
+                )));
+            }
+            let key = keys.remove(0);
             let member = self.parse_member(kind, depth)?;
             self.skip_ws();
             if matches!(self.peek(), Some(',')) {
@@ -1256,6 +1286,7 @@ impl<'a> SpecParser<'a> {
                 selector,
                 cipher: None,
                 key: Some(key),
+                extra_keys: keys,
                 members: vec![member],
             }));
         }
@@ -1272,6 +1303,7 @@ impl<'a> SpecParser<'a> {
                 selector: None,
                 cipher: None,
                 key: Some(key),
+                extra_keys: Vec::new(),
                 members: vec![member],
             }));
         }
@@ -1298,6 +1330,7 @@ impl<'a> SpecParser<'a> {
                 selector: Some(selector.to_string()),
                 cipher: None,
                 key: None,
+                extra_keys: Vec::new(),
                 members,
             }));
         }
@@ -1367,6 +1400,7 @@ impl<'a> SpecParser<'a> {
                 selector,
                 cipher: None,
                 key: None,
+                extra_keys: Vec::new(),
                 members,
             }));
         }
@@ -1403,28 +1437,40 @@ impl<'a> SpecParser<'a> {
             selector: None,
             cipher: None,
             key: None,
+            extra_keys: Vec::new(),
             members,
         }))
     }
 
-    /// Parse the key specification of a keyed driver (`enc`, `luks`,
+    /// Parse one or more key specifications of a keyed driver (`enc`, `luks`,
     /// `bitlocker`, `filevault`), terminated by the `:` that introduces its
-    /// single member. Quoted strings may contain any characters; unquoted
-    /// `scheme:payload` forms are accepted for the known schemes.
-    fn parse_key_spec(&mut self, kind: DriverKind) -> Result<KeySpec> {
+    /// single member. Multiple quoted specifications (`"k1"+"k2"`) supply
+    /// several passphrases for LUKS2 active re-encryption with different
+    /// keyslot passwords.
+    fn parse_key_specs(&mut self, kind: DriverKind) -> Result<Vec<KeySpec>> {
         self.skip_ws();
         let name = kind.name();
-        let text = match self.peek() {
-            None => return Err(Error::invalid(format!("{name}: missing key specification"))),
+        match self.peek() {
+            None => Err(Error::invalid(format!("{name}: missing key specification"))),
             Some('"') | Some('\'') => {
-                let s = self.parse_quoted()?;
-                self.skip_ws();
+                let mut specs = Vec::new();
+                loop {
+                    let text = self.parse_quoted()?;
+                    specs.push(KeySpec::parse(&text)?);
+                    self.skip_ws();
+                    if self.peek() == Some('+') {
+                        self.bump();
+                        self.skip_ws();
+                        continue;
+                    }
+                    break;
+                }
                 if self.bump() != Some(':') {
                     return Err(Error::invalid(format!(
                         "{name}: expected ':' after key specification"
                     )));
                 }
-                s
+                Ok(specs)
             }
             Some(_) => {
                 let start = self.pos;
@@ -1437,7 +1483,7 @@ impl<'a> SpecParser<'a> {
                     scheme.as_str(),
                     "hex" | "base64" | "b64" | "env" | "file" | "utf8" | "text"
                 );
-                if known_scheme {
+                let text = if known_scheme {
                     self.pos = first_colon + 1;
                     let payload_start = self.pos;
                     let payload_colon = self.find_colon().ok_or_else(|| {
@@ -1449,10 +1495,21 @@ impl<'a> SpecParser<'a> {
                 } else {
                     self.pos = first_colon + 1;
                     token.to_string()
-                }
+                };
+                Ok(vec![KeySpec::parse(&text)?])
             }
-        };
-        KeySpec::parse(&text)
+        }
+    }
+
+    fn parse_key_spec(&mut self, kind: DriverKind) -> Result<KeySpec> {
+        let mut specs = self.parse_key_specs(kind)?;
+        if specs.len() != 1 {
+            return Err(Error::invalid(format!(
+                "{}: multiple key specifications are only supported for luks",
+                kind.name()
+            )));
+        }
+        Ok(specs.remove(0))
     }
 
     fn parse_members(&mut self, kind: DriverKind, depth: usize) -> Result<Vec<BackendSpec>> {

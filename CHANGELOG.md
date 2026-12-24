@@ -7,6 +7,12 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- LUKS2 active re-encryption with different keyslot passwords: multi-passphrase
+  unlock (`luks:"utf8:old"+"utf8:new":(image)`, `open_luks_multi`,
+  `unlock_source_multi`/`unlock_target_multi`) accumulates keyslot keys across
+  passwords until every active segment is covered; single passphrases report
+  which segment needs another keyslot. Native-backed
+  `luks2-reencrypt-multikey-pw.img` fixture included.
 - Sun VTOC completeness: fix SPARC VTOC_8 sectors-per-cylinder to multiply
   `dkl_nhead` (offset 436) by `dkl_nsect` (offset 438) instead of reading
   `dkl_obs3`; parse and expose permission flags (`V_UNMNT`, `V_RONLY`) and

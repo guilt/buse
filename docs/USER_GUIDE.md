@@ -311,7 +311,7 @@ Rules:
 | `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs are read-only |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes |
-| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
+| `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase(s) in key spec (multiple quoted specs joined by `+` for active re-encryption segments with different keyslots); AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden, system-encrypted or hidden-system VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system and hidden-system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system, hidden-system and partially encrypted volumes are writable; `truecrypt` alias |
@@ -551,10 +551,15 @@ Notes:
   SM4, Kuznyechik and Cast6. LUKS2 metadata from an online re-encryption
   (`online-reencrypt*` requirements) accepts backup segments; active
   in-progress hotzone/multi-key segments are concatenated with each segment's
-  own key, cipher, IV tweak and sector size. One passphrase must unlock the
-  keyslots for every active segment (for example `--keep-key` re-encryption or
-  keyslots sharing a passphrase); otherwise opening reports which additional
-  segment key is needed.
+  own key, cipher, IV tweak and sector size. Supply several quoted passphrases
+  joined by `+` when active segments use different keyslots/passphrases:
+  `buse info 'luks:"utf8:old"+"utf8:new":(file:disk.img)'`. A single passphrase
+  that cannot cover every active segment reports which segment needs another
+  keyslot; LUKS-only multi-key syntax is rejected for other volume types.
+  Non-`none` LUKS2 `journal_encryption`/`journal_integrity` metadata is
+  rejected: cryptsetup validates and emits only `none` for LUKS2 (dm-integrity
+  journal encryption is a separate integritysetup test option, not bound by
+  LUKS2 metadata).
 - `corestorage` is accepted as an alias for `filevault`; `truecrypt` is an
   alias for `veracrypt`.
 - FileVault 2 is supported through its CoreStorage outer container (the HFS+

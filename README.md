@@ -137,7 +137,7 @@ command and option.
 | `cache[@SIZE]:<member>` | Bounded LRU read cache (write-through; default `16M`) |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; write-intent journal replay; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
-| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata) |
+| `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`) |

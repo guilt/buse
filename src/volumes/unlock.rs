@@ -188,13 +188,27 @@ pub(crate) fn open_luks(
     key: &[u8],
     read_only: bool,
 ) -> Result<Arc<dyn BlockDevice>> {
-    let password = secret_utf8("luks", key)?;
+    open_luks_multi(member, std::slice::from_ref(&key), read_only)
+}
+
+pub(crate) fn open_luks_multi(
+    member: Arc<dyn BlockDevice>,
+    keys: &[&[u8]],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    let mut passwords = Vec::with_capacity(keys.len());
+    for key in keys {
+        passwords.push(secret_utf8("luks", key)?);
+    }
+    if passwords.is_empty() {
+        return Err(Error::invalid("luks: at least one key is required"));
+    }
     let io = Arc::new(DeviceIo::new(member.clone()));
     let writable = !read_only && !member.read_only();
     if writable {
         let target: Arc<dyn BlockTarget> = io.clone();
         let volume = atlas_luks::luks::open_writable(target).map_err(|e| map_atlas("luks", e))?;
-        match volume.unlock_target(password) {
+        match volume.unlock_target_multi(&passwords) {
             Ok(payload) => return Ok(Arc::new(AtlasVolume::writable(payload, "luks"))),
             Err(e) if is_read_only(&e) => {}
             Err(e) => return Err(map_atlas("luks", e)),
@@ -203,7 +217,7 @@ pub(crate) fn open_luks(
     let source: Arc<dyn BlockSource> = io;
     let volume = atlas_luks::luks::open(source).map_err(|e| map_atlas("luks", e))?;
     let payload = volume
-        .unlock_source(password)
+        .unlock_source_multi(&passwords)
         .map_err(|e| map_atlas("luks", e))?;
     Ok(Arc::new(AtlasVolume::read_only(payload, "luks")))
 }

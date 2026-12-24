@@ -217,6 +217,17 @@ pub fn open_luks(
     unlock::open_luks(dev, key, read_only)
 }
 
+/// Unlock a LUKS1/LUKS2 volume with several UTF-8 passphrases, for active
+/// LUKS2 re-encryption segments whose keyslots use different passphrases.
+#[cfg(feature = "crypto")]
+pub fn open_luks_multi(
+    dev: Arc<dyn BlockDevice>,
+    keys: &[&[u8]],
+    read_only: bool,
+) -> Result<Arc<dyn BlockDevice>> {
+    unlock::open_luks_multi(dev, keys, read_only)
+}
+
 /// Unlock a BitLocker volume using a password or 48-digit recovery password.
 #[cfg(feature = "crypto")]
 pub fn open_bitlocker(

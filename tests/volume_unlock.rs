@@ -1121,3 +1121,75 @@ fn veracrypt_hidden_system_volume_read_write() {
     reopened.read_at(1234, &mut again).unwrap();
     assert_eq!(again, patch);
 }
+
+#[test]
+fn luks2_reencryption_multikey_distinct_passwords() {
+    let pat = integrity_pattern();
+    let size = 2 * 1024 * 1024u64;
+    let name = "luks2-reencrypt-multikey-pw.img";
+    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+
+    // Each single passphrase opens only one active segment.
+    for password in ["luks-TEST", "other-TEST"] {
+        let err = BackendSpec::parse(&fixture_spec("luks", &format!("utf8:{password}"), name))
+            .unwrap()
+            .open(true)
+            .err()
+            .expect("single password cannot cover both active segments");
+        assert!(
+            err.to_string()
+                .contains("needs a keyslot unlocked by a different password"),
+            "unexpected error for {password}: {err}"
+        );
+    }
+
+    let spec = format!(
+        "luks:\"utf8:luks-TEST\"+\"utf8:other-TEST\":(file:{})",
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .display()
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert!(parsed
+        .to_string()
+        .contains("\"utf8:luks-TEST\"+\"utf8:other-TEST\""));
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), size);
+    let mut start = vec![0u8; pat.len()];
+    ro.read_at(0, &mut start).unwrap();
+    assert_eq!(start, pat);
+    let mut end = vec![0u8; pat.len()];
+    ro.read_at(size - 65536, &mut end).unwrap();
+    assert_eq!(end, inverted);
+
+    // Writable multi-key unlock crosses both active segments and persists.
+    let member = fixture(name);
+    let rw = buse::volumes::open_luks_multi(
+        member.clone(),
+        &[b"luks-TEST".as_slice(), b"other-TEST".as_slice()],
+        false,
+    )
+    .unwrap();
+    let boundary = size / 2;
+    let patch = pattern(0x6c33, 300);
+    rw.write_at(boundary - 150, &patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(boundary - 150, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_luks_multi(
+        member,
+        &[b"luks-TEST".as_slice(), b"other-TEST".as_slice()],
+        true,
+    )
+    .unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(boundary - 150, &mut again).unwrap();
+    assert_eq!(again, patch);
+
+    // Multiple key specs are LUKS-only and quoted `+` is required.
+    assert!(BackendSpec::parse("bitlocker:\"utf8:atlas-test\"+\"utf8:other\":(mem:64K)").is_err());
+    assert!(BackendSpec::parse("luks:\"utf8:one\"+\"utf8:two\":(mem:64K)").is_ok());
+    assert!(BackendSpec::parse("luks:\"utf8:one\"+:(mem:64K)").is_err());
+}

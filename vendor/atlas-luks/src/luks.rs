@@ -234,14 +234,26 @@ impl Luks {
     /// and every key made on the way are wiped before this returns, except
     /// the volume key inside the returned source.
     pub fn unlock_source(&self, password: &str) -> Result<Arc<dyn BlockSource>> {
-        let password = Zeroizing::new(password.as_bytes().to_vec());
+        self.unlock_source_multi(&[password])
+    }
+
+    /// Like [`Luks::unlock_source`], but tries several passwords and collects
+    /// every keyslot any of them opens. Active LUKS2 online-re-encryption
+    /// segments whose keyslots use different passphrases are unlocked when
+    /// together the passwords cover all active segments.
+    pub fn unlock_source_multi(&self, passwords: &[&str]) -> Result<Arc<dyn BlockSource>> {
+        let secrets: Vec<Zeroizing<Vec<u8>>> = passwords
+            .iter()
+            .map(|password| Zeroizing::new(password.as_bytes().to_vec()))
+            .collect();
+        let secrets: Vec<&[u8]> = secrets.iter().map(|secret| secret.as_slice()).collect();
         let mut budget = Budget {
             pbkdf2_left: self.limits.pbkdf2_total,
             argon2_left: self.limits.argon2_total,
         };
         let mut pieces = match &self.header {
-            Header::V1(h) => vec![self.unlock_v1(h, &password, &mut budget)?],
-            Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
+            Header::V1(h) => vec![self.unlock_v1_multi(h, &secrets, &mut budget)?],
+            Header::V2(h) => self.unlock_v2_multi(h, &secrets, &mut budget)?,
         };
         if pieces.len() == 1 {
             Ok(Arc::new(pieces.pop().expect("checked length")))
@@ -353,6 +365,12 @@ impl Luks {
     /// `Error::WrongPassword` as [`Luks::unlock_source`] does. Nothing is
     /// written by the unlock.
     pub fn unlock_target(&self, password: &str) -> Result<Arc<dyn BlockTarget>> {
+        self.unlock_target_multi(&[password])
+    }
+
+    /// Like [`Luks::unlock_target`], but accepts several passwords covering
+    /// keyslots for different active re-encryption segments.
+    pub fn unlock_target_multi(&self, passwords: &[&str]) -> Result<Arc<dyn BlockTarget>> {
         let Some(target) = &self.target else {
             return Err(Error::ReadOnly {
                 reason: "this encrypted volume was opened for reading only".into(),
@@ -363,14 +381,18 @@ impl Luks {
                 reason: reason.into(),
             });
         }
-        let password = Zeroizing::new(password.as_bytes().to_vec());
+        let secrets: Vec<Zeroizing<Vec<u8>>> = passwords
+            .iter()
+            .map(|password| Zeroizing::new(password.as_bytes().to_vec()))
+            .collect();
+        let secrets: Vec<&[u8]> = secrets.iter().map(|secret| secret.as_slice()).collect();
         let mut budget = Budget {
             pbkdf2_left: self.limits.pbkdf2_total,
             argon2_left: self.limits.argon2_total,
         };
         let pieces = match &self.header {
-            Header::V1(h) => vec![self.unlock_v1(h, &password, &mut budget)?],
-            Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
+            Header::V1(h) => vec![self.unlock_v1_multi(h, &secrets, &mut budget)?],
+            Header::V2(h) => self.unlock_v2_multi(h, &secrets, &mut budget)?,
         };
         let mut writable = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -383,21 +405,28 @@ impl Luks {
         }
     }
 
-    fn unlock_v1(&self, h: &V1, password: &[u8], budget: &mut Budget) -> Result<Decrypted> {
+    fn unlock_v1_multi(
+        &self,
+        h: &V1,
+        passwords: &[&[u8]],
+        budget: &mut Budget,
+    ) -> Result<Decrypted> {
         let mut outcome = Outcome::default();
-        for slot in &h.slots {
-            let attempt = self.try_v1_slot(h, slot, password, budget);
-            if let Some(master) = outcome.record(attempt)? {
-                let cipher = SectorCipher::parse(&h.cipher, &master)?;
-                return Decrypted::new(
-                    Arc::clone(&self.source),
-                    cipher,
-                    h.payload_start,
-                    h.payload_len,
-                    512,
-                    0,
-                    1,
-                );
+        for password in passwords {
+            for slot in &h.slots {
+                let attempt = self.try_v1_slot(h, slot, password, budget);
+                if let Some(master) = outcome.record(attempt)? {
+                    let cipher = SectorCipher::parse(&h.cipher, &master)?;
+                    return Decrypted::new(
+                        Arc::clone(&self.source),
+                        cipher,
+                        h.payload_start,
+                        h.payload_len,
+                        512,
+                        0,
+                        1,
+                    );
+                }
             }
         }
         Err(outcome.finish())
@@ -438,7 +467,12 @@ impl Luks {
         Ok(ct_eq(&check, &h.mk_digest).then_some(master))
     }
 
-    fn unlock_v2(&self, h: &V2, password: &[u8], budget: &mut Budget) -> Result<Vec<Decrypted>> {
+    fn unlock_v2_multi(
+        &self,
+        h: &V2,
+        passwords: &[&[u8]],
+        budget: &mut Budget,
+    ) -> Result<Vec<Decrypted>> {
         let mut outcome = Outcome::default();
         let mut digest_keys: Vec<Option<Zeroizing<Vec<u8>>>> = vec![None; h.digests.len()];
         let mut opened_any = false;
@@ -450,16 +484,21 @@ impl Luks {
                 })
             })
         };
-        for slot in &h.slots {
+        for password in passwords {
+            for slot in &h.slots {
+                if covered(&digest_keys) {
+                    break;
+                }
+                let attempt = self.try_v2_slot(h, slot, password, budget);
+                if let Some(key) = outcome.record(attempt)? {
+                    opened_any = true;
+                    if let Some(slot_key) = digest_keys.get_mut(slot.digest) {
+                        *slot_key = Some(key);
+                    }
+                }
+            }
             if covered(&digest_keys) {
                 break;
-            }
-            let attempt = self.try_v2_slot(h, slot, password, budget);
-            if let Some(key) = outcome.record(attempt)? {
-                opened_any = true;
-                if let Some(slot_key) = digest_keys.get_mut(slot.digest) {
-                    *slot_key = Some(key);
-                }
             }
         }
         if !opened_any {
