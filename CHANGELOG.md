@@ -45,10 +45,11 @@ All notable changes to `buse` are documented here. The format follows
   copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures are
   covered. Thin and snapshot LVs are read-only.
 - LUKS2 authenticated encryption (dm-integrity): `hmac(sha1|sha256|sha512)`
-  detached tags and `aead` AES-GCM with per-sector random IVs, including tag
-  verification on reads, tag regeneration on writes, and the dm-integrity
-  superblock/journal/tag/data area layout. Native `hmac-sha256` and
-  `aes-gcm-random` fixtures included.
+  detached tags, `cmac(aes)` detached AES-CMAC tags (RFC 4493) and `aead`
+  AES-GCM with per-sector random IVs, including tag verification on reads,
+  tag regeneration on writes, and the dm-integrity
+  superblock/journal/tag/data area layout. Native `hmac-sha256`,
+  `aes-gcm-random` and `cmac(aes)` fixtures included.
 - LUKS2 online re-encryption metadata: accepts `online-reencrypt*`
   requirements, ignores backup segments, selects only keyslots bound to the
   active segment, and continues to open volumes after completed re-encryption.

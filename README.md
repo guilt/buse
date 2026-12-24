@@ -132,7 +132,7 @@ command and option.
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
-| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD, re-encryption metadata) |
+| `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC, re-encryption metadata) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`) |

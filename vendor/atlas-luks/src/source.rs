@@ -522,6 +522,9 @@ pub enum IntegrityAuth {
     /// dm-crypt authenc(hmac(hash), ...): a detached HMAC over the AAD and
     /// ciphertext, with the MAC key at the end of the LUKS2 volume key.
     Hmac(Hash),
+    /// dm-crypt authenc(cmac(aes), ...): a detached AES-CMAC over the AAD and
+    /// ciphertext, with a 16-byte MAC key at the end of the LUKS2 volume key.
+    CmacAes,
 }
 
 impl IntegrityAuth {
@@ -532,6 +535,7 @@ impl IntegrityAuth {
             "hmac(sha1)" => Ok(Self::Hmac(Hash::Sha1)),
             "hmac(sha256)" => Ok(Self::Hmac(Hash::Sha256)),
             "hmac(sha512)" => Ok(Self::Hmac(Hash::Sha512)),
+            "cmac(aes)" => Ok(Self::CmacAes),
             other => Err(Error::unsupported(format!(
                 "LUKS2 integrity type {}",
                 clip(other)
@@ -544,6 +548,7 @@ impl IntegrityAuth {
         match self {
             Self::Aead => 16 + 12,
             Self::Hmac(hash) => hash.output_len(),
+            Self::CmacAes => 16,
         }
     }
 }
@@ -564,6 +569,12 @@ pub enum PayloadCipher {
         key: AesKey,
         tag_len: usize,
         iv_len: usize,
+    },
+    /// Detached AES-CMAC over `AAD || IV || ciphertext`.
+    Cmac {
+        base: SectorCipher,
+        key: AesKey,
+        tag_len: usize,
     },
 }
 
@@ -604,6 +615,23 @@ impl PayloadCipher {
                     tag_len: mac_len,
                 })
             }
+            Some(IntegrityAuth::CmacAes) => {
+                let mac_len = 16;
+                if key.len() <= mac_len {
+                    return Err(Error::unsupported(
+                        "LUKS2 authenticated encryption key is too short",
+                    ));
+                }
+                let (enc_key, mac_key) = key.split_at(key.len() - mac_len);
+                let base = SectorCipher::parse(spec, enc_key)?;
+                let key = AesKey::new(mac_key)
+                    .ok_or_else(|| Error::unsupported("LUKS2 AES-CMAC key size"))?;
+                Ok(Self::Cmac {
+                    base,
+                    key,
+                    tag_len: mac_len,
+                })
+            }
         }
     }
 
@@ -615,6 +643,7 @@ impl PayloadCipher {
             Self::Gcm {
                 tag_len, iv_len, ..
             } => tag_len + iv_len,
+            Self::Cmac { tag_len, .. } => *tag_len,
         }
     }
 
@@ -669,6 +698,20 @@ impl PayloadCipher {
                 aad[..8].copy_from_slice(&aad_sector.to_le_bytes());
                 aad[8..].copy_from_slice(&nonce);
                 gcm_open(key, &nonce, &aad, data, &expected)?;
+                Ok(())
+            }
+            Self::Cmac { base, key, tag_len } => {
+                if tag.len() < *tag_len {
+                    return Err(tag_mismatch());
+                }
+                let aad = aad_sector.to_le_bytes();
+                let iv = tweak_of(iv_number);
+                let mut computed = [0u8; 64];
+                cmac_aes_into(key, &[&aad, &iv, data], &mut computed);
+                if !kdf::ct_eq(&computed[..*tag_len], &tag[..*tag_len]) {
+                    return Err(tag_mismatch());
+                }
+                base.decrypt_sector(iv_number, data);
                 Ok(())
             }
         }
@@ -732,6 +775,21 @@ impl PayloadCipher {
                 }
                 Ok(())
             }
+            Self::Cmac { base, key, tag_len } => {
+                if tag.len() < *tag_len {
+                    return Err(tag_mismatch());
+                }
+                base.encrypt_sector(iv_number, data);
+                let aad = aad_sector.to_le_bytes();
+                let iv = tweak_of(iv_number);
+                let mut computed = [0u8; 64];
+                cmac_aes_into(key, &[&aad, &iv, data], &mut computed);
+                tag[..*tag_len].copy_from_slice(&computed[..*tag_len]);
+                if tag.len() > *tag_len {
+                    tag[*tag_len..].fill(0);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -745,6 +803,87 @@ impl PayloadCipher {
         if let Self::Plain(cipher) = self {
             cipher.encrypt_sector(number, data);
         }
+    }
+}
+
+/// AES-CMAC (RFC 4493) of the concatenation of `parts`.
+fn cmac_aes_into(key: &AesKey, parts: &[&[u8]], out: &mut [u8]) {
+    fn double(block: &mut [u8; 16]) {
+        let carry = block[0] & 0x80 != 0;
+        for i in 0..15 {
+            block[i] = (block[i] << 1) | (block[i + 1] >> 7);
+        }
+        block[15] <<= 1;
+        if carry {
+            block[15] ^= 0x87;
+        }
+    }
+    fn xor(dst: &mut [u8; 16], src: &[u8; 16]) {
+        for (a, b) in dst.iter_mut().zip(src) {
+            *a ^= *b;
+        }
+    }
+    struct Cursor<'a> {
+        parts: &'a [&'a [u8]],
+        part: usize,
+        offset: usize,
+    }
+    impl Cursor<'_> {
+        fn read(&mut self, mut dst: &mut [u8]) {
+            while !dst.is_empty() {
+                let Some(part) = self.parts.get(self.part) else {
+                    break;
+                };
+                let available = &part[self.offset..];
+                if available.is_empty() {
+                    self.part += 1;
+                    self.offset = 0;
+                    continue;
+                }
+                let take = available.len().min(dst.len());
+                dst[..take].copy_from_slice(&available[..take]);
+                self.offset += take;
+                dst = &mut dst[take..];
+            }
+        }
+    }
+
+    let total = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut subkey1 = [0u8; 16];
+    key.encrypt(&mut subkey1);
+    double(&mut subkey1);
+    let mut subkey2 = subkey1;
+    double(&mut subkey2);
+
+    let blocks = if total == 0 { 1 } else { total.div_ceil(16) };
+    let complete = total != 0 && total % 16 == 0;
+    let mut cursor = Cursor {
+        parts,
+        part: 0,
+        offset: 0,
+    };
+    let mut state = [0u8; 16];
+    for index in 0..blocks {
+        let mut block = [0u8; 16];
+        if index + 1 == blocks {
+            if complete {
+                cursor.read(&mut block);
+                xor(&mut block, &subkey1);
+            } else {
+                let remainder = total - index * 16;
+                cursor.read(&mut block[..remainder]);
+                block[remainder] = 0x80;
+                xor(&mut block, &subkey2);
+            }
+        } else {
+            cursor.read(&mut block);
+        }
+        xor(&mut block, &state);
+        key.encrypt(&mut block);
+        state = block;
+    }
+    if out.len() >= 16 {
+        out[..16].copy_from_slice(&state);
     }
 }
 
@@ -1341,5 +1480,43 @@ mod diffuser_tests {
         let mut enc = expected_dec;
         diffuser_encrypt(&mut enc);
         assert_eq!(enc, data, "encrypt must invert decrypt");
+    }
+}
+
+#[cfg(test)]
+mod cmac_tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn aes_cmac_matches_rfc_4493_vectors() {
+        let key = AesKey::new(&[
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ])
+        .unwrap();
+        let cases: &[(&[u8], &str)] = &[
+            (&[], "bb1d6929e95937287fa37d129b756746"),
+            (
+                b"\x6b\xc1\xbe\xe2\x2e\x40\x9f\x96\xe9\x3d\x7e\x11\x73\x93\x17\x2a",
+                "070a16b46b4d4144f79bdd9dd04a287c",
+            ),
+            (
+                b"\x6b\xc1\xbe\xe2\x2e\x40\x9f\x96\xe9\x3d\x7e\x11\x73\x93\x17\x2a\xae\x2d\x8a\x57\x1e\x03\xac\x9c\x9e\xb7\x6f\xac\x45\xaf\x8e\x51\x30\xc8\x1c\x46\xa3\x5c\xe4\x11",
+                "dfa66747de9ae63030ca32611497c827",
+            ),
+            (
+                b"\x6b\xc1\xbe\xe2\x2e\x40\x9f\x96\xe9\x3d\x7e\x11\x73\x93\x17\x2a\xae\x2d\x8a\x57\x1e\x03\xac\x9c\x9e\xb7\x6f\xac\x45\xaf\x8e\x51\x30\xc8\x1c\x46\xa3\x5c\xe4\x11\xe5\xfb\xc1\x19\x1a\x0a\x52\xef\xf6\x9f\x24\x45\xdf\x4f\x9b\x17\xad\x2b\x41\x7b\xe6\x6c\x37\x10",
+                "51f0bebf7e3b9d92fc49741779363cfe",
+            ),
+        ];
+        for (message, expected) in cases {
+            let mut out = [0u8; 64];
+            cmac_aes_into(&key, &[message], &mut out);
+            assert_eq!(&hex(&out[..16]), expected, "len {}", message.len());
+        }
     }
 }
