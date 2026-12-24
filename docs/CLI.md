@@ -27,7 +27,9 @@ COMMANDS:
         Print size and block size of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
-        Serve a backend over NBD (default listen: 127.0.0.1:10809).
+        [--tls-cert PEM --tls-key PEM]
+        Serve a backend over NBD (default listen: 127.0.0.1:10809);
+        --tls-cert/--tls-key require the tls feature and require TLS clients.
 
     iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
         Serve a backend over iSCSI (iscsi feature; default listen:
@@ -62,6 +64,9 @@ BACKENDS:
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
     nbd://host[:port]/export
                     NBD client backend (default port 10809)
+    nbds://host[:port]/export[?ca=PEM&name=NAME]
+                    TLS NBD client backend (tls feature; verifies the server
+                    against system roots or the percent-encoded ca PEM file)
 
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
@@ -78,7 +83,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
-                                        active reshape; clustered/journal metadata)
+                                        active reshape; journal replay;
+                                        clustered metadata)
     luks:"<key-spec>":(<image>)         unlock LUKS1/LUKS2 (crypto feature;
                                         XTS/CBC ciphers, dm-integrity HMAC/AEAD,
                                         re-encryption metadata)

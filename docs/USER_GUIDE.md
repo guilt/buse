@@ -152,6 +152,7 @@ read-only, so `read_only: true` is expected.
 
 ```text
 buse nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
+          [--tls-cert PEM --tls-key PEM]
 ```
 
 Serves any backend over NBD.
@@ -162,6 +163,7 @@ Serves any backend over NBD.
 | `--unix PATH` | — | Listen on a Unix domain socket instead of TCP (Unix only). |
 | `--export NAME` | `buse` | NBD export name. |
 | `--read-only`, `--readonly` | off | Reject writes and advertise the export read-only. |
+| `--tls-cert PEM`, `--tls-key PEM` | — | Require NBD TLS (`NBD_OPT_STARTTLS`) with the given PEM certificate chain and private key; requires the `tls` feature. Plaintext export negotiation is rejected with `NBD_REP_ERR_TLS_REQD`/connection close. |
 
 ### `iscsi`
 
@@ -289,6 +291,7 @@ Rules:
 | `file:<path>` / bare path | Raw image file | — |
 | `mem:<size>` | In-memory RAM disk | e.g. `mem:64M` |
 | `nbd://host[:port]/export` | Synchronous NBD client (default port 10809) | e.g. `nbd://127.0.0.1:10809/buse` |
+| `nbds://host[:port]/export[?ca=PEM&name=NAME]` | TLS NBD client (`tls` feature) | Sends `NBD_OPT_STARTTLS`, verifies the server certificate/hostname against system roots or the percent-encoded `ca` PEM bundle; `name` overrides the verified hostname |
 | `raid0[@CHUNK]:m,m,...` | Striping | Default chunk `64K`, minimum 512, power of two |
 | `raid1:m,m,...` | N-way mirror | Degraded reads allowed |
 | `raid4[@CHUNK]:m,m,m,...` | Dedicated XOR parity | Read-modify-write for partial writes |
@@ -716,6 +719,25 @@ Apple Virtualization.framework guest storage via
 `VZNetworkBlockDeviceStorageDeviceAttachment` (`nbd://127.0.0.1:10809/array`
 with matching export name, macOS 14+). Apple's attachment is a guest-VM block
 device only; it does not create a host `/dev/diskN`.
+
+With the optional `tls` feature, serve NBD over TLS using
+`buse nbd <backend> --tls-cert server.pem --tls-key server.key` (clients must
+negotiate `NBD_OPT_STARTTLS` before choosing an export). The client side is
+available as the `nbds://` backend:
+
+```sh
+# TLS server (requires the tls feature; plaintext clients are rejected)
+buse nbd mem:64M --listen 127.0.0.1:10809 --export data \
+  --tls-cert server.pem --tls-key server.key
+
+# TLS client backend; ca= is optional when using system roots
+buse info 'nbds://127.0.0.1:10809/data?ca=ca.pem&name=localhost'
+buse nbd 'nbds://127.0.0.1:10809/data?ca=ca.pem' --export mirror
+```
+
+The `ca` query value is a percent-encoded PEM CA bundle; `name` overrides the
+hostname used for certificate verification (default: URL host). TLS support is
+compiled only with `--features tls`; the default core remains dependency-free.
 
 ### iSCSI
 

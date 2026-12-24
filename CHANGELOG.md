@@ -7,6 +7,14 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Optional NBD TLS (`tls` feature): fixed-newstyle NBD servers can require
+  `NBD_OPT_STARTTLS` and present a PEM certificate chain/key (`buse nbd
+  --tls-cert --tls-key`, `NbdServer::with_tls`), rejecting plaintext export
+  negotiation. The synchronous client and `nbds://host[:port]/export` backend
+  (`ca=PEM`, `name=SERVER_NAME`) negotiate STARTTLS and verify the server
+  certificate/hostname via rustls against system roots or a supplied CA. Test
+  certificates/fixtures and CLI/client/server tests included; the default
+  core remains dependency-free.
 - md RAID-4/5/6 write-intent journal replay: validates ring-log metadata and
   DATA/PARITY/FLUSH payload pages with seeded CRC32C, applies payloads in
   order, recomputes parity for data-only stripes, exposes pending pages through

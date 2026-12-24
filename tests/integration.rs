@@ -280,6 +280,28 @@ fn backend_spec_and_sizes() {
             .to_string(),
         "nbd://[::1]:10810/disk"
     );
+    let nbds = BackendSpec::parse("nbds://host/export?ca=%2Fetc%2Fca.pem&name=localhost").unwrap();
+    assert_eq!(
+        nbds.to_string(),
+        "nbds://host:10809/export?ca=/etc/ca.pem&name=localhost"
+    );
+    match &nbds {
+        BackendSpec::Nbds {
+            host,
+            port,
+            export,
+            ca,
+            server_name,
+        } => {
+            assert_eq!(host, "host");
+            assert_eq!(*port, 10809);
+            assert_eq!(export, "export");
+            assert_eq!(ca.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
+            assert_eq!(server_name.as_deref(), Some("localhost"));
+        }
+        other => panic!("expected TLS NBD backend, got {other:?}"),
+    }
+    assert_eq!(BackendSpec::parse(&nbds.to_string()).unwrap(), nbds);
     for bad in [
         "nbd://host",
         "nbd://host/",
@@ -287,6 +309,12 @@ fn backend_spec_and_sizes() {
         "nbd://host:0/export",
         "nbd://host:notaport/export",
         "nbd://[::1/export",
+        "nbd://host/export?ca=/tmp/ca.pem",
+        "nbds://host/export?ca=",
+        "nbds://host/export?name=",
+        "nbds://host/export?bogus=1",
+        "nbds://host/export?ca=%ZZ",
+        "nbds://host/export?ca=/a&ca=/b",
     ] {
         assert!(BackendSpec::parse(bad).is_err(), "{bad} should fail");
     }
@@ -441,10 +469,10 @@ fn cli_help_version_create_make_vhd_and_info() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "iscsi")]
+#[cfg(any(feature = "iscsi", feature = "tls"))]
 struct ChildGuard(std::process::Child);
 
-#[cfg(feature = "iscsi")]
+#[cfg(any(feature = "iscsi", feature = "tls"))]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -659,4 +687,162 @@ fn cache_backend_read_write_and_spec() {
     assert!(ro.read_only());
     assert!(ro.write_at(0, b"x").is_err());
     assert!(BackendSpec::parse("cache@1K:").is_err());
+}
+
+#[cfg(feature = "tls")]
+fn tls_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tls")
+        .join(name)
+}
+
+#[cfg(feature = "tls")]
+fn spawn_tls_server(device: Arc<dyn BlockDevice>, read_only: bool) -> String {
+    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = NbdServer::new(device, "buse", read_only)
+        .with_tls(tls_fixture("server.pem"), tls_fixture("server.key"))
+        .unwrap();
+    thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    addr
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn nbd_tls_starttls_roundtrip_and_policy() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let addr = spawn_tls_server(dev, false);
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let ca = tls_fixture("ca.pem");
+
+    let client = NbdClient::connect_tls(
+        host,
+        port.parse().unwrap(),
+        "buse",
+        false,
+        Some(&ca),
+        Some("localhost"),
+    )
+    .unwrap();
+    assert_eq!(client.size(), 64 * 1024);
+    assert!(!client.read_only());
+    client.write_at(4096, b"nbd tls").unwrap();
+    let mut buf = [0u8; 7];
+    client.read_at(4096, &mut buf).unwrap();
+    assert_eq!(&buf, b"nbd tls");
+    client.flush().unwrap();
+    client.discard(4096, 512).unwrap();
+    let mut zeroed = [0xFFu8; 4];
+    client.read_at(4096, &mut zeroed).unwrap();
+    assert_eq!(&zeroed, &[0u8; 4]);
+
+    // BackendSpec routes `nbds://` through the TLS client and canonicalizes
+    // its CA/name query options.
+    let spec_text = format!("nbds://{addr}/buse?ca={}&name=localhost", ca.display());
+    let spec = BackendSpec::parse(&spec_text).unwrap();
+    assert_eq!(BackendSpec::parse(&spec.to_string()).unwrap(), spec);
+    let opened = spec.open(false).unwrap();
+    opened.write_at(0, b"via spec").unwrap();
+    let mut buf = [0u8; 8];
+    opened.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"via spec");
+
+    let ro = NbdClient::connect_tls(
+        host,
+        port.parse().unwrap(),
+        "buse",
+        true,
+        Some(&ca),
+        Some("localhost"),
+    )
+    .unwrap();
+    assert!(ro.read_only());
+    assert!(ro.write_at(0, b"x").is_err());
+
+    // TLS-required server rejects plaintext export negotiation.
+    assert!(NbdClient::connect(host, port.parse().unwrap(), "buse", false).is_err());
+    // Certificate hostname verification fails for an unexpected name.
+    assert!(NbdClient::connect_tls(
+        host,
+        port.parse().unwrap(),
+        "buse",
+        false,
+        Some(&ca),
+        Some("wrong.invalid")
+    )
+    .is_err());
+
+    // TLS client reports an unsupported STARTTLS reply from a plaintext server.
+    let plain: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(4096, false).unwrap());
+    let plain_addr = spawn_server(plain, false);
+    let (plain_host, plain_port) = plain_addr.rsplit_once(':').unwrap();
+    assert!(NbdClient::connect_tls(
+        plain_host,
+        plain_port.parse().unwrap(),
+        "buse",
+        false,
+        Some(&ca),
+        Some("localhost")
+    )
+    .is_err());
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn cli_nbd_tls_serves_backend() {
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let cert = tls_fixture("server.pem");
+    let key = tls_fixture("server.key");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args([
+            "nbd",
+            "mem:64K",
+            "--listen",
+            &addr,
+            "--export",
+            "buse",
+            "--tls-cert",
+            cert.to_str().unwrap(),
+            "--tls-key",
+            key.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(child);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if TcpStream::connect(&addr).is_ok() {
+            break;
+        }
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            panic!("buse nbd tls exited early ({status})");
+        }
+        assert!(Instant::now() < deadline, "buse nbd tls did not listen");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let ca = tls_fixture("ca.pem");
+    let client = NbdClient::connect_tls(
+        host,
+        port.parse().unwrap(),
+        "buse",
+        false,
+        Some(&ca),
+        Some("localhost"),
+    )
+    .unwrap();
+    client.write_at(0, b"cli tls").unwrap();
+    let mut buf = [0u8; 7];
+    client.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"cli tls");
 }

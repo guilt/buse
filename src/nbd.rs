@@ -38,6 +38,7 @@ const NBD_FLAG_SEND_TRIM: u16 = 1 << 5;
 const NBD_OPT_EXPORT_NAME: u32 = 1;
 const NBD_OPT_ABORT: u32 = 2;
 const NBD_OPT_LIST: u32 = 3;
+const NBD_OPT_STARTTLS: u32 = 5;
 const NBD_OPT_INFO: u32 = 6;
 const NBD_OPT_GO: u32 = 7;
 
@@ -46,6 +47,8 @@ const NBD_REP_SERVER: u16 = 2;
 const NBD_REP_INFO: u16 = 3;
 const NBD_REP_ERR_UNSUP: u16 = 0x8001;
 const NBD_REP_ERR_INVALID: u16 = 0x8003;
+#[cfg(feature = "tls")]
+const NBD_REP_ERR_TLS_REQD: u16 = 0x8005;
 const NBD_REP_ERR_UNKNOWN: u16 = 0x8006;
 
 const NBD_CMD_READ: u16 = 0;
@@ -60,6 +63,11 @@ const NBD_CMD_FLAG_FUA: u16 = 1 << 0;
 
 const MAX_IO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OPTION_BYTES: usize = 1024 * 1024;
+
+/// Object-safe stream trait used for plain and TLS NBD connections.
+pub(crate) trait NbdIo: Read + Write + Send {}
+impl<T: Read + Write + Send> NbdIo for T {}
+pub(crate) type IoStream = Box<dyn NbdIo>;
 
 /// A stream accepted by [`NbdListener`].
 pub enum Stream {
@@ -161,6 +169,8 @@ pub struct NbdServer {
     export_name: String,
     read_only: bool,
     block_size: u32,
+    #[cfg(feature = "tls")]
+    tls: Option<Arc<crate::nbd_tls::ServerTls>>,
 }
 
 impl NbdServer {
@@ -175,7 +185,25 @@ impl NbdServer {
             export_name: export_name.into(),
             read_only,
             block_size,
+            #[cfg(feature = "tls")]
+            tls: None,
         }
+    }
+
+    /// Require TLS on this server using a PEM certificate chain and private
+    /// key. Clients must negotiate `NBD_OPT_STARTTLS` before selecting an
+    /// export; plaintext export options receive `NBD_REP_ERR_TLS_REQD`.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(
+        mut self,
+        cert_path: impl AsRef<std::path::Path>,
+        key_path: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        self.tls = Some(Arc::new(crate::nbd_tls::ServerTls::from_pem_files(
+            cert_path.as_ref(),
+            key_path.as_ref(),
+        )?));
+        Ok(self)
     }
 
     fn is_read_only(&self) -> bool {
@@ -203,6 +231,7 @@ impl NbdServer {
                 Ok(stream) => {
                     let srv = Arc::clone(&server);
                     thread::spawn(move || {
+                        let stream: IoStream = Box::new(stream);
                         if let Err(e) = srv.handle_connection(stream) {
                             if !is_disconnect(&e) {
                                 eprintln!("buse: nbd connection error: {e}");
@@ -220,7 +249,11 @@ impl NbdServer {
         }
     }
 
-    fn handle_connection<S: Read + Write>(&self, mut s: S) -> Result<()> {
+    fn handle_connection(&self, mut s: IoStream) -> Result<()> {
+        #[cfg(feature = "tls")]
+        let mut tls_active = false;
+        #[cfg(not(feature = "tls"))]
+        let tls_active = false;
         // Server handshake.
         s.write_all(&NBD_MAGIC.to_be_bytes())?;
         s.write_all(&NBD_OPTS_MAGIC.to_be_bytes())?;
@@ -256,7 +289,39 @@ impl NbdServer {
             let mut data = vec![0u8; len];
             s.read_exact(&mut data)?;
 
+            if opt != NBD_OPT_STARTTLS && opt != NBD_OPT_ABORT {
+                #[cfg(feature = "tls")]
+                if self.tls.is_some() && !tls_active {
+                    if opt == NBD_OPT_EXPORT_NAME {
+                        return Err(Error::protocol(
+                            "nbd: TLS is required before selecting an export",
+                        ));
+                    }
+                    send_rep(&mut s, opt, NBD_REP_ERR_TLS_REQD, &[])?;
+                    continue;
+                }
+            }
+
             match opt {
+                NBD_OPT_STARTTLS => {
+                    if !data.is_empty() {
+                        send_rep(&mut s, opt, NBD_REP_ERR_INVALID, &[])?;
+                        continue;
+                    }
+                    if tls_active {
+                        send_rep(&mut s, opt, NBD_REP_ERR_INVALID, &[])?;
+                        continue;
+                    }
+                    #[cfg(feature = "tls")]
+                    if let Some(tls) = &self.tls {
+                        send_rep(&mut s, opt, NBD_REP_ACK, &[])?;
+                        s.flush()?;
+                        s = tls.accept(s)?;
+                        tls_active = true;
+                        continue;
+                    }
+                    send_rep(&mut s, opt, NBD_REP_ERR_UNSUP, &[])?;
+                }
                 NBD_OPT_EXPORT_NAME => {
                     let name = String::from_utf8_lossy(&data);
                     if !self.export_matches(&name) {

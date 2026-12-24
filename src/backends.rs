@@ -455,6 +455,15 @@ pub enum BackendSpec {
         port: u16,
         export: String,
     },
+    /// TLS NBD client (`nbds://`). `ca` is an optional PEM CA bundle and
+    /// `server_name` overrides certificate hostname verification.
+    Nbds {
+        host: String,
+        port: u16,
+        export: String,
+        ca: Option<PathBuf>,
+        server_name: Option<String>,
+    },
     Driver(DriverSpec),
 }
 
@@ -474,6 +483,20 @@ impl BackendSpec {
             BackendSpec::Nbd { host, port, export } => Ok(Arc::new(
                 crate::nbd_client::NbdClient::connect(host, *port, export, read_only)?,
             )),
+            BackendSpec::Nbds {
+                host,
+                port,
+                export,
+                ca,
+                server_name,
+            } => Ok(Arc::new(crate::nbd_client::NbdClient::connect_tls(
+                host,
+                *port,
+                export,
+                read_only,
+                ca.as_deref(),
+                server_name.as_deref(),
+            )?)),
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
                 if d.kind == DriverKind::Enc
@@ -670,7 +693,10 @@ impl BackendSpec {
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             BackendSpec::File(p) => Some(p),
-            BackendSpec::Memory(_) | BackendSpec::Nbd { .. } | BackendSpec::Driver(_) => None,
+            BackendSpec::Memory(_)
+            | BackendSpec::Nbd { .. }
+            | BackendSpec::Nbds { .. }
+            | BackendSpec::Driver(_) => None,
         }
     }
 }
@@ -686,6 +712,31 @@ impl fmt::Display for BackendSpec {
                 } else {
                     write!(f, "nbd://{host}:{port}/{export}")
                 }
+            }
+            BackendSpec::Nbds {
+                host,
+                port,
+                export,
+                ca,
+                server_name,
+            } => {
+                if host.contains(':') {
+                    write!(f, "nbds://[{host}]:{port}/{export}")?;
+                } else {
+                    write!(f, "nbds://{host}:{port}/{export}")?;
+                }
+                if ca.is_some() || server_name.is_some() {
+                    write!(f, "?")?;
+                    let mut separator = "";
+                    if let Some(ca) = ca {
+                        write!(f, "{separator}ca={}", percent_encode(&ca.to_string_lossy()))?;
+                        separator = "&";
+                    }
+                    if let Some(name) = server_name {
+                        write!(f, "{separator}name={}", percent_encode(name))?;
+                    }
+                }
+                Ok(())
             }
             BackendSpec::Driver(d) => write!(f, "{d}"),
         }
@@ -875,15 +926,25 @@ fn split_driver_head(head: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn parse_nbd_url(raw: &str) -> Result<(String, u16, String)> {
-    let (authority, export) = raw
+type NbdUrlParts = (String, u16, String, Option<String>);
+type NbdsUrlParts = (String, u16, String, Option<PathBuf>, Option<String>);
+
+fn parse_nbd_url_parts(raw: &str) -> Result<NbdUrlParts> {
+    let (base, query) = match raw.split_once('?') {
+        Some((base, query)) => (base, Some(query.to_string())),
+        None => (raw, None),
+    };
+    let (authority, export) = base
         .split_once('/')
-        .ok_or_else(|| Error::invalid("nbd: expected nbd://<host>[:<port>]/<export>"))?;
+        .ok_or_else(|| Error::invalid("nbd: expected nbd(s)://<host>[:<port>]/<export>"))?;
     if authority.is_empty() {
-        return Err(Error::invalid("nbd: missing host in nbd URL"));
+        return Err(Error::invalid("nbd: missing host in NBD URL"));
     }
     if export.is_empty() {
-        return Err(Error::invalid("nbd: missing export name in nbd URL"));
+        return Err(Error::invalid("nbd: missing export name in NBD URL"));
+    }
+    if export.contains('?') {
+        return Err(Error::invalid("nbd: unexpected '?' in export name"));
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest
@@ -899,16 +960,119 @@ fn parse_nbd_url(raw: &str) -> Result<(String, u16, String)> {
         (host.to_string(), port)
     } else if let Some((host, port_str)) = authority.rsplit_once(':') {
         if host.is_empty() {
-            return Err(Error::invalid("nbd: missing host in nbd URL"));
+            return Err(Error::invalid("nbd: missing host in NBD URL"));
         }
         (host.to_string(), parse_nbd_port(port_str)?)
     } else {
         (authority.to_string(), 10809)
     };
     if host.is_empty() {
-        return Err(Error::invalid("nbd: missing host in nbd URL"));
+        return Err(Error::invalid("nbd: missing host in NBD URL"));
     }
-    Ok((host, port, export.to_string()))
+    Ok((host, port, export.to_string(), query))
+}
+
+fn parse_nbd_url(raw: &str) -> Result<(String, u16, String)> {
+    let (host, port, export, query) = parse_nbd_url_parts(raw)?;
+    if query.is_some() {
+        return Err(Error::invalid(
+            "nbd: query options are only supported for nbds:// URLs",
+        ));
+    }
+    Ok((host, port, export))
+}
+
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> Result<String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(Error::invalid("nbd: truncated percent escape"));
+                }
+                let high = hex(bytes[i + 1])
+                    .ok_or_else(|| Error::invalid("nbd: invalid percent escape"))?;
+                let low = hex(bytes[i + 2])
+                    .ok_or_else(|| Error::invalid("nbd: invalid percent escape"))?;
+                out.push((high << 4) | low);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::invalid("nbd: query value is not UTF-8"))
+}
+
+fn parse_nbds_url(raw: &str) -> Result<NbdsUrlParts> {
+    let (host, port, export, query) = parse_nbd_url_parts(raw)?;
+    let mut ca = None;
+    let mut server_name = None;
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or_else(|| Error::invalid("nbd: query option must be key=value"))?;
+            let value = percent_decode(value)?;
+            match key {
+                "ca" => {
+                    if ca.is_some() {
+                        return Err(Error::invalid("nbd: duplicate ca query option"));
+                    }
+                    if value.is_empty() {
+                        return Err(Error::invalid("nbd: empty ca query option"));
+                    }
+                    ca = Some(PathBuf::from(value));
+                }
+                "name" => {
+                    if server_name.is_some() {
+                        return Err(Error::invalid("nbd: duplicate name query option"));
+                    }
+                    if value.is_empty() {
+                        return Err(Error::invalid("nbd: empty name query option"));
+                    }
+                    server_name = Some(value);
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "nbd: unknown query option '{other}' (use ca= or name=)"
+                    )))
+                }
+            }
+        }
+    }
+    Ok((host, port, export, ca, server_name))
 }
 
 fn parse_nbd_port(raw: &str) -> Result<u16> {
@@ -1016,7 +1180,7 @@ impl<'a> SpecParser<'a> {
         if self.rest().starts_with("mem:") {
             return self.parse_mem_leaf();
         }
-        if self.rest().starts_with("nbd://") {
+        if self.rest().starts_with("nbd://") || self.rest().starts_with("nbds://") {
             return self.parse_nbd_leaf();
         }
         if let Some(colon) = self.find_colon() {
@@ -1366,7 +1530,7 @@ impl<'a> SpecParser<'a> {
                 if self.rest().starts_with("mem:") {
                     return self.parse_mem_leaf();
                 }
-                if self.rest().starts_with("nbd://") {
+                if self.rest().starts_with("nbd://") || self.rest().starts_with("nbds://") {
                     return self.parse_nbd_leaf();
                 }
                 if let Some(colon) = self.find_colon() {
@@ -1392,7 +1556,12 @@ impl<'a> SpecParser<'a> {
     }
 
     fn parse_nbd_leaf(&mut self) -> Result<BackendSpec> {
-        self.pos += "nbd://".len();
+        let nbds = self.rest().starts_with("nbds://");
+        self.pos += if nbds {
+            "nbds://".len()
+        } else {
+            "nbd://".len()
+        };
         let start = self.pos;
         while let Some(c) = self.peek() {
             if matches!(c, ',' | ')' | '(') || c.is_whitespace() {
@@ -1401,8 +1570,19 @@ impl<'a> SpecParser<'a> {
             self.bump();
         }
         let raw = &self.input[start..self.pos];
-        let (host, port, export) = parse_nbd_url(raw)?;
-        Ok(BackendSpec::Nbd { host, port, export })
+        if nbds {
+            let (host, port, export, ca, server_name) = parse_nbds_url(raw)?;
+            Ok(BackendSpec::Nbds {
+                host,
+                port,
+                export,
+                ca,
+                server_name,
+            })
+        } else {
+            let (host, port, export) = parse_nbd_url(raw)?;
+            Ok(BackendSpec::Nbd { host, port, export })
+        }
     }
 
     fn parse_file_leaf(&mut self) -> Result<BackendSpec> {

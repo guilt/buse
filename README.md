@@ -93,7 +93,7 @@ flowchart TB
 | `buse create <path> --size <size> [--vhd]` | Create a raw sparse image (default) or a fixed VHD. |
 | `buse make-vhd <raw> [out.vhd]` | Wrap a raw image in a fixed VHD for Windows attach. |
 | `buse info <backend>` | Show size, block size, and read-only state. |
-| `buse nbd <backend> [options]` | Serve a backend over NBD. |
+| `buse nbd <backend> [options]` | Serve a backend over NBD (optional TLS with the `tls` feature). |
 | `buse iscsi <backend> [options]` | Serve a backend over iSCSI (`iscsi` feature). |
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
@@ -112,6 +112,7 @@ Common options:
 | `--unix PATH` | `nbd` | Listen on a Unix domain socket instead of TCP (Unix only). |
 | `--export NAME` | `nbd`, `attach` | NBD export name (default `buse`). |
 | `--read-only`, `--readonly` | `nbd`, `attach` | Open the backend and export/attach it read-only. |
+| `--tls-cert PEM`, `--tls-key PEM` | `nbd` | Require NBD TLS (`NBD_OPT_STARTTLS`) using the PEM certificate chain and key; requires the `tls` feature. |
 
 Run `buse --help` or see the generated [CLI reference](docs/CLI.md) for every
 command and option.
@@ -123,6 +124,7 @@ command and option.
 | `file:<path>` or a bare path | Raw image file |
 | `mem:<size>` | In-memory RAM disk, e.g. `mem:64M` |
 | `nbd://host[:port]/export` | NBD client backend (default port 10809) |
+| `nbds://host[:port]/export[?ca=PEM&name=NAME]` | TLS NBD client backend (`tls` feature; verified against system roots or the `ca` PEM file) |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX disk image |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 (optionally a read-only internal snapshot) / VMware sparse image |
 | `qcow2@key:"<key-spec>":<image>` | AES- or LUKS-encrypted qcow2 (`crypto` feature) |
@@ -245,6 +247,7 @@ Build from source:
 cargo build --release                          # core (no external dependencies)
 cargo build --release --features crypto        # adds encryption
 cargo build --release --features crypto,iscsi  # standard build (adds Windows iSCSI attach)
+cargo build --release --features crypto,iscsi,tls  # adds TLS NBD
 ./target/release/buse --help
 ```
 

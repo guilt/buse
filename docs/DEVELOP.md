@@ -26,6 +26,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --features crypto
 cargo test --release --locked --features iscsi
+cargo test --release --locked --features tls
 ```
 
 ## Architecture
@@ -103,8 +104,9 @@ flowchart TB
 | `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow, multipath, cache and `enc` `BlockDevice` transforms |
 | `src/volumes/` | partition-table parsers (GPT, MBR, APM, BSD disklabel/disklabel64, Sun VTOC), `SliceDevice`, LVM2 logical volume assembly (`lvm.rs`), md RAID assembly (`md.rs`), and LUKS/BitLocker/FileVault/VeraCrypt unlock adapters (`unlock.rs`, `veracrypt.rs`, `veracrypt_options.rs`; crypto backends gated by `crypto`) |
 | `src/formats/` | container backends (VHD, VHDX, qcow2, VMDK), raw-deflate/zlib inflate helper, and format auto-detection |
-| `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix) |
-| `src/nbd_client.rs` | synchronous fixed-newstyle NBD client (`nbd://` backend) |
+| `src/nbd.rs` | fixed-newstyle NBD server (TCP + Unix; optional STARTTLS) |
+| `src/nbd_client.rs` | synchronous fixed-newstyle NBD client (`nbd://` and TLS `nbds://` backends) |
+| `src/nbd_tls.rs` | optional rustls certificate/key and client CA/root handling (`tls` feature) |
 | `src/iscsi.rs` | portable iSCSI target adapter (`iscsi` feature) exposing a `BlockDevice` as a SCSI disk |
 | `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk + iSCSI frontends |
 | `vendor/iscsi-target/` | vendored `iscsi-target` 1.0.0 with Windows initiator fixes (`BUSE-PATCHES.md`) |
@@ -126,7 +128,7 @@ is not implemented yet.
 
 | Area | Implemented and tested | Not implemented / explicitly rejected |
 |---|---|---|
-| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), multipath failover driver, bounded LRU read-through/write-through cache driver, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | TLS NBD. Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
+| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), optional TLS NBD server/client with `NBD_OPT_STARTTLS` (`nbds://host[:port]/export[?ca=PEM&name=NAME]` and `buse nbd --tls-cert/--tls-key`, `tls` feature: rustls, PEM chains/keys, root verification, required-TLS policy), multipath failover driver, bounded LRU read-through/write-through cache driver, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd` | Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
 | OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS non-file topologies use `buse iscsi`/`buse nbd` with an available initiator) |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, multipath path failover, bounded LRU read cache, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts), Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 and thin/snapshot LVs across one or more PVs (dm-thin metadata B-trees, CRC32C and tag/data area layout; thin/snapshot LVs read-only), arbitrary `slice`, `buse parts` auto-probe | Sun extended VTOC features, LVM thin metadata writes/allocation, opening a thin-pool LV directly |
@@ -281,7 +283,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | Suite | Scope | How to run |
 |---|---|---|
 | `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, nested grammar | `cargo test --test drivers` |
-| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client | `cargo test --test integration`, or `cargo test --features iscsi --test integration` |
+| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client; with `--features tls`: STARTTLS client/server/CLI round-trip, plaintext policy, hostname verification and CA/name spec canonicalization | `cargo test --test integration`, or `cargo test --features iscsi --test integration`, or `cargo test --features tls --test integration` |
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
 | `tests/crypto.rs` (`crypto`) | all registered ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |

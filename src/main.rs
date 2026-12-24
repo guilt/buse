@@ -22,7 +22,9 @@ COMMANDS:
         Print size and block size of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
-        Serve a backend over NBD (default listen: 127.0.0.1:10809).
+        [--tls-cert PEM --tls-key PEM]
+        Serve a backend over NBD (default listen: 127.0.0.1:10809);
+        --tls-cert/--tls-key require the tls feature and require TLS clients.
 
     iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
         Serve a backend over iSCSI (iscsi feature; default listen:
@@ -57,6 +59,9 @@ BACKENDS:
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
     nbd://host[:port]/export
                     NBD client backend (default port 10809)
+    nbds://host[:port]/export[?ca=PEM&name=NAME]
+                    TLS NBD client backend (tls feature; verifies the server
+                    against system roots or the percent-encoded ca PEM file)
 
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
@@ -73,7 +78,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
-                                        active reshape; clustered/journal metadata)
+                                        active reshape; journal replay;
+                                        clustered metadata)
     luks:\"<key-spec>\":(<image>)         unlock LUKS1/LUKS2 (crypto feature;
                                         XTS/CBC ciphers, dm-integrity HMAC/AEAD,
                                         re-encryption metadata)
@@ -220,16 +226,24 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
     let mut unix_path: Option<String> = None;
     let mut export = "buse".to_string();
     let mut read_only = false;
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--listen" => listen = need_arg(args, &mut i, "--listen")?,
             "--unix" => unix_path = Some(need_arg(args, &mut i, "--unix")?),
             "--export" => export = need_arg(args, &mut i, "--export")?,
+            "--tls-cert" => tls_cert = Some(need_arg(args, &mut i, "--tls-cert")?),
+            "--tls-key" => tls_key = Some(need_arg(args, &mut i, "--tls-key")?),
             "--read-only" | "--readonly" => read_only = true,
             s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
             s if s.starts_with("--unix=") => unix_path = Some(s["--unix=".len()..].to_string()),
             s if s.starts_with("--export=") => export = s["--export=".len()..].to_string(),
+            s if s.starts_with("--tls-cert=") => {
+                tls_cert = Some(s["--tls-cert=".len()..].to_string())
+            }
+            s if s.starts_with("--tls-key=") => tls_key = Some(s["--tls-key=".len()..].to_string()),
             s if s.starts_with('-') => {
                 return Err(buse::Error::invalid(format!("unknown option: {s}")));
             }
@@ -245,7 +259,31 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
     let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("nbd requires <backend>"))?;
     let spec = BackendSpec::parse(&spec_str)?;
     let dev = spec.open(read_only)?;
+    #[cfg(feature = "tls")]
+    let mut server = NbdServer::new(dev, export.clone(), read_only);
+    #[cfg(not(feature = "tls"))]
     let server = NbdServer::new(dev, export.clone(), read_only);
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            #[cfg(feature = "tls")]
+            {
+                server = server.with_tls(&cert, &key)?;
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                let _ = (cert, key);
+                return Err(buse::Error::unsupported(
+                    "nbd: TLS support requires the 'tls' feature",
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(buse::Error::invalid(
+                "nbd: --tls-cert and --tls-key must be used together",
+            ))
+        }
+    }
 
     let listener = if let Some(p) = unix_path {
         #[cfg(unix)]

@@ -19,6 +19,8 @@ pub mod iscsi;
 pub mod keys;
 pub mod nbd;
 pub mod nbd_client;
+#[cfg(feature = "tls")]
+mod nbd_tls;
 pub mod platform;
 pub mod vhd;
 pub mod volumes;

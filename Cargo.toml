@@ -20,6 +20,8 @@ default = []
 # Expose arbitrary backends as real Windows disks via a local iSCSI target
 # and the built-in Windows iSCSI Initiator.
 iscsi = ["dep:iscsi-target", "dep:log"]
+# Optional TLS transport for the NBD server and client (`nbds://`).
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs"]
 # Modular encryption layer: key sources + cipher registry + AES-XTS/ChaCha20
 # (audited RustCrypto crates) and additional RustCrypto block ciphers.
 # Only `aes` and `chacha20` are independently audited / constant-time upstream.
@@ -79,6 +81,9 @@ whirlpool = { version = "0.11", optional = true, features = ["zeroize"] }
 streebog = { version = "0.11", optional = true, features = ["zeroize"] }
 iscsi-target = { version = "1.0.0", optional = true }
 log = { version = "0.4", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 
 # Vendored iscsi-target with Windows initiator fixes; see
 # vendor/iscsi-target/BUSE-PATCHES.md.
