@@ -7,6 +7,9 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VHD `Max ` parent locators containing classic Mac OS alias blobs (v2/v3)
+  and modern `book`/`alis` bookmark blobs; their POSIX volume and target
+  paths resolve differencing parents.
 - NBD client backend: `nbd://host[:port]/export` (default port 10809) opens
   a remote fixed-newstyle NBD export as a synchronous `BlockDevice`, with
   read/write/flush/trim, bounds checks, and read-only propagation; usable

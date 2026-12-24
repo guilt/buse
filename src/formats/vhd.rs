@@ -320,6 +320,355 @@ fn decode_macx_locator(raw: &[u8]) -> Option<String> {
     percent_decode_url_path(path)
 }
 
+/// Decode a `Max ` parent locator, which stores a classic Mac OS alias blob
+/// (or a newer `book`/`alis` bookmark blob). Returns the target's absolute
+/// POSIX path when one can be recovered.
+fn decode_max_locator(raw: &[u8]) -> Option<String> {
+    if raw.starts_with(b"book") || raw.starts_with(b"alis") {
+        decode_bookmark_locator(raw)
+    } else {
+        decode_alias_locator(raw)
+    }
+}
+
+fn le_u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn join_posix_path(base: &str, components: &[String]) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    let mut out = if base.is_empty() {
+        String::new()
+    } else {
+        base.to_string()
+    };
+    for component in components {
+        let piece = component.trim_matches('/');
+        if piece.is_empty() || piece == "." {
+            continue;
+        }
+        if out.is_empty() {
+            out.push('/');
+        } else {
+            out.push('/');
+        }
+        out.push_str(piece);
+    }
+    if out.is_empty() {
+        Some("/".to_string())
+    } else if out.starts_with('/') {
+        Some(out)
+    } else {
+        Some(format!("/{out}"))
+    }
+}
+
+/// Minimal reader for one bookmark item; offsets are relative to the header.
+struct BookmarkItems<'a> {
+    data: &'a [u8],
+    header_size: usize,
+}
+
+impl<'a> BookmarkItems<'a> {
+    fn item(&self, offset: usize) -> Option<(u32, &'a [u8])> {
+        let at = self.header_size.checked_add(offset)?;
+        let len = le_u32_at(self.data, at)? as usize;
+        let typecode = le_u32_at(self.data, at + 4)?;
+        let start = at.checked_add(8)?;
+        let end = start.checked_add(len)?;
+        Some((typecode, self.data.get(start..end)?))
+    }
+
+    fn string(&self, offset: usize) -> Option<String> {
+        let (typecode, bytes) = self.item(offset)?;
+        if typecode & 0xFFFF_FF00 != 0x0100 {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok().map(|s| s.to_string())
+    }
+
+    fn bool(&self, offset: usize) -> Option<bool> {
+        let (typecode, _) = self.item(offset)?;
+        (typecode & 0xFFFF_FF00 == 0x0500).then_some(typecode & 0xFF == 1)
+    }
+
+    fn string_array(&self, offset: usize) -> Option<Vec<String>> {
+        let (typecode, bytes) = self.item(offset)?;
+        if typecode & 0xFFFF_FF00 != 0x0600 {
+            return None;
+        }
+        let mut out = Vec::new();
+        for chunk in bytes.chunks_exact(4) {
+            let child = u32::from_le_bytes(chunk.try_into().ok()?) as usize;
+            out.push(self.string(child)?);
+        }
+        Some(out)
+    }
+
+    fn url(&self, offset: usize, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        let (typecode, bytes) = self.item(offset)?;
+        if typecode & 0xFFFF_FF00 != 0x0900 {
+            return None;
+        }
+        match typecode & 0xFF {
+            1 => std::str::from_utf8(bytes).ok().map(|s| s.to_string()),
+            2 => {
+                if bytes.len() < 8 {
+                    return None;
+                }
+                let base_off = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+                let rel_off = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+                let base = self.url(base_off, depth + 1)?;
+                let rel = self.string(rel_off)?;
+                join_url(&base, &rel)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn join_url(base: &str, relative: &str) -> Option<String> {
+    if relative.contains("://") {
+        return Some(relative.to_string());
+    }
+    if relative.starts_with('/') {
+        let scheme_end = base.find("://")? + 3;
+        let authority_end = base[scheme_end..]
+            .find('/')
+            .map_or(base.len(), |n| scheme_end + n);
+        return Some(format!("{}{}", &base[..authority_end], relative));
+    }
+    if let Some(rest) = base.strip_prefix("file://") {
+        let (authority, path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash..]),
+            None => (rest, "/"),
+        };
+        let joined = join_posix_path(path, &[relative.to_string()])?;
+        if authority.is_empty() {
+            return Some(format!("file://{joined}"));
+        }
+        return Some(format!("file://{authority}{joined}"));
+    }
+    None
+}
+
+fn decode_bookmark_locator(raw: &[u8]) -> Option<String> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let size = le_u32_at(raw, 4)? as usize;
+    let header_size = le_u32_at(raw, 12)? as usize;
+    if header_size < 16
+        || header_size > size
+        || size > raw.len()
+        || size.saturating_sub(header_size) < 4
+    {
+        return None;
+    }
+    let reader = BookmarkItems {
+        data: raw,
+        header_size,
+    };
+    let mut toc_offset = le_u32_at(raw, header_size)? as usize;
+    let mut url_value: Option<String> = None;
+    let mut volume_url: Option<String> = None;
+    let mut target_path: Option<Vec<String>> = None;
+    let mut volume_path: Option<String> = None;
+    let mut volume_name: Option<String> = None;
+    let mut volume_is_root = false;
+    for _ in 0..16 {
+        if toc_offset == 0 {
+            break;
+        }
+        let toc_base = header_size.checked_add(toc_offset)?;
+        let toc_size = le_u32_at(raw, toc_base)? as usize;
+        if le_u32_at(raw, toc_base + 4)? != 0xFFFF_FFFE {
+            break;
+        }
+        let next_toc = le_u32_at(raw, toc_base + 12)? as usize;
+        let toc_count = le_u32_at(raw, toc_base + 16)? as usize;
+        let entries_start = toc_base.checked_add(20)?;
+        let entries_bytes = toc_count.checked_mul(12)?;
+        if entries_bytes > toc_size.checked_add(8)?
+            || entries_start.checked_add(entries_bytes)? > raw.len()
+        {
+            break;
+        }
+        for index in 0..toc_count {
+            let entry = entries_start + index * 12;
+            let entry_id = le_u32_at(raw, entry)?;
+            let entry_offset = le_u32_at(raw, entry + 4)? as usize;
+            if entry_id & 0x8000_0000 != 0 {
+                continue;
+            }
+            match entry_id {
+                0x1003 => url_value = reader.url(entry_offset, 0),
+                0x1004 => target_path = reader.string_array(entry_offset),
+                0x2002 => volume_path = reader.string(entry_offset),
+                0x2005 => volume_url = reader.url(entry_offset, 0),
+                0x2010 => volume_name = reader.string(entry_offset),
+                0x2030 => volume_is_root = reader.bool(entry_offset).unwrap_or(false),
+                _ => {}
+            }
+        }
+        toc_offset = next_toc;
+    }
+    if let Some(url) = url_value {
+        if let Some(path) = decode_url_path(&url) {
+            return Some(path);
+        }
+    }
+    let base = if let Some(path) = volume_path {
+        normalize_vhd_path(&path)
+    } else if let Some(url) = volume_url.as_deref().and_then(decode_url_path) {
+        normalize_vhd_path(&url)
+    } else if volume_is_root {
+        "/".to_string()
+    } else if let Some(name) = volume_name {
+        let clean = normalize_vhd_path(&name).replace(':', "/");
+        let clean = clean.trim_matches('/');
+        if clean.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/Volumes/{clean}")
+        }
+    } else {
+        "/".to_string()
+    };
+    let components = target_path.unwrap_or_default();
+    join_posix_path(&base, &components)
+}
+
+fn decode_url_path(text: &str) -> Option<String> {
+    let text = text.trim();
+    let path = if let Some(rest) = text.strip_prefix("file://") {
+        let (authority, path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash..]),
+            None => (rest, ""),
+        };
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        path
+    } else if let Some(rest) = text.strip_prefix("file:") {
+        rest
+    } else {
+        text
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_url_path(path)?;
+    Some(normalize_vhd_path(&decoded))
+}
+
+fn decode_alias_locator(raw: &[u8]) -> Option<String> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let rec_size = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    let version = u16::from_be_bytes([raw[6], raw[7]]);
+    let fixed_len = match version {
+        2 => 142usize,
+        3 => 50usize,
+        _ => return None,
+    };
+    if rec_size < 150 || raw.len() < rec_size {
+        return None;
+    }
+    let mut pos = 8usize.checked_add(fixed_len)?;
+    if pos > rec_size {
+        return None;
+    }
+    let mut target_posix: Option<String> = None;
+    let mut volume_posix: Option<String> = None;
+    let mut folder_name: Option<String> = None;
+    let mut unicode_name: Option<String> = None;
+    let mut fixed_name: Option<String> = None;
+    if version == 2 {
+        let pascal = raw.get(8 + 2 + 28 + 4 + 2 + 2 + 4..8 + 2 + 28 + 4 + 2 + 2 + 4 + 64)?;
+        let len = pascal[0] as usize;
+        if len > 0 && len < pascal.len() {
+            fixed_name = std::str::from_utf8(&pascal[1..1 + len])
+                .ok()
+                .map(str::to_string);
+        }
+    }
+    loop {
+        if pos + 4 > rec_size {
+            break;
+        }
+        let tag = i16::from_be_bytes([raw[pos], raw[pos + 1]]);
+        let len = i16::from_be_bytes([raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if tag == -1 {
+            break;
+        }
+        if len < 0 {
+            break;
+        }
+        let len = len as usize;
+        if pos + len > rec_size {
+            break;
+        }
+        let value = &raw[pos..pos + len];
+        match tag {
+            0 => folder_name = std::str::from_utf8(value).ok().map(str::to_string),
+            14 => {
+                if value.len() >= 2 {
+                    let units = &value[2..];
+                    if units.len().is_multiple_of(2) {
+                        let words: Vec<u16> = units
+                            .chunks_exact(2)
+                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .collect();
+                        unicode_name = String::from_utf16(&words).ok();
+                    }
+                }
+            }
+            18 => target_posix = std::str::from_utf8(value).ok().map(str::to_string),
+            19 => volume_posix = std::str::from_utf8(value).ok().map(str::to_string),
+            _ => {}
+        }
+        pos += len;
+        if len & 1 != 0 {
+            pos += 1;
+        }
+    }
+    if let Some(target) = target_posix {
+        if let Some(volume) = volume_posix.as_deref() {
+            let base = normalize_vhd_path(volume);
+            let joined = join_posix_path(&base, &[target])?;
+            return Some(normalize_vhd_path(&joined));
+        }
+        let target = normalize_vhd_path(&target);
+        if target.starts_with('/') {
+            return Some(target);
+        }
+    }
+    let volume = normalize_vhd_path(volume_posix.as_deref()?);
+    let mut parts = Vec::new();
+    if let Some(folder) = folder_name {
+        let folder = folder.trim_matches('/');
+        if !folder.is_empty() {
+            parts.push(folder.to_string());
+        }
+    }
+    if let Some(name) = unicode_name.or(fixed_name) {
+        let name = name.trim_matches('/');
+        if !name.is_empty() {
+            parts.push(name.to_string());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(normalize_vhd_path(&join_posix_path(&volume, &parts)?))
+}
+
 fn resolve_parent_path(header: &[u8], inner: &dyn BlockDevice) -> Result<PathBuf> {
     let image_path = inner.path().ok_or_else(|| {
         Error::unsupported(
@@ -355,6 +704,12 @@ fn resolve_parent_path(header: &[u8], inner: &dyn BlockDevice) -> Result<PathBuf
         if code == b"MacX" {
             if let Some(path) = decode_macx_locator(&raw) {
                 absolute.push(normalize_vhd_path(&path));
+            }
+            continue;
+        }
+        if code == b"Max " {
+            if let Some(path) = decode_max_locator(&raw) {
+                absolute.push(path);
             }
             continue;
         }
@@ -662,5 +1017,24 @@ impl BlockDevice for VhdBackend {
         check_bounds(self.size, offset, len)?;
         // Advisory: container blocks stay allocated.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_max_alias_and_bookmark_locators() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for name in ["vhd-max-alias.bin", "vhd-max-bookmark.bin"] {
+            let raw = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(
+                decode_max_locator(&raw).as_deref(),
+                Some("/Users/me/My Disks/parent one.vhd"),
+                "{name}"
+            );
+        }
+        assert!(decode_max_locator(b"not an alias").is_none());
     }
 }

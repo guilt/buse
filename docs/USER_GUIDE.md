@@ -376,7 +376,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 
 | Format | Supported | Rejected / not implemented |
 |---|---|---|
-| VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, parent-name fallback); dynamic allocates 2 MiB blocks | Mac OS alias (`Max `) parent locators |
+| VHD (`vhd:`) | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, `Max ` Mac alias/bookmark blobs, parent-name fallback); dynamic allocates 2 MiB blocks | — |
 | VHDX (`vhdx:`) | Dynamic and differencing read/write for BAT states 0/2/3/6, plus state-7 partial blocks via chunk sector bitmaps | Log replay |
 | qcow2 (`qcow2:`) | v2/v3 standard and deflate-compressed clusters read/write, 1–64-bit refcounts, COW, internal-snapshot-preserving writes, read-only internal snapshot selection (`qcow2@<name-or-id>:<image>`), external data files, read-only backing-file chains (relative paths, depth 8) | Internal AES encryption; backing chain and external data files require file-backed images |
 | VMDK (`vmdk:`) | Monolithic/hosted sparse v1, descriptors with FLAT/VMFS/ZERO/SPARSE extents (monolithicFlat, twoGbMaxExtentFlat, twoGbMaxExtentSparse), stream-optimized compressed (read-only), and differencing parent chains read/write | SESPARSE extents |
