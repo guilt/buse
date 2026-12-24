@@ -22,6 +22,7 @@ cargo run --example byte_sequence             # infinite read-only byte generato
 cargo run --example chaos -- mem:1M           # chaos fault-injection wrapper driver
 cargo run --example data_loss -- mem:64K      # silent data-loss simulation driver
 cargo run --example s3_block                  # S3-style HTTP client/server block driver demo
+cargo run --features crypto --example secure_vm  # byte-split VM disk audit and NBD serve demo
 cargo doc --no-deps --all-features --open     # library API docs
 ```
 
@@ -138,10 +139,10 @@ flowchart TB
 | `vendor/` | vendored crates published as buse-maintained forks: `iscsi-target` (`buse-iscsi-target`, Windows initiator fixes in `BUSE-PATCHES.md`) and `atlas-luks`/`atlas-bitlocker` (`buse-atlas-luks`/`buse-atlas-bitlocker`); `cargo package` strips their paths and resolves the published forks |
 | `src/main.rs` | CLI command dispatch, shared option parser (`--flag value`/`--flag=value`, `--`), `--json`, `features` reporting, and built-in usage |
 | `tests/` | driver/parser/format/CLI/platform tests, including `library.rs` (`buse::open`) and platform-specific ignored suites |
-| `examples/` | runnable library and custom-driver examples: `embed.rs` (`buse::open`), `nbd_serve.rs` (`NbdServer`), `byte_sequence.rs` (infinite read-only generator), `chaos.rs` (fault injection), `data_loss.rs` (silent data loss) and `s3_block.rs` (HTTP S3-style block client plus minimal server) |
+| `examples/` | runnable library and custom-driver examples: `embed.rs` (`buse::open`), `nbd_serve.rs` (`NbdServer`), `byte_sequence.rs` (infinite read-only generator), `chaos.rs` (fault injection), `data_loss.rs` (silent data loss), `s3_block.rs` (HTTP S3-style block client plus minimal server) and `secure_vm.rs` (`crypto`; byte-split 2-of-3 VM disk shares served over NBD) |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
-| `docs/` | hand-written user guide, developer guide and library API guide (`LIBRARY.md`), plus generated CLI reference |
-| `scripts/` | docs generator (`--help`/`features`/`ciphers`), Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script, and the illumos/Solaris cross linker wrapper (`cross-solaris-ld.sh`) |
+| `docs/` | hand-written user guide, developer guide and library API guide (`LIBRARY.md`), generated CLI reference and generated dependency/license inventory (`DEPENDENCIES.md`) |
+| `scripts/` | docs generators (`gen-docs.sh`, `gen-deps.py` for `docs/DEPENDENCIES.md`), Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script, and the illumos/Solaris cross linker wrapper (`cross-solaris-ld.sh`) |
 | `CHANGELOG.md` | release history |
 | `Makefile` | build/test/check/docs/fuzz convenience targets |
 | `.github/workflows/ci.yml`, `release.yml`, `fuzz.yml` | CI matrix, release packaging, scheduled fuzzing |
@@ -319,7 +320,13 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
   ciphers` via `scripts/gen-docs.sh` (built with the standard
   `crypto,iscsi,tls` features). Do not hand-edit `docs/CLI.md`; run `make
   docs`. The header uses the first `buse --version` line.
-- `make docs-check` (also in CI lint) fails if generated docs are stale.
+- Generated: `docs/DEPENDENCIES.md` from `Cargo.toml`, `Cargo.lock` and cargo
+  metadata via `scripts/gen-deps.py`. Every direct dependency needs a purpose
+  in that script; adding or updating a crate requires running `make docs` so
+  the inventory, resolved versions and licenses stay current. Do not hand-edit
+  `docs/DEPENDENCIES.md`.
+- `make docs` regenerates both generated documents; `make docs-check` (also in
+  CI lint) fails if either is stale.
 - Use Mermaid diagrams (not ASCII art) for architecture/layer diagrams.
 - Keep the capability table above accurate whenever a limitation is removed or
   a new format/parser is added.
@@ -332,6 +339,7 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 
 | Suite | Scope | How to run |
 |---|---|---|
+| `examples/` | custom example drivers (`byte_sequence`, `chaos`, `data_loss`, `s3_block`) and `secure_vm` (`crypto`; 2-of-3 split share confidentiality/recovery audit); CI also executes their demos on Ubuntu, macOS and Windows | `cargo test --examples`, `cargo test --features crypto --example secure_vm` |
 | `tests/drivers.rs` | RAID/escrow topology, parity, degraded I/O, safest default quorums, explicit `@quorum=N`, failed-member diagnostics, `repair()`/`repair_from()`, nested grammar | `cargo test --test drivers` |
 | `tests/aead.rs` (`crypto`) | `aead@`/`enc@` AEAD routing, registry, record layout, nonce/AAD tamper rejection, trailing bytes, initialization, `buse init` CLI, partial writes, read-only/spec errors, escrow majority + AEAD composition | `cargo test --features crypto --test aead` |
 | `tests/split.rs` (`crypto`) | `split@` headers/order validation, any-`T`-of-`N` reconstruction, failed reads/writes, double-buffered generation survival, `repair()`, partial writes, validation/read-only, nested `enc@`/`aead@` composition and CLI init | `cargo test --features crypto --test split` |
@@ -562,8 +570,12 @@ features; keep the default core build free of external crate dependencies.
 ## Credits
 
 buse's core is written from scratch in Rust with **zero crate dependencies**;
-the optional `crypto` feature builds on the RustCrypto/xts-mode crates below,
-and the whole project stands on the shoulders of these projects and
+the optional `crypto` feature builds on RustCrypto/xts-mode and Atlas crates,
+`iscsi` builds on the vendored `iscsi-target` fork, and `tls` builds on
+rustls. The complete generated inventory of direct and transitive crates with
+exact versions and licenses is in [DEPENDENCIES.md](DEPENDENCIES.md); run
+`make docs` after dependency changes (`make docs-check` in CI enforces it).
+The whole project stands on the shoulders of these projects and
 specifications:
 
 * **[ublk](https://github.com/ublk-org/ublksrv)** (`ublksrv` / `ublk` tool and
@@ -590,8 +602,10 @@ specifications:
   used for Windows attach/detach; VHD/VHDX are trademarks of Microsoft.
 * **[iscsi-target](https://github.com/lawless-m/iscsi-crate)** by Matt Lawless
   (MIT OR Apache-2.0) — pure-Rust iSCSI target library vendored under
-  `vendor/iscsi-target/` with Windows-initiator compatibility fixes for the
-  optional `iscsi` feature.
+  `vendor/iscsi-target/` (published as `buse-iscsi-target`) with
+  Windows-initiator compatibility fixes for the optional `iscsi` feature. Its
+  helper crates (`byteorder`, `crc32c`, `hex`, `md5`, `rand`, `thiserror`,
+  `log`) are enumerated with licenses in [DEPENDENCIES.md](DEPENDENCIES.md).
 * **rust9x** ([docs](https://github.com/rust9x/docs),
   [guilt/rust9x](https://github.com/guilt/rust9x)) and the **r9xrsrt**
   runtime — the legacy Windows Rust target and runtime used to build the
@@ -610,25 +624,32 @@ specifications:
   `cargo`, `rustfmt`, and `clippy`.
 * **RustCrypto** (`cipher`, `aes`, `aes-gcm`, `chacha20`, `chacha20poly1305`,
   `camellia`, `aria`, `sm4`, `kuznyechik`, `serpent`, `twofish`, `cast6`,
-  `rc6`, `gift-cipher`, `belt-block`, `sha2`, `pbkdf2`, `argon2`, `zeroize`)
-  and **`xts-mode`** by Aphek/pheki — the optional `crypto` feature's cipher
-  implementations, authenticated encryption (AEAD), PBKDF2/Argon2id key
-  derivation for VeraCrypt, generic XTS sector transform and key wiping.
+  `rc6`, `gift-cipher`, `belt-block`, `sha2`, `pbkdf2`, `argon2`, `blake2`,
+  `whirlpool`, `streebog`, `zeroize`) and **`xts-mode`** by Aphek/pheki — the
+  optional `crypto` feature's cipher implementations, authenticated encryption
+  (AEAD), PBKDF2/Argon2id key derivation and BLAKE2/Whirlpool/Streebog hashes
+  for VeraCrypt, generic XTS sector transform and key wiping.
   `getrandom` supplies per-write AEAD nonces and `split`/`shares@` polynomial
   coefficients; `ml-kem` (RustCrypto KEMs, FIPS 203), `x25519-dalek`, and
   `hkdf` supply the ML-KEM-768 and hybrid X25519+ML-KEM-768 key slots;
   `ml-dsa` (FIPS 204) supplies the ML-DSA-65 `vault@` header signature slot.
+  Supporting RustCrypto/base crates such as `hmac`, `sha1`, `base64` and
+  `serde_json` are brought in by the Atlas crates and listed in
+  [DEPENDENCIES.md](DEPENDENCIES.md).
 * **rustls** ([rustls/rustls](https://github.com/rustls/rustls), with the
   `ring` provider, `rustls-native-certs`, and `rustls-pemfile`) — the
   optional `tls` feature's TLS 1.2/1.3 transport, PEM certificate/key parsing,
   and system trust-root loading for `NBD_OPT_STARTTLS` and `nbds://`.
-* **Atlas** (`atlas-luks`, `atlas-bitlocker`, `atlas-corestorage`,
-  `atlas-fs-core`, MIT OR Apache-2.0) — pure-Rust LUKS1/LUKS2, BitLocker and
-  Apple CoreStorage/FileVault 2 readers/writers used by the optional `crypto`
+* **Atlas** (`atlas-corestorage`, `atlas-fs-core`, and the `buse-atlas-luks`
+  and `buse-atlas-bitlocker` forks of `atlas-luks` / `atlas-bitlocker`,
+  MIT OR Apache-2.0) — pure-Rust LUKS1/LUKS2, BitLocker and Apple
+  CoreStorage/FileVault 2 readers/writers used by the optional `crypto`
   feature's encrypted-volume unlock drivers. `atlas-luks` and `atlas-bitlocker`
-  are vendored under `vendor/` with patches adding the BitLocker Elephant
-  diffuser (CBC + diffuser sector cipher), clear/startup-key unlocking, LUKS2
-  dm-integrity HMAC/AES-GCM/AES-CMAC/AES-CCM/ChaCha20-Poly1305 authenticated encryption, and non-AES XTS ciphers.
+  are vendored under `vendor/` and published as `buse-atlas-luks` /
+  `buse-atlas-bitlocker`; the forks add the BitLocker Elephant diffuser
+  (CBC + diffuser sector cipher), clear/startup-key unlocking, LUKS2
+  dm-integrity HMAC/AES-GCM/AES-CMAC/AES-CCM/ChaCha20-Poly1305 authenticated
+  encryption, and non-AES XTS ciphers.
 * **VeraCrypt volume format** — the standard/hidden/system headers, XTS data
   area, PBKDF2/Argon2id key derivation (including the boot SHA-256 iteration
   formula), keyfile pool, cipher cascades and hidden-volume protection

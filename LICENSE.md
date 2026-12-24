@@ -21,7 +21,11 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
 
 ---
 
-buse's core has **zero Rust crate dependencies**; the optional `crypto` feature
-builds on RustCrypto crates. buse builds on the platform facilities and
-open-source projects credited in the [Credits](README.md#credits) section of the
-README; those components remain under their own licenses.
+buse's core has **zero Rust crate dependencies**; the optional `crypto`
+feature builds on RustCrypto crates (along with Atlas and other support
+crates), while the optional `iscsi` and `tls` features add their own crates.
+buse builds on the platform facilities and open-source projects credited in the
+[Credits](docs/DEVELOP.md#credits) section of the developer guide; those
+components remain under their own licenses. The complete generated inventory
+of direct and transitive crates, versions and licenses is in
+[Dependencies and licenses](docs/DEPENDENCIES.md).

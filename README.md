@@ -302,7 +302,7 @@ The default crate is dependency-free; enable `crypto`, `iscsi` and/or `tls`
 for the optional layers. See [Embedding buse in Rust](docs/LIBRARY.md),
 `examples/embed.rs`, `examples/nbd_serve.rs` and the custom driver examples
 (`examples/byte_sequence.rs`, `examples/chaos.rs`, `examples/data_loss.rs`,
-`examples/s3_block.rs`) for the full guide.
+`examples/s3_block.rs`, `examples/secure_vm.rs`) for the full guide.
 
 ## Install
 
@@ -369,5 +369,11 @@ Convenience targets: `make build`, `make test`, `make check`, `make docs`, and
 ## License
 
 buse is released under the [MIT License](LICENSE.md).
+
+buse's core has zero Rust crate dependencies. Optional features use third-party
+crates documented in [Dependencies and licenses](docs/DEPENDENCIES.md), and
+buse builds on the platform facilities and open-source projects credited in the
+[Credits](docs/DEVELOP.md#credits) section; those components remain under their
+own licenses.
 
 Copyright (c) 2026 Karthik Kumar Viswanathan.

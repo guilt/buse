@@ -6,6 +6,24 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `examples/secure_vm.rs` (`crypto` feature): byte-split 2-of-3 `split@` VM
+  disk example with share confidentiality audit (no plaintext marker, high
+  entropy), two-share recovery verification with a simulated offline payload,
+  `create`/`import`/`serve` commands and an NBD export for running a QEMU VM
+  on the reconstructed disk.
+- Generated `docs/DEPENDENCIES.md` inventory of optional direct dependencies
+  per feature, vendored fork crates and their dependencies, and every resolved
+  transitive crate with exact versions and licenses. `make docs` regenerates
+  it and `make docs-check` (CI) enforces it stays current.
+- License and credits documentation: `LICENSE.md`, README and developer guide
+  now explain that the core has zero Rust crate dependencies, optional
+  features use third-party crates, and link the generated dependency/license
+  inventory and the Credits section in `docs/DEVELOP.md`.
+- CI runs the example-driver unit tests and demos (including `secure_vm`
+  with `crypto`) on Ubuntu, macOS and Windows; release validation runs them
+  too.
+
 ## [0.14.0] - 2026-12-24
 
 ### Added

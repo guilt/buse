@@ -420,7 +420,9 @@ Reports whether the optional compile-time features are enabled:
 `--version` prints the version on the first line and `features: ...` on the
 second (`features: none` for the bare core). Standard release packages include
 all three features; `buse features --json` emits
-`{"crypto":true,"iscsi":true,"tls":true}`-style booleans.
+`{"crypto":true,"iscsi":true,"tls":true}`-style booleans. See
+[Dependencies and licenses](DEPENDENCIES.md) for the optional Rust crates and
+their licenses.
 
 ### `ciphers`
 
@@ -1158,6 +1160,7 @@ iqn.2026-12.buse:disk`).
 
 - [CLI reference](CLI.md) — generated `buse --help`, `buse features`, and `buse ciphers` output
 - [Library API](LIBRARY.md) — embedding buse in Rust and serving devices programmatically
+- [Dependencies and licenses](DEPENDENCIES.md) — generated crate inventory with versions, purposes and licenses
 - [Project overview](../README.md) — overview, quick start, install, and command summary
 - [Developing](DEVELOP.md) — architecture, detailed limits, tests, fuzzing, CI, and release process
 - [Changelog](../CHANGELOG.md) — release history

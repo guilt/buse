@@ -33,7 +33,9 @@ installed executable is `buse`.
 | `iscsi` | portable iSCSI target (`buse::iscsi`) and Windows attach support |
 | `tls` | NBD STARTTLS/mTLS server and `nbds://` client support via rustls |
 
-Features are additive; `crypto` does not require `iscsi` or `tls`.
+Features are additive; `crypto` does not require `iscsi` or `tls`. See
+[Dependencies and licenses](DEPENDENCIES.md) for every direct and transitive
+crate, resolved version, purpose and license per feature.
 
 ## Open a backend spec
 
@@ -242,6 +244,7 @@ cargo run --example data_loss -- mem:64K --drop-write 25 --torn-write 25 --zero-
 cargo run --example s3_block
 cargo run --example s3_block -- server 127.0.0.1:9000
 cargo run --example s3_block -- client http://127.0.0.1:9000 buse 64K
+cargo run --features crypto --example secure_vm
 ```
 
 | Example | Demonstrates |
@@ -250,6 +253,7 @@ cargo run --example s3_block -- client http://127.0.0.1:9000 buse 64K
 | `examples/chaos.rs` | `ChaosDevice` wrapper with seeded read/write/flush/discard errors, read corruption, artificial latency and metrics |
 | `examples/data_loss.rs` | `DataLossDevice` wrapper with dropped writes, torn writes and zeroed reads plus loss metrics |
 | `examples/s3_block.rs` | `S3BlockDevice` HTTP client driver over fixed-size path-style objects, plus a minimal in-memory `S3Server` for demos/tests |
+| `examples/secure_vm.rs` (`crypto`) | Creates byte-split 2-of-3 `split@` VM disks, audits each share for absence of plaintext, verifies two-share recovery, imports raw/cloud images and serves the reconstructed disk over NBD for QEMU/VMs |
 
 The public surface is exercised by `tests/library.rs` (default features) and
 by the driver/format suites listed in [DEVELOP.md](DEVELOP.md#tests). The

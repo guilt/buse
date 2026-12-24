@@ -44,6 +44,7 @@ clippy:
 
 docs:
 	./scripts/gen-docs.sh
+	./scripts/gen-deps.py
 
 docs-check:
 	@tmp=$$(mktemp "$${TMPDIR:-/tmp}/buse-docs-check.XXXXXX"); \
@@ -55,8 +56,16 @@ docs-check:
 		echo "docs/CLI.md is out of date; run 'make docs' and commit the result" >&2; \
 		exit 1; \
 	fi; \
+	if ! ./scripts/gen-deps.py "$$tmp" >/dev/null; then \
+		rm -f "$$tmp"; exit 1; \
+	fi; \
+	if ! cmp -s "$$tmp" docs/DEPENDENCIES.md; then \
+		rm -f "$$tmp"; \
+		echo "docs/DEPENDENCIES.md is out of date; run 'make docs' and commit the result" >&2; \
+		exit 1; \
+	fi; \
 	rm -f "$$tmp"; \
-	echo "docs/CLI.md is up to date"
+	echo "docs/CLI.md and docs/DEPENDENCIES.md are up to date"
 
 check: fmt-check clippy test test-all docs-check
 

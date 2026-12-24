@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
   workflow_dispatch:
 
@@ -75,6 +75,9 @@ jobs:
       - name: Example driver unit tests
         run: cargo test --release --locked --examples
 
+      - name: secure_vm example unit tests (crypto)
+        run: cargo test --release --locked --features crypto --example secure_vm
+
       - name: Run byte_sequence example
         run: cargo run --release --locked --example byte_sequence
 
@@ -86,6 +89,9 @@ jobs:
 
       - name: Run s3_block example
         run: cargo run --release --locked --example s3_block
+
+      - name: Run secure_vm example (crypto)
+        run: cargo run --release --locked --features crypto --example secure_vm
 
   # Every standard GitHub-hosted runner image (free for public repositories).
   # This covers old Ubuntu kernels (22.04 = 5.15, 24.04 = 6.8), the latest
