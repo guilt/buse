@@ -1506,3 +1506,58 @@ fn qcow2_internal_luks_encryption() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vhdx_log_replay_read_only_and_writable() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vhdx-log-dirty.img");
+    let original = std::fs::read(&fixture).unwrap();
+    let expected: Vec<u8> = (0..4096).map(|i| (i & 0xff) as u8).collect();
+
+    let ro = BackendSpec::parse(&format!("vhdx:file:{}", fixture.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut got = vec![0u8; 4096];
+    ro.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    let mut zero = vec![0xFFu8; 512];
+    ro.read_at(8192, &mut zero).unwrap();
+    assert!(zero.iter().all(|&b| b == 0));
+    drop(ro);
+    // Read-only open must not modify a single byte of the image.
+    assert_eq!(std::fs::read(&fixture).unwrap(), original);
+
+    let dir = temp_dir("vhdx-log");
+    let copy = dir.join("dirty.vhdx");
+    std::fs::copy(&fixture, &copy).unwrap();
+    let rw = BackendSpec::parse(&format!("vhdx:file:{}", copy.display()))
+        .unwrap()
+        .open(false)
+        .unwrap();
+    let mut got = vec![0u8; 4096];
+    rw.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    let mut zero = vec![0xFFu8; 512];
+    rw.read_at(8192, &mut zero).unwrap();
+    assert!(zero.iter().all(|&b| b == 0));
+    drop(rw);
+    let replayed = std::fs::read(&copy).unwrap();
+    assert_eq!(&replayed[0x800000..0x801000], expected.as_slice());
+    assert!(replayed[0x802000..0x803000].iter().all(|&b| b == 0));
+    // Log GUID cleared in both headers.
+    assert!(replayed[64 * 1024 + 48..64 * 1024 + 64]
+        .iter()
+        .all(|&b| b == 0));
+    assert!(replayed[128 * 1024 + 48..128 * 1024 + 64]
+        .iter()
+        .all(|&b| b == 0));
+    // Reopen read-only after replay: no active log remains.
+    let reopened = BackendSpec::parse(&format!("vhdx:file:{}", copy.display()))
+        .unwrap()
+        .open(true)
+        .unwrap();
+    let mut got = vec![0u8; 4096];
+    reopened.read_at(0, &mut got).unwrap();
+    assert_eq!(got, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}

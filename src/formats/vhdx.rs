@@ -6,7 +6,9 @@
 //! through their chunk sector bitmap (LSB-first) and materialized to state 6 on
 //! write. Differencing disks resolve their parent through the parent locator
 //! metadata item and inherit parent blocks/sectors for unallocated ranges.
-//! Log replay is rejected with a clear error.
+//! Active VHDX logs are validated and replayed: writable opens apply the log
+//! and clear its GUID, while read-only opens expose the replayed view through
+//! an in-memory overlay without modifying the image.
 
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
@@ -43,8 +45,7 @@ const PARENT_LOCATOR_TYPE_GUID: [u8; 16] = [
     0xb7, 0xef, 0x4a, 0xb0, 0x9e, 0xd1, 0x81, 0x4a, 0xb7, 0x89, 0x25, 0xb8, 0xe9, 0x44, 0x59, 0x13,
 ];
 
-fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= byte as u32;
         for _ in 0..8 {
@@ -52,7 +53,428 @@ fn crc32c(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
         }
     }
-    !crc
+    crc
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    !crc32c_update(0xFFFF_FFFF, data)
+}
+
+const LOG_SECTOR: usize = 4096;
+const LOG_SECTOR_U64: u64 = 4096;
+const LOG_SIGNATURE: u32 = 0x6567_6f6c; // "loge"
+const LOG_DESC_SIGNATURE: u32 = 0x6373_6564; // "desc"
+const LOG_ZERO_SIGNATURE: u32 = 0x6f72_657a; // "zero"
+const LOG_DATA_SIGNATURE: u32 = 0x6174_6164; // "data"
+
+#[derive(Clone)]
+enum LogOp {
+    Write {
+        offset: u64,
+        data: Box<[u8; LOG_SECTOR]>,
+    },
+    Zero {
+        offset: u64,
+        len: u64,
+    },
+}
+
+struct LogEntry {
+    sequence: u64,
+    flushed_file_offset: u64,
+    last_file_offset: u64,
+    ops: Vec<LogOp>,
+}
+
+struct LogReplay {
+    entries: Vec<LogEntry>,
+}
+
+struct LogHeader {
+    entry_length: usize,
+    sequence: u64,
+    descriptor_count: usize,
+    log_guid: [u8; 16],
+    flushed_file_offset: u64,
+    last_file_offset: u64,
+}
+
+fn parse_log_header(raw: &[u8]) -> Option<LogHeader> {
+    if raw.len() < 64 || le_u32(&raw[0..4]) != LOG_SIGNATURE {
+        return None;
+    }
+    let entry_length = le_u32(&raw[8..12]) as usize;
+    let sequence = le_u64(&raw[16..24]);
+    let descriptor_count = le_u32(&raw[24..28]) as usize;
+    let mut log_guid = [0u8; 16];
+    log_guid.copy_from_slice(&raw[32..48]);
+    Some(LogHeader {
+        entry_length,
+        sequence,
+        descriptor_count,
+        log_guid,
+        flushed_file_offset: le_u64(&raw[48..56]),
+        last_file_offset: le_u64(&raw[56..64]),
+    })
+}
+
+fn read_log_ring(
+    inner: &dyn BlockDevice,
+    log_offset: u64,
+    log_length: u64,
+    mut position: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let remaining_in_ring = log_length - position;
+        let take = usize::try_from(remaining_in_ring.min((buf.len() - done) as u64))
+            .map_err(|_| Error::invalid("VHDX: log range is too large"))?;
+        inner.read_at(log_offset + position, &mut buf[done..done + take])?;
+        done += take;
+        position = (position + take as u64) % log_length;
+    }
+    Ok(())
+}
+
+fn parse_log_entry(
+    entry: &[u8],
+    log_length: u64,
+    active_header: &[u8; HEADER_SECTION_SIZE],
+    expected_sequence: Option<u64>,
+) -> Option<LogEntry> {
+    let hdr = parse_log_header(entry)?;
+    if hdr.entry_length == 0
+        || hdr.entry_length as u64 > log_length
+        || hdr.entry_length % LOG_SECTOR != 0
+        || hdr.sequence == 0
+        || expected_sequence.is_some_and(|expected| hdr.sequence != expected)
+        || hdr.log_guid != active_header[48..64]
+        || hdr.descriptor_count > hdr.entry_length / 32
+    {
+        return None;
+    }
+    if entry.len() < hdr.entry_length {
+        return None;
+    }
+    let entry = &entry[..hdr.entry_length];
+    let stored_crc = le_u32(&entry[4..8]);
+    let mut crc = crc32c_update(0xFFFF_FFFF, &entry[0..4]);
+    crc = crc32c_update(crc, &[0, 0, 0, 0]);
+    crc = crc32c_update(crc, &entry[8..]);
+    if !crc != stored_crc {
+        return None;
+    }
+    let total_sectors = hdr.entry_length / LOG_SECTOR;
+    let desc_sectors = hdr.descriptor_count.saturating_add(2).div_ceil(128);
+    if desc_sectors == 0 || desc_sectors > total_sectors {
+        return None;
+    }
+    let desc_area = &entry[..desc_sectors * LOG_SECTOR];
+    if 64 + hdr.descriptor_count * 32 > desc_area.len() {
+        return None;
+    }
+    let mut data_position = desc_sectors * LOG_SECTOR;
+    let mut ops = Vec::with_capacity(hdr.descriptor_count);
+    for index in 0..hdr.descriptor_count {
+        let at = 64 + index * 32;
+        let desc = &desc_area[at..at + 32];
+        let signature = le_u32(&desc[0..4]);
+        let file_offset = le_u64(&desc[16..24]);
+        let sequence = le_u64(&desc[24..32]);
+        if sequence != hdr.sequence || !file_offset.is_multiple_of(LOG_SECTOR_U64) {
+            return None;
+        }
+        match signature {
+            LOG_DESC_SIGNATURE => {
+                if data_position + LOG_SECTOR > hdr.entry_length {
+                    return None;
+                }
+                let data = &entry[data_position..data_position + LOG_SECTOR];
+                data_position += LOG_SECTOR;
+                if le_u32(&data[0..4]) != LOG_DATA_SIGNATURE {
+                    return None;
+                }
+                let seq_high = le_u32(&data[4..8]);
+                let seq_low = le_u32(&data[LOG_SECTOR - 4..]);
+                let data_sequence = (u64::from(seq_high) << 32) | u64::from(seq_low);
+                if data_sequence != hdr.sequence {
+                    return None;
+                }
+                let mut sector = [0u8; LOG_SECTOR];
+                sector[0..8].copy_from_slice(&desc[8..16]);
+                sector[8..4092].copy_from_slice(&data[8..4092]);
+                sector[4092..4096].copy_from_slice(&desc[4..8]);
+                ops.push(LogOp::Write {
+                    offset: file_offset,
+                    data: Box::new(sector),
+                });
+            }
+            LOG_ZERO_SIGNATURE => {
+                let len = le_u64(&desc[8..16]);
+                if len == 0 || !len.is_multiple_of(LOG_SECTOR_U64) {
+                    return None;
+                }
+                file_offset.checked_add(len)?;
+                ops.push(LogOp::Zero {
+                    offset: file_offset,
+                    len,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(LogEntry {
+        sequence: hdr.sequence,
+        flushed_file_offset: hdr.flushed_file_offset,
+        last_file_offset: hdr.last_file_offset,
+        ops,
+    })
+}
+
+fn parse_log_replay(
+    inner: &dyn BlockDevice,
+    header: &[u8; HEADER_SECTION_SIZE],
+) -> Result<Option<LogReplay>> {
+    let log_length = u64::from(le_u32(&header[68..72]));
+    let log_offset = le_u64(&header[72..80]);
+    if header[48..64].iter().all(|&b| b == 0) || log_length == 0 {
+        return Ok(None);
+    }
+    if le_u16(&header[64..66]) != 0 {
+        return Err(Error::invalid("VHDX: unsupported log version"));
+    }
+    if log_offset < ONE_MB
+        || !log_offset.is_multiple_of(ONE_MB)
+        || !log_length.is_multiple_of(ONE_MB)
+        || log_offset
+            .checked_add(log_length)
+            .is_none_or(|end| end > inner.size())
+    {
+        return Err(Error::invalid("VHDX: invalid log location or length"));
+    }
+    let log_sectors = usize::try_from(log_length / LOG_SECTOR_U64)
+        .map_err(|_| Error::invalid("VHDX: log is too large"))?;
+    let mut best: Option<(u64, Vec<LogEntry>)> = None;
+    let mut sector = 0usize;
+    while sector < log_sectors {
+        let position = sector as u64 * LOG_SECTOR_U64;
+        let mut header_bytes = [0u8; 64];
+        read_log_ring(inner, log_offset, log_length, position, &mut header_bytes)?;
+        let Some(first_header) = parse_log_header(&header_bytes) else {
+            sector += 1;
+            continue;
+        };
+        if first_header.entry_length == 0
+            || first_header.entry_length as u64 > log_length
+            || first_header.entry_length % LOG_SECTOR != 0
+            || first_header.sequence == 0
+            || first_header.log_guid != header[48..64]
+            || first_header.descriptor_count > first_header.entry_length / 32
+        {
+            sector += 1;
+            continue;
+        }
+        let mut entries = Vec::new();
+        let mut consumed = 0usize;
+        let mut cursor = position;
+        let mut expected = None;
+        let mut last_sequence = 0u64;
+        while consumed < log_sectors {
+            let mut peek = [0u8; 64];
+            read_log_ring(inner, log_offset, log_length, cursor, &mut peek)?;
+            let Some(hdr) = parse_log_header(&peek) else {
+                break;
+            };
+            if hdr.entry_length == 0
+                || hdr.entry_length as u64 > log_length
+                || hdr.entry_length % LOG_SECTOR != 0
+                || hdr.sequence == 0
+                || hdr.log_guid != header[48..64]
+                || hdr.descriptor_count > hdr.entry_length / 32
+                || expected.is_some_and(|value| hdr.sequence != value)
+            {
+                break;
+            }
+            let sectors_for_entry = hdr.entry_length / LOG_SECTOR;
+            if consumed + sectors_for_entry > log_sectors {
+                break;
+            }
+            let mut raw = vec![0u8; hdr.entry_length];
+            read_log_ring(inner, log_offset, log_length, cursor, &mut raw)?;
+            let Some(entry) = parse_log_entry(&raw, log_length, header, expected) else {
+                break;
+            };
+            last_sequence = entry.sequence;
+            entries.push(entry);
+            consumed += sectors_for_entry;
+            cursor = (cursor + hdr.entry_length as u64) % log_length;
+            expected = Some(last_sequence + 1);
+        }
+        if !entries.is_empty() {
+            if best
+                .as_ref()
+                .is_none_or(|(best_seq, _)| last_sequence > *best_seq)
+            {
+                best = Some((last_sequence, entries));
+            }
+            sector += consumed.max(1);
+        } else {
+            sector += 1;
+        }
+    }
+    Ok(best.map(|(_, entries)| LogReplay { entries }))
+}
+
+/// Read-only view of a VHDX image with a validated log replayed in memory.
+/// It never writes to the backing image.
+struct LogOverlay {
+    base: Arc<dyn BlockDevice>,
+    ops: Vec<LogOp>,
+    size: u64,
+}
+
+impl BlockDevice for LogOverlay {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn block_size(&self) -> u32 {
+        self.base.block_size()
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(self.size, offset, buf.len() as u64)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        buf.fill(0);
+        let base_size = self.base.size();
+        if offset < base_size {
+            let take = usize::try_from((base_size - offset).min(buf.len() as u64)).unwrap_or(0);
+            self.base.read_at(offset, &mut buf[..take])?;
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::invalid("VHDX: overlay read overflows"))?;
+        for op in &self.ops {
+            match op {
+                LogOp::Write {
+                    offset: op_offset,
+                    data,
+                } => {
+                    let start = offset.max(*op_offset);
+                    let op_end = op_offset.saturating_add(LOG_SECTOR_U64);
+                    let stop = end.min(op_end);
+                    if start < stop {
+                        let dst = (start - offset) as usize;
+                        let src = (start - op_offset) as usize;
+                        let n = (stop - start) as usize;
+                        buf[dst..dst + n].copy_from_slice(&data[src..src + n]);
+                    }
+                }
+                LogOp::Zero {
+                    offset: op_offset,
+                    len,
+                } => {
+                    let start = offset.max(*op_offset);
+                    let op_end = op_offset.saturating_add(*len);
+                    let stop = end.min(op_end);
+                    if start < stop {
+                        let dst = (start - offset) as usize;
+                        let n = (stop - start) as usize;
+                        buf[dst..dst + n].fill(0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        self.base.path()
+    }
+}
+
+fn apply_log_to_disk(
+    inner: &dyn BlockDevice,
+    replay: &LogReplay,
+    header: &[u8; HEADER_SECTION_SIZE],
+    active_offset: u64,
+    active_sequence: u64,
+) -> Result<()> {
+    let base_size = inner.size();
+    let mut required_size = base_size;
+    for entry in &replay.entries {
+        if entry.flushed_file_offset > base_size {
+            return Err(Error::invalid(
+                "VHDX: log flushed file offset exceeds image size",
+            ));
+        }
+        required_size = required_size.max(entry.last_file_offset);
+    }
+    let new_size = if required_size > base_size {
+        required_size.div_ceil(ONE_MB) * ONE_MB
+    } else {
+        base_size
+    };
+    if new_size > inner.size() {
+        inner.resize(new_size)?;
+    }
+    for entry in &replay.entries {
+        for op in &entry.ops {
+            match op {
+                LogOp::Write { offset, data } => inner.write_at(*offset, &data[..])?,
+                LogOp::Zero { offset, len } => {
+                    let zeros = [0u8; LOG_SECTOR];
+                    let mut at = *offset;
+                    let end = offset
+                        .checked_add(*len)
+                        .ok_or_else(|| Error::invalid("VHDX: log zero range overflows"))?;
+                    while at < end {
+                        inner.write_at(at, &zeros)?;
+                        at += LOG_SECTOR_U64;
+                    }
+                }
+            }
+        }
+    }
+    // Mark the log empty in both header copies, using increasing sequence
+    // numbers so either active header carries a zero log GUID.
+    let inactive_offset = if active_offset == 64 * 1024 {
+        128 * 1024
+    } else {
+        64 * 1024
+    };
+    for (offset, sequence) in [
+        (inactive_offset, active_sequence + 1),
+        (active_offset, active_sequence + 2),
+    ] {
+        let mut section = *header;
+        section[8..16].copy_from_slice(&sequence.to_le_bytes());
+        section[48..64].fill(0);
+        section[4..8].fill(0);
+        let crc = crc32c(&section);
+        section[4..8].copy_from_slice(&crc.to_le_bytes());
+        inner.write_at(offset, &section)?;
+    }
+    inner.flush()
 }
 
 fn validate_checksum(section: &[u8], checksum_at: usize) -> bool {
@@ -152,6 +574,7 @@ impl VhdxBackend {
     }
 
     pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
+        let mut inner = inner;
         if inner.size() < 2 * ONE_MB {
             return Err(Error::invalid("VHDX: image is too small"));
         }
@@ -162,7 +585,7 @@ impl VhdxBackend {
         }
 
         // Pick the valid header with the highest sequence number.
-        let mut best_header: Option<(u64, [u8; 4096])> = None;
+        let mut best_header: Option<(u64, u64, [u8; HEADER_SECTION_SIZE])> = None;
         for offset in [64 * 1024u64, 128 * 1024] {
             if offset + HEADER_SECTION_SIZE as u64 > inner.size() {
                 continue;
@@ -172,23 +595,52 @@ impl VhdxBackend {
             if &hdr[0..4] != b"head" || !validate_checksum(&hdr, 4) {
                 continue;
             }
+            if le_u16(&hdr[66..68]) != 1 {
+                continue;
+            }
             let seq = le_u64(&hdr[8..16]);
-            if best_header.as_ref().is_none_or(|(best, _)| seq > *best) {
-                best_header = Some((seq, hdr));
+            if best_header.as_ref().is_none_or(|(best, _, _)| seq > *best) {
+                best_header = Some((seq, offset, hdr));
             }
         }
-        let Some((_seq, header)) = best_header else {
+        let Some((active_sequence, active_offset, header)) = best_header else {
             return Err(Error::invalid("VHDX: no valid header found"));
         };
         // Version must be 1; log fields indicate active log replay need.
         let log_length = le_u32(&header[68..72]);
-        if log_length != 0 {
-            // A non-zero log length is normal even on clean files, but a
-            // dirty log requires replay (not implemented). We conservatively
-            // proceed only if the .log GUID is all-zero? VHDX uses log GUID
-            // even on clean images, so only reject impossible lengths.
-            if u64::from(log_length) > inner.size() {
-                return Err(Error::invalid("VHDX: invalid log length"));
+        if log_length != 0 && u64::from(log_length) > inner.size() {
+            return Err(Error::invalid("VHDX: invalid log length"));
+        }
+        let read_only = inner.read_only();
+        if let Some(replay) = parse_log_replay(&*inner, &header)? {
+            if read_only {
+                // Forensics/read-only: never write to the image. Present the
+                // logged state through an overlay instead.
+                let mut ops = Vec::new();
+                let mut virtual_size = inner.size();
+                for entry in &replay.entries {
+                    if entry.flushed_file_offset > inner.size() {
+                        return Err(Error::invalid(
+                            "VHDX: log flushed file offset exceeds image size",
+                        ));
+                    }
+                    if entry.last_file_offset > virtual_size {
+                        virtual_size = entry.last_file_offset;
+                    }
+                    for op in &entry.ops {
+                        ops.push(op.clone());
+                    }
+                }
+                if virtual_size > inner.size() {
+                    virtual_size = virtual_size.div_ceil(ONE_MB) * ONE_MB;
+                }
+                inner = Arc::new(LogOverlay {
+                    base: inner,
+                    ops,
+                    size: virtual_size,
+                });
+            } else {
+                apply_log_to_disk(&*inner, &replay, &header, active_offset, active_sequence)?;
             }
         }
 

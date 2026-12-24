@@ -167,7 +167,7 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 | Format | Support |
 |---|---|
 | VHD | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku`/`MacX` parent locators); dynamic allocates 2 MiB blocks |
-| VHDX | Dynamic and differencing read/write, including state-7 partial blocks |
+| VHDX | Dynamic and differencing read/write, state-7 partial blocks, and log replay (read-only replay is in-memory) |
 | qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots and read-only snapshot selection (`qcow2@<name-or-id>:`), external data files, read-only backing-file chains, legacy internal AES encryption and embedded LUKS encryption (`qcow2@key:"<key-spec>":`) |
 | VMDK | Monolithic/hosted sparse v1, flat/split/VMFS descriptors, stream-optimized (read-only), and differencing read/write |
 | Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1/RAID5/RAID6 LVs, and arbitrary `slice` |

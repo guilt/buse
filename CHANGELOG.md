@@ -7,6 +7,11 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VHDX active log replay: validates `loge` entries (CRC32C, data sectors,
+  zero ranges, log GUID), applies fixed data/zero descriptors, extends the
+  file when needed, and clears the log GUID in both headers on writable
+  opens. Read-only opens never modify the image and expose the same replayed
+  view via an in-memory overlay. Native dirty-log fixture included.
 - qcow2 embedded LUKS encryption (`crypt_method = 2`): `qcow2@key:"<key-spec>":<image>`
   unlocks the embedded LUKS header (via `atlas-luks`) and decrypts/encrypts
   qcow2 data clusters using LUKS sector transforms with physical-offset IVs;
