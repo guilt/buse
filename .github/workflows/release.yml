@@ -58,6 +58,11 @@ jobs:
           - { target: aarch64-unknown-freebsd, os: ubuntu-latest, platform: freebsd-arm64, archive: tar.gz, cross: true, rust9x: false, experimental: false }
           - { target: x86_64-unknown-netbsd, os: ubuntu-latest, platform: netbsd-amd64, archive: tar.gz, cross: true, rust9x: false, experimental: false }
 
+          # illumos / Solaris targets (built with cross; see Cross.toml and
+          # scripts/cross-solaris-ld.sh).
+          - { target: x86_64-unknown-illumos, os: ubuntu-latest, platform: illumos-amd64, archive: tar.gz, cross: true, rust9x: false, experimental: false }
+          - { target: x86_64-pc-solaris, os: ubuntu-latest, platform: solaris-amd64, archive: tar.gz, cross: true, rust9x: false, experimental: false }
+
           # Experimental Linux architectures.
           - { target: i686-unknown-linux-musl, os: ubuntu-latest, platform: linux-386, archive: tar.gz, cross: true, rust9x: false, experimental: true }
           - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, platform: linux-armv7, archive: tar.gz, cross: true, rust9x: false, experimental: true }
@@ -162,6 +167,8 @@ jobs:
         continue-on-error: ${{ matrix.experimental }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER: ${{ github.workspace }}/scripts/cross-solaris-ld.sh
+          CARGO_TARGET_X86_64_PC_SOLARIS_LINKER: ${{ github.workspace }}/scripts/cross-solaris-ld.sh
         run: |
           set -euo pipefail
           if [[ "${{ matrix.cross }}" == "true" ]]; then

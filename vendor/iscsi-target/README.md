@@ -1,3 +1,5 @@
+<!-- Published as buse-iscsi-target; see BUSE-PATCHES.md for local fixes. -->
+
 # iscsi-target
 
 A pure Rust iSCSI target implementation for building custom storage solutions.

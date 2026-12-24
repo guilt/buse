@@ -7,6 +7,8 @@
 //! * macOS  — DiskImages / `diskutil image attach` (raw/sparse image file)
 //! * FreeBSD / DragonFly / NetBSD / OpenBSD — vnode disks via `mdconfig` /
 //!   `vnconfig` / `vndconfig` (raw/sparse image file)
+//! * illumos / Solaris — lofi loopback devices via `lofiadm` (raw/sparse
+//!   image file)
 //! * Windows — Virtual Disk API (`virtdisk.dll`: VHD/VHDX attach) and,
 //!   with the optional `iscsi` feature, a local iSCSI target for any backend
 //!

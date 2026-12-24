@@ -6,7 +6,8 @@
 //! | Operation | Command | Device |
 //! |---|---|---|
 //! | Attach read/write | `lofiadm -a IMAGE` | `/dev/lofi/N` |
-//! | Attach read-only | `lofiadm -r -a IMAGE` | `/dev/lofi/N` |
+//! | Attach read-only (illumos) | `lofiadm -r -a IMAGE` | `/dev/lofi/N` |
+//! | Attach read-only (Solaris 11.4) | `lofiadm -r IMAGE` (removable lofi) | `/dev/lofi/N` |
 //! | Detach | `lofiadm -d /dev/lofi/N` | — |
 //! | List | `lofiadm` | — |
 //!
@@ -95,11 +96,22 @@ fn normalize_device(target: &str) -> Option<String> {
 pub fn attach(spec: &BackendSpec, read_only: bool) -> Result<()> {
     let path = require_image(spec)?;
     let mut cmd = lofiadm_command();
-    // lofiadm requires -r before -a to open the backing file read-only.
     if read_only {
-        cmd.arg("-r");
+        // illumos: `-r` before `-a` opens the backing file read-only.
+        #[cfg(target_os = "illumos")]
+        {
+            cmd.arg("-r");
+            cmd.arg("-a");
+        }
+        // Oracle Solaris 11.4: `-r FILE` adds a read-only removable lofi.
+        #[cfg(target_os = "solaris")]
+        {
+            cmd.arg("-r");
+        }
+    } else {
+        cmd.arg("-a");
     }
-    cmd.arg("-a").arg(path);
+    cmd.arg(path);
     let out = run(&mut cmd)?;
     if !out.status.success() {
         return Err(Error::invalid(format!(

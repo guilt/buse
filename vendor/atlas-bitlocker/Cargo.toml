@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 rust-version = "1.88"
-name = "atlas-bitlocker"
+name = "buse-atlas-bitlocker"
 version = "26.1.1-a"
 authors = ["Julian A. Loy"]
 build = false
@@ -21,7 +21,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption."
+description = "buse fork of atlas-bitlocker: BitLocker unlock/diffuser and writable external-key volume support."
 documentation = "https://disk-atlas.julianloy.com/docs"
 readme = "README.md"
 keywords = [
@@ -36,7 +36,7 @@ categories = [
     "parser-implementations",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/05Narwhal/atlas-bitlocker"
+repository = "https://github.com/guilt/buse"
 
 [features]
 fuzzing = []
@@ -50,7 +50,9 @@ path = "src/lib.rs"
 version = "26.1.1-a"
 
 [dependencies.atlas-luks]
-version = "26.1.1-a"
+package = "buse-atlas-luks"
+version = "=26.1.1-a"
+path = "../atlas-luks"
 
 [dependencies.sha2]
 version = "0.11"
@@ -63,7 +65,9 @@ features = ["alloc"]
 default-features = false
 
 [dev-dependencies.atlas-luks]
-version = "26.1.1-a"
+package = "buse-atlas-luks"
+version = "=26.1.1-a"
+path = "../atlas-luks"
 features = ["test-util"]
 
 [lints.clippy]

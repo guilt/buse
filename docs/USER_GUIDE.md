@@ -26,8 +26,9 @@ encrypted layers, and find quick fixes when something does not work.
 
 Download a package from [Releases](https://github.com/guilt/buse/releases), or
 build locally. Prebuilt packages cover Linux (amd64/arm64), macOS
-(Intel/Apple Silicon), Windows 10+ (amd64), FreeBSD (amd64/arm64) and NetBSD
-(amd64); DragonFly BSD and OpenBSD build from source:
+(Intel/Apple Silicon), Windows 10+ (amd64), FreeBSD (amd64/arm64), NetBSD
+(amd64), illumos (amd64) and Solaris 11.4 (amd64); DragonFly BSD and OpenBSD
+build from source:
 
 ```sh
 make build                 # release binary with crypto + iscsi + tls features
@@ -71,6 +72,10 @@ buse detach disk.raw
 # /dev/vndNd or /dev/vndNc
 sudo buse attach disk.raw
 sudo buse detach md0
+
+# illumos / Solaris (root): prints /dev/lofi/N
+sudo buse attach disk.raw
+sudo buse detach /dev/lofi/N
 ```
 
 A RAM disk works without creating any files:
@@ -224,15 +229,19 @@ Attaches a backend as an OS block device:
   and OpenBSD) or `vndconfig` (NetBSD), and prints `/dev/mdN`, `/dev/vnN`,
   `/dev/vndNd` or `/dev/vndNc`. Requires root. FreeBSD and NetBSD support
   `--read-only`; see [BSDs](#bsds).
+- **illumos / Solaris:** attaches a raw/sparse image file as a lofi loopback
+  device through `lofiadm` and prints `/dev/lofi/N`. `--read-only` runs
+  `lofiadm -r -a` on illumos or `lofiadm -r FILE` (removable lofi) on Solaris
+  11.4; requires root. See [illumos and Solaris](#illumos-and-solaris).
 - **Windows:** attaches a `.vhd`/`.vhdx` file with the Virtual Disk API, or
   any other backend (RAID, md, encrypted volumes, raw images, `mem:`,
   composed drivers) through the built-in iSCSI Initiator (`iscsi` feature);
   prints `\\.\PhysicalDriveN`. Requires Administrator, plus `MSiSCSI` for
   the iSCSI path.
 
-macOS and BSD `attach` accept a single file-backed raw/sparse image only;
-serve composed backends with `buse nbd` (or `buse iscsi` where an initiator is
-available).
+macOS, BSD, illumos and Solaris `attach` accept a single file-backed
+raw/sparse image only; serve composed backends with `buse nbd` (or `buse iscsi`
+where an initiator is available).
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -255,6 +264,7 @@ Detaches an attached volume. Targets depend on the platform:
 | DragonFly | `vnN` or `/dev/vnN` |
 | NetBSD | `vndN` or `/dev/vndNd` (raw whole-disk partition) |
 | OpenBSD | `vndN` or `/dev/vndNc` |
+| illumos / Solaris | `/dev/lofi/N`, `lofiN`, `lofi/N` or a unit number |
 | Windows | `.vhd`/`.vhdx` path, backend spec (e.g. `mem:64M` or a RAID spec), iSCSI target IQN, or `\\.\PhysicalDriveN` |
 
 
@@ -265,7 +275,7 @@ buse list [--json]
 ```
 
 Lists attached volumes using OS tooling (`lsblk`/`ublk`, `diskutil`,
-`mdconfig -l -v`, `vnconfig -l`, `vndconfig -l`, or PowerShell
+`mdconfig -l -v`, `vnconfig -l`, `vndconfig -l`, `lofiadm`, or PowerShell
 `Get-Disk`/`wmic`). `buse ls` is an alias. With `--json`, the raw tool output is
 wrapped as `{"output":"..."}` with JSON string escaping.
 
@@ -986,6 +996,41 @@ Then connect with an NBD client:
 - **Read-only:** `buse nbd <backend> --read-only` works on every BSD even
   where the native vnode tool has no read-only option.
 
+### illumos and Solaris
+
+illumos and Solaris expose an image file as a block device through the `lofi`
+loopback driver and `lofiadm(8)`, so a single raw/sparse image can be attached
+without extra packages. Release packages include illumos and Solaris 11.4
+builds with the standard `crypto`, `iscsi` and `tls` features.
+`attach`/`detach` are root-only (write access to `/dev/lofictl`); `list` uses
+`lofiadm` without arguments.
+
+```sh
+# Attach (prints /dev/lofi/N), format/mount, then detach
+sudo buse attach disk.raw          # lofiadm -a disk.raw -> /dev/lofi/1
+sudo mkfs -F pcfs /dev/rlofi/1      # or newfs /dev/rlofi/1 for UFS
+sudo mount /dev/lofi/1 /mnt
+sudo buse detach /dev/lofi/1       # or: sudo buse detach lofi1
+
+# Read-only attach and listing
+#   illumos:      lofiadm -r -a disk.raw
+#   Solaris 11.4: lofiadm -r disk.raw (removable read-only lofi)
+sudo buse attach --read-only disk.raw
+sudo buse list                     # lofiadm
+```
+
+`buse attach` uses unlabeled lofi devices, exposing the whole image as
+`/dev/lofi/N` (character device `/dev/rlofi/N`). It does not use `lofiadm -l`,
+which creates separate `/dev/{dsk,rdsk}` partition links. Mappings are not
+persistent across reboots, and `buse parts` can probe a VTOC image directly
+with `buse parts file:vtoc.img`.
+
+Host `attach` accepts a single raw/sparse image file only; serve composed
+topologies with `buse nbd` and connect through an NBD client or VM guest, or
+use `buse iscsi` with an initiator. The lofi frontend has been validated on
+OpenIndiana Hipster (illumos, native `lofiadm` attach/read-only/detach) and
+Solaris 11.4 CBE.
+
 ### Windows
 
 Run from an Administrator prompt. Standard release packages include the
@@ -1104,6 +1149,8 @@ iqn.2026-12.buse:disk`).
 | BSD `attach` rejects a driver or `mem:` backend | Host attach supports a single raw/sparse image file through `mdconfig`/`vnconfig`/`vndconfig`; serve the topology with `buse nbd <backend>` (and connect with a host NBD client or QEMU) or `buse iscsi`. |
 | BSD `attach`/`detach` fails with permission or missing tool | Run with root (`sudo`/`doas`); use a FreeBSD (amd64/arm64) or NetBSD (amd64) release package, or build from source on DragonFly BSD/OpenBSD. |
 | `attach --read-only` fails on DragonFly or OpenBSD | Those vnode tools have no read-only mode; serve the image with `buse nbd <backend> --read-only` instead. |
+| illumos/Solaris `attach`/`detach` fails with permission or `lofiadm` missing | Run with root (write access to `/dev/lofictl`); use an illumos/Solaris release package or build from source, and use `buse nbd` for composed/non-file topologies. |
+| illumos/Solaris `attach` rejects a driver or `mem:` backend | Host attach supports a single raw/sparse image file through `lofiadm`; serve the topology with `buse nbd <backend>` (or `buse iscsi`). |
 | Need to know which optional features this binary has | Run `buse features` (or `buse features --json`); `buse --version` also prints a `features:` line. |
 | Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |
 

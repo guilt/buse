@@ -41,7 +41,7 @@ COMMANDS:
           NetBSD    -> vnode disk via vndconfig (/dev/vndNd)
           OpenBSD   -> vnode disk via vnconfig (/dev/vndNc)
           illumos   -> lofi loopback device via lofiadm (/dev/lofi/N)
-          Solaris   -> same lofi frontend as illumos (/dev/lofi/N)
+          Solaris   -> lofi loopback device via lofiadm (-r FILE read-only)
           Windows   -> VHD/VHDX via Virtual Disk API, or any backend via
                        iSCSI (--features iscsi; Administrator + MSiSCSI)
         On macOS, the BSDs and illumos/Solaris, attach takes a single

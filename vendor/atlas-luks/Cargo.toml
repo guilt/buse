@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 rust-version = "1.88"
-name = "atlas-luks"
+name = "buse-atlas-luks"
 version = "26.1.1-a"
 authors = ["Julian A. Loy"]
 build = false
@@ -21,7 +21,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Read and write LUKS1 and LUKS2 encrypted volumes: keyslot unlock with PBKDF2 or Argon2, AES-XTS and AES-CBC sector decryption and encryption."
+description = "buse fork of atlas-luks: LUKS1/LUKS2 unlock and writable integrity-aware volumes."
 documentation = "https://disk-atlas.julianloy.com/docs"
 readme = "README.md"
 keywords = [
@@ -36,7 +36,7 @@ categories = [
     "parser-implementations",
 ]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/05Narwhal/atlas-luks"
+repository = "https://github.com/guilt/buse"
 
 [features]
 test-util = ["dep:zstd"]

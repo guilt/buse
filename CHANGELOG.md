@@ -6,6 +6,37 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
+### Added
+- Native illumos/Solaris block frontend: `buse attach <file>` uses
+  `lofiadm -a` on a single raw/sparse image and prints `/dev/lofi/N`
+  (`lofiadm -r -a` on illumos / `lofiadm -r FILE` removable lofi on Solaris
+  11.4 for `--read-only`); `buse detach` accepts `/dev/lofi/N`, `lofiN`,
+  `lofi/N` or a unit number; `buse list` runs `lofiadm`. Root-only
+  `tests/platform_solaris.rs` covers attach/write/read/detach, read-only
+  rejection, composed-spec/missing-image rejection and detach target
+  validation. Non-file topologies use `buse nbd`/`buse iscsi` as on BSD.
+- illumos/Solaris release packages: the release workflow now publishes
+  `buse-illumos-amd64.tar.gz` (`x86_64-unknown-illumos`) and
+  `buse-solaris-amd64.tar.gz` (`x86_64-pc-solaris`) built with the standard
+  `crypto,iscsi,tls` features via `cross`. Added `Cross.toml` image pins for
+  both targets and `scripts/cross-solaris-ld.sh`, which links libgcc statically
+  and drops unnecessary `-lssp`/`-lgcc_s` arguments so binaries only depend on
+  base illumos/Solaris libraries. Validated the cross-built illumos binary in
+  an OpenIndiana Hipster QEMU guest (attach/list/write/read/read-only/detach)
+  and the Solaris 11.4 binary in a Solaris 11.4 CBE VM.
+- crates.io packaging: `buse` now carries an explicit package `exclude` list
+  for the large test fixtures and VM harnesses (crate ~340 KiB compressed),
+  and its optional `crypto`/`iscsi` features resolve buse-maintained fork
+  crates published on crates.io: `buse-atlas-luks`, `buse-atlas-bitlocker`
+  and `buse-iscsi-target`. The vendored copies remain the source of truth and
+  local path dependencies.
+- Documentation updates for illumos/Solaris: README platform/install tables,
+  user-guide attach/detach/list/platform/ troubleshooting sections,
+  developer capability/platform/release docs, library attach notes, and
+  regenerated CLI reference including `lofiadm` targets.
+
 ## [0.11.0] - 2026-12-24
 
 ### Added
@@ -522,7 +553,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/guilt/buse/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guilt/buse/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guilt/buse/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guilt/buse/compare/v0.8.0...v0.9.0

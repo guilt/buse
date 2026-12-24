@@ -1,15 +1,15 @@
 [package]
 edition = "2021"
-name = "iscsi-target"
+name = "buse-iscsi-target"
 version = "1.0.0"
 authors = ["Matt Lawless"]
 build = false
-description = "A pure Rust iSCSI target implementation"
+description = "buse fork of iscsi-target with initiator-compatibility fixes."
 readme = "README.md"
 keywords = ["iscsi", "storage", "scsi", "target", "network"]
 categories = ["network-programming", "filesystem"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/lawless-m/iscsi-crate"
+repository = "https://github.com/guilt/buse"
 
 [lib]
 name = "iscsi_target"

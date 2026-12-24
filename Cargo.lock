@@ -62,16 +62,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atlas-bitlocker"
-version = "26.1.1-a"
-dependencies = [
- "atlas-fs-core",
- "atlas-luks",
- "sha2",
- "zeroize",
-]
-
-[[package]]
 name = "atlas-corestorage"
 version = "26.1.1-a"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -95,26 +85,18 @@ dependencies = [
 [[package]]
 name = "atlas-luks"
 version = "26.1.1-a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db41ade5721cb99ccc816cdf7b2d2fa0cba5e292dd97d661a15744f1515358f9"
 dependencies = [
  "aes",
  "argon2",
- "aria",
  "atlas-fs-core",
  "base64",
- "camellia",
- "cast6",
- "cipher",
- "getrandom 0.2.17",
  "hmac",
- "kuznyechik",
  "pbkdf2",
  "serde_json",
- "serpent",
  "sha1",
  "sha2",
- "sm4",
- "twofish",
- "xts-mode",
  "zeroize",
 ]
 
@@ -172,18 +154,19 @@ dependencies = [
 
 [[package]]
 name = "buse"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aes-gcm",
  "argon2",
  "aria",
- "atlas-bitlocker",
  "atlas-corestorage",
  "atlas-fs-core",
- "atlas-luks",
  "belt-block",
  "blake2",
+ "buse-atlas-bitlocker",
+ "buse-atlas-luks",
+ "buse-iscsi-target",
  "camellia",
  "cast6",
  "chacha20",
@@ -192,7 +175,6 @@ dependencies = [
  "getrandom 0.2.17",
  "gift-cipher",
  "hkdf",
- "iscsi-target",
  "kuznyechik",
  "log",
  "ml-dsa",
@@ -211,6 +193,55 @@ dependencies = [
  "x25519-dalek",
  "xts-mode",
  "zeroize",
+]
+
+[[package]]
+name = "buse-atlas-bitlocker"
+version = "26.1.1-a"
+dependencies = [
+ "atlas-fs-core",
+ "buse-atlas-luks",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "buse-atlas-luks"
+version = "26.1.1-a"
+dependencies = [
+ "aes",
+ "argon2",
+ "aria",
+ "atlas-fs-core",
+ "base64",
+ "camellia",
+ "cast6",
+ "cipher",
+ "getrandom 0.2.17",
+ "hmac",
+ "kuznyechik",
+ "pbkdf2",
+ "serde_json",
+ "serpent",
+ "sha1",
+ "sha2",
+ "sm4",
+ "twofish",
+ "xts-mode",
+ "zeroize",
+]
+
+[[package]]
+name = "buse-iscsi-target"
+version = "1.0.0"
+dependencies = [
+ "byteorder",
+ "crc32c",
+ "hex",
+ "log",
+ "md5",
+ "rand",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -516,19 +547,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "iscsi-target"
-version = "1.0.0"
-dependencies = [
- "byteorder",
- "crc32c",
- "hex",
- "log",
- "md5",
- "rand",
- "thiserror 1.0.69",
 ]
 
 [[package]]

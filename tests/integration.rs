@@ -440,7 +440,7 @@ fn cli_help_version_create_make_vhd_and_info() {
     let help = String::from_utf8_lossy(&out.stdout);
     for needle in [
         "create", "info", "nbd", "iscsi", "attach", "ciphers", "parts", "gpt@N", "features",
-        "--json", "FreeBSD", "vault@", "8 KiB",
+        "--json", "FreeBSD", "illumos", "vault@", "8 KiB",
     ] {
         assert!(help.contains(needle), "help missing {needle}: {help}");
     }

@@ -17,10 +17,10 @@ attach helpers. Optional capabilities are feature-gated:
 ```toml
 [dependencies]
 # Core only (no external crates)
-buse = "0.11"
+buse = "0.12"
 
 # Or enable the standard feature set:
-# buse = { version = "0.11", features = ["crypto", "iscsi", "tls"] }
+# buse = { version = "0.12", features = ["crypto", "iscsi", "tls"] }
 ```
 
 | Feature | Adds |
@@ -211,11 +211,11 @@ The client side is `NbdClient::connect(host, port, export, read_only)` or
 ## Attach to the OS
 
 `buse::platform::attach(&spec, read_only, export)` and `detach(target)` map to
-`buse attach`/`buse detach`. macOS and BSD attach helpers take a file-backed
-`BackendSpec`; Linux starts an in-process NBD server for `ublk`; Windows uses
-the Virtual Disk API or the `iscsi` feature. For library callers that want a
-portable interface independent of host privileges, prefer `NbdServer::serve`
-or reading/writing the `BlockDevice` directly.
+`buse attach`/`buse detach`. macOS, BSD, illumos and Solaris attach helpers take
+a file-backed `BackendSpec`; Linux starts an in-process NBD server for `ublk`;
+Windows uses the Virtual Disk API or the `iscsi` feature. For library callers
+that want a portable interface independent of host privileges, prefer
+`NbdServer::serve` or reading/writing the `BlockDevice` directly.
 
 ## Examples and tests
 
