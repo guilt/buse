@@ -836,6 +836,103 @@ fn vhd_differencing_parent_chain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "crypto")]
+#[test]
+fn qcow2_internal_aes_encryption() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qcow2-aes.qcow2");
+    let fixture_str = fixture.display().to_string();
+    let spec = format!("qcow2@key:\"utf8:buse-test-key\":file:{fixture_str}");
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert_eq!(BackendSpec::parse(&parsed.to_string()).unwrap(), parsed);
+    let dev = parsed.open(true).unwrap();
+    assert_eq!(dev.size(), 1024 * 1024);
+    let mut sector = vec![0u8; 512];
+    dev.read_at(0, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x41));
+    let mut mid = vec![0u8; 1024];
+    dev.read_at(4096, &mut mid).unwrap();
+    assert!(mid.iter().all(|&b| b == 0x42));
+    dev.read_at(65536, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x43));
+    // The rest of the allocated cluster is encrypted zero plaintext.
+    dev.read_at(65536 + 512, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0));
+    dev.read_at(1048064, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0x44));
+    dev.read_at(262144, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0), "unallocated zero");
+
+    // A plain qcow2 spec must explain that a key is required.
+    let missing = BackendSpec::parse(&format!("qcow2:file:{fixture_str}"))
+        .unwrap()
+        .open(true);
+    assert!(missing.is_err());
+
+    // Writable path on a copy: partial sector write into an existing cluster,
+    // a write into an unallocated cluster (which must stay zero outside the
+    // written bytes), and persistence across reopen.
+    let dir = temp_dir("qcow2-aes");
+    let copy = dir.join("enc.qcow2");
+    std::fs::copy(&fixture, &copy).unwrap();
+    let copy_spec = format!("qcow2@key:\"utf8:buse-test-key\":file:{}", copy.display());
+    let parsed = BackendSpec::parse(&copy_spec).unwrap();
+    let rw = parsed.open(false).unwrap();
+    let patch = pattern(0x51, 600);
+    rw.write_at(4096 + 300, &patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(4096 + 300, &mut got).unwrap();
+    assert_eq!(got, patch);
+    // Bytes before and after the patch in the same sectors are preserved.
+    let mut before = vec![0u8; 300];
+    rw.read_at(4096, &mut before).unwrap();
+    assert!(before.iter().all(|&b| b == 0x42));
+    let mut after = vec![0u8; 1024 - 300 - 600];
+    rw.read_at(4096 + 900, &mut after).unwrap();
+    assert!(after.iter().all(|&b| b == 0x42));
+
+    let small = vec![0x55u8; 100];
+    rw.write_at(262144 + 1000, &small).unwrap();
+    drop(rw);
+    let reopened = BackendSpec::parse(&copy_spec).unwrap().open(true).unwrap();
+    let mut sector = vec![0u8; 512];
+    reopened.read_at(262144, &mut sector).unwrap();
+    assert!(sector.iter().all(|&b| b == 0));
+    let mut got = vec![0u8; 100];
+    reopened.read_at(262144 + 1000, &mut got).unwrap();
+    assert_eq!(got, small);
+    let mut cluster = vec![0u8; 512];
+    reopened.read_at(262144 + 2048, &mut cluster).unwrap();
+    assert!(cluster.iter().all(|&b| b == 0));
+    drop(reopened);
+
+    // If qemu-io is available, let QEMU decrypt and verify what we wrote.
+    if qemu_img() {
+        let image_opts = format!(
+            "driver=qcow2,file.driver=file,file.filename={},encrypt.format=aes,encrypt.key-secret=sec0",
+            copy.display()
+        );
+        for check in ["read -P 0x55 263144 100", "read -P 0x00 262144 1000"] {
+            let out = Command::new("qemu-io")
+                .args([
+                    "--object",
+                    "secret,id=sec0,data=buse-test-key",
+                    "--image-opts",
+                    "-c",
+                    check,
+                    &image_opts,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "qemu-io {check} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn qcow2_internal_snapshot_selection() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qcow2-snapshot.qcow2");

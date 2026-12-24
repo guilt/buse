@@ -469,7 +469,10 @@ impl BackendSpec {
             )),
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
-                if d.kind == DriverKind::Enc || d.kind.is_keyed_volume() {
+                if d.kind == DriverKind::Enc
+                    || d.kind.is_keyed_volume()
+                    || (d.kind == DriverKind::Qcow2 && d.key.is_some())
+                {
                     let _ = read_only;
                     return Err(Error::unsupported(format!(
                         "{}: this build was compiled without the 'crypto' feature",
@@ -622,10 +625,23 @@ impl BackendSpec {
                     DriverKind::Vhdx => {
                         Arc::new(formats::VhdxBackend::open(single_member(d.kind, members)?)?)
                     }
-                    DriverKind::Qcow2 => Arc::new(formats::Qcow2Backend::open_selected(
-                        single_member(d.kind, members)?,
-                        d.selector.as_deref(),
-                    )?),
+                    DriverKind::Qcow2 => {
+                        #[cfg(feature = "crypto")]
+                        let key = d
+                            .key
+                            .as_ref()
+                            .map(|key| key.resolve().map(zeroize::Zeroizing::new))
+                            .transpose()?;
+                        #[cfg(feature = "crypto")]
+                        let key_bytes: Option<&[u8]> = key.as_ref().map(|key| &key[..]);
+                        #[cfg(not(feature = "crypto"))]
+                        let key_bytes: Option<&[u8]> = None;
+                        Arc::new(formats::Qcow2Backend::open_selected(
+                            single_member(d.kind, members)?,
+                            d.selector.as_deref(),
+                            key_bytes,
+                        )?)
+                    }
                     DriverKind::Vmdk => {
                         Arc::new(formats::VmdkBackend::open(single_member(d.kind, members)?)?)
                     }
@@ -708,6 +724,19 @@ impl fmt::Display for DriverSpec {
             return Ok(());
         }
         if self.kind.is_partition_scheme() || self.kind.is_image_format() {
+            if self.kind == DriverKind::Qcow2 && self.key.is_some() {
+                write!(f, "qcow2@key:")?;
+                if let Some(key) = &self.key {
+                    write!(f, "{}:", quote_always(&key.to_string()))?;
+                }
+                if let Some(member) = self.members.first() {
+                    match member {
+                        BackendSpec::Driver(_) => write!(f, "({member})")?,
+                        _ => write!(f, "{member}")?,
+                    }
+                }
+                return Ok(());
+            }
             write!(f, "{}", self.kind.name())?;
             if let Some(selector) = &self.selector {
                 write!(f, "@{selector}")?;
@@ -1046,6 +1075,22 @@ impl<'a> SpecParser<'a> {
                 kind,
                 param: None,
                 selector,
+                cipher: None,
+                key: Some(key),
+                members: vec![member],
+            }));
+        }
+        if kind == DriverKind::Qcow2 && param_str == Some("key") {
+            let key = self.parse_key_spec(kind)?;
+            let member = self.parse_member(kind, depth)?;
+            self.skip_ws();
+            if matches!(self.peek(), Some(',')) {
+                return Err(Error::invalid("qcow2: expects exactly one member device"));
+            }
+            return Ok(BackendSpec::Driver(DriverSpec {
+                kind,
+                param: None,
+                selector: None,
                 cipher: None,
                 key: Some(key),
                 members: vec![member],

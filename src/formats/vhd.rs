@@ -347,11 +347,7 @@ fn join_posix_path(base: &str, components: &[String]) -> Option<String> {
         if piece.is_empty() || piece == "." {
             continue;
         }
-        if out.is_empty() {
-            out.push('/');
-        } else {
-            out.push('/');
-        }
+        out.push('/');
         out.push_str(piece);
     }
     if out.is_empty() {
@@ -398,8 +394,8 @@ impl<'a> BookmarkItems<'a> {
             return None;
         }
         let mut out = Vec::new();
-        for chunk in bytes.chunks_exact(4) {
-            let child = u32::from_le_bytes(chunk.try_into().ok()?) as usize;
+        for chunk in bytes.as_chunks::<4>().0 {
+            let child = u32::from_le_bytes(*chunk) as usize;
             out.push(self.string(child)?);
         }
         Some(out)
@@ -622,8 +618,10 @@ fn decode_alias_locator(raw: &[u8]) -> Option<String> {
                     let units = &value[2..];
                     if units.len().is_multiple_of(2) {
                         let words: Vec<u16> = units
-                            .chunks_exact(2)
-                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_be_bytes(*c))
                             .collect();
                         unicode_name = String::from_utf16(&words).ok();
                     }

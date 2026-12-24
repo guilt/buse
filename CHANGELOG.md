@@ -7,6 +7,12 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- qcow2 legacy internal AES encryption (`crypt_method = 1`):
+  `qcow2@key:"<key-spec>":<image>` (with the `crypto` feature) uses
+  QEMU's AES-128-CBC per 512-byte sector with plain64 virtual-sector IVs,
+  including encrypted zero-cluster initialization, partial-sector writes,
+  unallocated writes, and read/write interoperability; native QEMU-generated
+  `qcow2-aes.qcow2` fixture included.
 - VHD `Max ` parent locators containing classic Mac OS alias blobs (v2/v3)
   and modern `book`/`alis` bookmark blobs; their POSIX volume and target
   paths resolve differencing parents.

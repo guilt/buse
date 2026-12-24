@@ -4,8 +4,9 @@
 //! read-only backing file chains (relative paths resolved from the image
 //! directory), COW writes, and images with internal snapshots (the active L1
 //! table is exposed and shared L2/data clusters are COW-preserved on write),
-//! and external data files. Internal encryption is rejected with a clear
-//! error.
+//! and external data files. Legacy internal AES-CBC encryption (QEMU's
+//! `crypt_method = 1`, supplied via `qcow2@key:<key-spec>:<image>`) is
+//! supported with the `crypto` feature.
 
 use crate::backends::FileBackend;
 use crate::block::{check_bounds, BlockDevice};
@@ -45,11 +46,70 @@ enum ClusterMap {
     Compressed { offset: u64, csize: u64 },
 }
 
+/// Legacy qcow2 AES-CBC key transform: AES-128-CBC per 512-byte virtual
+/// sector, with the plain64 IV (the virtual sector number as an 8-byte
+/// little-endian value).
+#[cfg(feature = "crypto")]
+struct Qcow2Crypto {
+    cipher: aes::Aes128,
+}
+
+#[cfg(feature = "crypto")]
+impl Qcow2Crypto {
+    fn new(key: &[u8]) -> Result<Self> {
+        use aes::cipher::KeyInit;
+        if key.is_empty() {
+            return Err(Error::invalid("qcow2: empty AES key"));
+        }
+        let mut raw = [0u8; 16];
+        let take = key.len().min(raw.len());
+        raw[..take].copy_from_slice(&key[..take]);
+        let cipher = aes::Aes128::new_from_slice(&raw)
+            .map_err(|_| Error::invalid("qcow2: invalid AES key"))?;
+        raw.fill(0);
+        Ok(Self { cipher })
+    }
+
+    fn crypt_sector(&self, sector: u64, data: &mut [u8], encrypt: bool) {
+        use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
+        let mut previous = [0u8; 16];
+        previous[..8].copy_from_slice(&sector.to_le_bytes());
+        for chunk in data.as_chunks_mut::<16>().0 {
+            let mut saved = [0u8; 16];
+            if !encrypt {
+                saved.copy_from_slice(chunk);
+            }
+            let bytes: &mut [u8] = chunk;
+            if encrypt {
+                let Ok(block) = <&mut aes::cipher::Block<aes::Aes128>>::try_from(bytes) else {
+                    break;
+                };
+                for (byte, mask) in block.iter_mut().zip(&previous) {
+                    *byte ^= *mask;
+                }
+                self.cipher.encrypt_block(block);
+                previous.copy_from_slice(chunk);
+            } else {
+                let Ok(block) = <&mut aes::cipher::Block<aes::Aes128>>::try_from(bytes) else {
+                    break;
+                };
+                self.cipher.decrypt_block(block);
+                for (byte, mask) in block.iter_mut().zip(&previous) {
+                    *byte ^= *mask;
+                }
+                previous = saved;
+            }
+        }
+    }
+}
+
 /// QCOW2 image exposed as a [`BlockDevice`].
 pub struct Qcow2Backend {
     inner: Arc<dyn BlockDevice>,
     backing: Option<Box<dyn BlockDevice>>,
     data_file: Option<Arc<dyn BlockDevice>>,
+    #[cfg(feature = "crypto")]
+    crypto: Option<Qcow2Crypto>,
     read_only: bool,
     state: Mutex<State>,
 }
@@ -70,19 +130,25 @@ impl Qcow2Backend {
 
     /// Open a qcow2 image, optionally exposing an internal snapshot selected by
     /// its name (or numeric string id). Selecting a snapshot yields a read-only
-    /// view of the snapshot's L1 table.
-    pub fn open_selected(inner: Arc<dyn BlockDevice>, snapshot: Option<&str>) -> Result<Self> {
-        Self::open_inner(inner, 0, snapshot)
+    /// view of the snapshot's L1 table. `key` supplies the legacy AES key for
+    /// `crypt_method = 1` images.
+    pub fn open_selected(
+        inner: Arc<dyn BlockDevice>,
+        snapshot: Option<&str>,
+        key: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::open_inner(inner, 0, snapshot, key)
     }
 
     pub(crate) fn open_depth(inner: Arc<dyn BlockDevice>, depth: usize) -> Result<Self> {
-        Self::open_inner(inner, depth, None)
+        Self::open_inner(inner, depth, None, None)
     }
 
     fn open_inner(
         inner: Arc<dyn BlockDevice>,
         depth: usize,
         snapshot: Option<&str>,
+        key: Option<&[u8]>,
     ) -> Result<Self> {
         if inner.size() < 72 {
             return Err(Error::invalid("qcow2: image is too small for a header"));
@@ -154,10 +220,51 @@ impl Qcow2Backend {
         let cluster_size = 1u64 << cluster_bits;
         let virtual_size = be_u64(&header[24..32]);
         let crypt_method = be_u32(&header[32..36]);
-        if crypt_method != 0 {
-            return Err(Error::unsupported(
-                "qcow2: internal encryption is not supported (use an enc@... wrapper)",
-            ));
+        #[cfg(feature = "crypto")]
+        let crypto = match crypt_method {
+            0 => {
+                if key.is_some() {
+                    return Err(Error::invalid(
+                        "qcow2: a key was provided but the image is not encrypted",
+                    ));
+                }
+                None
+            }
+            1 => {
+                let key = key.ok_or_else(|| {
+                    Error::invalid(
+                        "qcow2: AES-encrypted image requires a key (use qcow2@key:\"<key-spec>\":<image>)",
+                    )
+                })?;
+                Some(Qcow2Crypto::new(key)?)
+            }
+            other => {
+                return Err(Error::unsupported(format!(
+                    "qcow2: encryption method {other} is not supported (only legacy AES is supported)"
+                )));
+            }
+        };
+        #[cfg(not(feature = "crypto"))]
+        {
+            match crypt_method {
+                0 => {
+                    if key.is_some() {
+                        return Err(Error::invalid(
+                            "qcow2: a key was provided but the image is not encrypted",
+                        ));
+                    }
+                }
+                1 => {
+                    return Err(Error::unsupported(
+                        "qcow2: AES-encrypted images require the 'crypto' feature",
+                    ));
+                }
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "qcow2: encryption method {other} is not supported (only legacy AES is supported)"
+                    )));
+                }
+            }
         }
         let mut l1_size = be_u32(&header[36..40]) as usize;
         let mut l1_table_offset = be_u64(&header[40..48]);
@@ -400,6 +507,8 @@ impl Qcow2Backend {
             inner,
             backing,
             data_file,
+            #[cfg(feature = "crypto")]
+            crypto,
             read_only,
             state: Mutex::new(State {
                 virtual_size,
@@ -664,6 +773,104 @@ impl Qcow2Backend {
         Ok(())
     }
 
+    #[cfg(feature = "crypto")]
+    fn crypt_sectors(&self, first_sector: u64, buf: &mut [u8], encrypt: bool) -> Result<()> {
+        if let Some(crypto) = &self.crypto {
+            if !buf.len().is_multiple_of(512) {
+                return Err(Error::invalid(
+                    "qcow2: encrypted range is not 512-byte aligned",
+                ));
+            }
+            for (index, sector) in buf.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+                crypto.crypt_sector(first_sector + index as u64, sector, encrypt);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_storage(
+        &self,
+        external: bool,
+        storage_offset: u64,
+        virtual_offset: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let _ = virtual_offset;
+        let dev: &dyn BlockDevice = match (&self.data_file, external) {
+            (Some(data_file), true) => &**data_file,
+            _ => &*self.inner,
+        };
+        if out.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "crypto")]
+        if self.crypto.is_some() {
+            let delta = (virtual_offset % 512) as usize;
+            let start_virtual = virtual_offset - delta as u64;
+            let end_virtual = virtual_offset
+                .checked_add(out.len() as u64)
+                .and_then(|end| end.checked_add(511))
+                .map(|end| end & !511)
+                .ok_or_else(|| Error::invalid("qcow2: encrypted read range overflows"))?;
+            let len = usize::try_from(end_virtual - start_virtual)
+                .map_err(|_| Error::invalid("qcow2: encrypted read range is too large"))?;
+            let storage_start = storage_offset
+                .checked_sub(delta as u64)
+                .ok_or_else(|| Error::invalid("qcow2: encrypted read offset underflows"))?;
+            let mut tmp = vec![0u8; len];
+            dev.read_at(storage_start, &mut tmp)?;
+            self.crypt_sectors(start_virtual / 512, &mut tmp, false)?;
+            out.copy_from_slice(&tmp[delta..delta + out.len()]);
+            return Ok(());
+        }
+        dev.read_at(storage_offset, out)
+    }
+
+    fn write_storage(
+        &self,
+        external: bool,
+        storage_offset: u64,
+        virtual_offset: u64,
+        input: &[u8],
+    ) -> Result<()> {
+        let _ = virtual_offset;
+        let dev: &dyn BlockDevice = match (&self.data_file, external) {
+            (Some(data_file), true) => &**data_file,
+            _ => &*self.inner,
+        };
+        if input.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "crypto")]
+        if self.crypto.is_some() {
+            let delta = (virtual_offset % 512) as usize;
+            let start_virtual = virtual_offset - delta as u64;
+            let end_virtual = virtual_offset
+                .checked_add(input.len() as u64)
+                .and_then(|end| end.checked_add(511))
+                .map(|end| end & !511)
+                .ok_or_else(|| Error::invalid("qcow2: encrypted write range overflows"))?;
+            let len = usize::try_from(end_virtual - start_virtual)
+                .map_err(|_| Error::invalid("qcow2: encrypted write range is too large"))?;
+            let storage_start = storage_offset
+                .checked_sub(delta as u64)
+                .ok_or_else(|| Error::invalid("qcow2: encrypted write offset underflows"))?;
+            let mut tmp = if delta == 0 && input.len() == len {
+                input.to_vec()
+            } else {
+                let mut tmp = vec![0u8; len];
+                dev.read_at(storage_start, &mut tmp)?;
+                self.crypt_sectors(start_virtual / 512, &mut tmp, false)?;
+                tmp[delta..delta + input.len()].copy_from_slice(input);
+                tmp
+            };
+            self.crypt_sectors(start_virtual / 512, &mut tmp, true)?;
+            dev.write_at(storage_start, &tmp)?;
+            return Ok(());
+        }
+        dev.write_at(storage_offset, input)
+    }
+
     fn read_virtual(&self, offset: u64, buf: &mut [u8], state: &State) -> Result<()> {
         let mut pos = offset;
         let mut out = buf;
@@ -680,12 +887,12 @@ impl Qcow2Backend {
                                 "qcow2: data cluster exceeds external data file size",
                             ));
                         }
-                        data_file.read_at(abs, &mut out[..n])?;
+                        self.read_storage(true, abs, pos, &mut out[..n])?;
                     } else {
                         if abs + n as u64 > self.inner.size() {
                             return Err(Error::invalid("qcow2: data cluster exceeds image size"));
                         }
-                        self.inner.read_at(abs, &mut out[..n])?;
+                        self.read_storage(false, abs, pos, &mut out[..n])?;
                     }
                 }
                 ClusterMap::Compressed { offset, csize } => {
@@ -758,6 +965,7 @@ impl Qcow2Backend {
         while !input.is_empty() {
             let cluster = pos / state.cluster_size;
             let in_cluster = pos % state.cluster_size;
+            let cluster_virtual = cluster * state.cluster_size;
             let n = ((state.cluster_size - in_cluster) as usize).min(input.len());
             let existing = self.lookup(state, cluster)?;
             let external = self.data_file.is_some();
@@ -791,7 +999,7 @@ impl Qcow2Backend {
                     let data = self.read_compressed_cluster(state, old_offset, csize)?;
                     let new_cluster = self.alloc_cluster(state)?;
                     let new_offset = new_cluster * state.cluster_size;
-                    self.inner.write_at(new_offset, &data)?;
+                    self.write_storage(false, new_offset, cluster_virtual, &data)?;
                     self.ensure_l2_writable(state, cluster)?;
                     self.set_l2_entry(state, cluster, new_offset)?;
                     self.free_compressed(state, old_offset, csize)?;
@@ -800,16 +1008,16 @@ impl Qcow2Backend {
                 ClusterMap::Zero(old_offset) => {
                     if external {
                         let guest_offset = cluster * state.cluster_size;
-                        if let Some(data_file) = &self.data_file {
-                            let zeros = vec![0u8; state.cluster_size as usize];
-                            data_file.write_at(guest_offset, &zeros)?;
-                        }
+                        let zeros = vec![0u8; state.cluster_size as usize];
+                        self.write_storage(true, guest_offset, guest_offset, &zeros)?;
                         self.ensure_l2_writable(state, cluster)?;
                         self.set_l2_entry(state, cluster, guest_offset)?;
                         guest_offset
                     } else {
                         let new_cluster = self.alloc_cluster(state)?;
                         let new_offset = new_cluster * state.cluster_size;
+                        let zeros = vec![0u8; state.cluster_size as usize];
+                        self.write_storage(false, new_offset, cluster_virtual, &zeros)?;
                         self.ensure_l2_writable(state, cluster)?;
                         self.set_l2_entry(state, cluster, new_offset)?;
                         if old_offset != 0 {
@@ -821,39 +1029,37 @@ impl Qcow2Backend {
                 ClusterMap::Unallocated => {
                     if external {
                         let guest_offset = cluster * state.cluster_size;
-                        if let Some(data_file) = &self.data_file {
-                            let zeros = vec![0u8; state.cluster_size as usize];
-                            data_file.write_at(guest_offset, &zeros)?;
-                        }
+                        let zeros = vec![0u8; state.cluster_size as usize];
+                        self.write_storage(true, guest_offset, guest_offset, &zeros)?;
                         self.ensure_l2_writable(state, cluster)?;
                         self.set_l2_entry(state, cluster, guest_offset)?;
                         guest_offset
                     } else {
                         let new_cluster = self.alloc_cluster(state)?;
                         let new_offset = new_cluster * state.cluster_size;
+                        let mut copy = vec![0u8; state.cluster_size as usize];
                         if let Some(backing) = &self.backing {
                             // Preserve the inherited backing data for unwritten
                             // parts of the freshly allocated cluster.
-                            let mut copy = vec![0u8; state.cluster_size as usize];
-                            let virtual_cluster_start = cluster * state.cluster_size;
-                            let avail = backing.size().saturating_sub(virtual_cluster_start);
+                            let avail = backing.size().saturating_sub(cluster_virtual);
                             let take = (state.cluster_size).min(avail) as usize;
                             if take > 0 {
-                                backing.read_at(virtual_cluster_start, &mut copy[..take])?;
+                                backing.read_at(cluster_virtual, &mut copy[..take])?;
                             }
-                            self.inner.write_at(new_offset, &copy)?;
                         }
+                        self.write_storage(false, new_offset, cluster_virtual, &copy)?;
                         self.ensure_l2_writable(state, cluster)?;
                         self.set_l2_entry(state, cluster, new_offset)?;
                         new_offset
                     }
                 }
             };
-            if let Some(data_file) = &self.data_file {
-                data_file.write_at(data_offset + in_cluster, &input[..n])?;
-            } else {
-                self.inner.write_at(data_offset + in_cluster, &input[..n])?;
-            }
+            self.write_storage(
+                self.data_file.is_some(),
+                data_offset + in_cluster,
+                pos,
+                &input[..n],
+            )?;
             pos += n as u64;
             input = &input[n..];
         }
