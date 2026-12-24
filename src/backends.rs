@@ -283,6 +283,8 @@ pub enum DriverKind {
     Raid5,
     RaidZ,
     Escrow,
+    Multipath,
+    Cache,
     Enc,
     Md,
     Luks,
@@ -312,6 +314,8 @@ impl DriverKind {
             DriverKind::Raid5 => "raid5",
             DriverKind::RaidZ => "raidz",
             DriverKind::Escrow => "escrow",
+            DriverKind::Multipath => "multipath",
+            DriverKind::Cache => "cache",
             DriverKind::Enc => "enc",
             DriverKind::Md => "md",
             DriverKind::Luks => "luks",
@@ -341,6 +345,8 @@ impl DriverKind {
             "raid5" => Some(DriverKind::Raid5),
             "raidz" => Some(DriverKind::RaidZ),
             "escrow" => Some(DriverKind::Escrow),
+            "multipath" => Some(DriverKind::Multipath),
+            "cache" => Some(DriverKind::Cache),
             "enc" => Some(DriverKind::Enc),
             "md" => Some(DriverKind::Md),
             "luks" => Some(DriverKind::Luks),
@@ -385,6 +391,7 @@ impl DriverKind {
 
     pub fn is_single_member(self) -> bool {
         self == DriverKind::Enc
+            || self == DriverKind::Cache
             || matches!(
                 self,
                 DriverKind::Luks
@@ -503,6 +510,14 @@ impl BackendSpec {
                         None => RaidZ::new(members)?,
                     }),
                     DriverKind::Escrow => Arc::new(Escrow::new(members)?),
+                    DriverKind::Multipath => Arc::new(crate::drivers::Multipath::new(members)?),
+                    DriverKind::Cache => {
+                        let member = single_member(d.kind, members)?;
+                        Arc::new(crate::drivers::Cache::new(
+                            member,
+                            d.param.unwrap_or(crate::drivers::DEFAULT_CACHE_SIZE),
+                        )?)
+                    }
                     DriverKind::Md => Arc::new(volumes::MdDevice::assemble(members)?),
                     #[cfg(feature = "crypto")]
                     DriverKind::Enc => {
@@ -1194,7 +1209,7 @@ impl<'a> SpecParser<'a> {
         if param_str.is_some()
             && matches!(
                 kind,
-                DriverKind::Raid1 | DriverKind::Escrow | DriverKind::Md
+                DriverKind::Raid1 | DriverKind::Escrow | DriverKind::Md | DriverKind::Multipath
             )
         {
             return Err(Error::invalid(format!(

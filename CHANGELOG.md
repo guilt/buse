@@ -7,6 +7,10 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Core multipath and caching drivers: `multipath:<path>,<path>,...` fails
+  reads/writes over to the next path on error (sticky active path, matching
+  sizes), and `cache[@SIZE]:<member>` adds a bounded 512-byte-sector LRU read
+  cache with write-through invalidation (default `16M`).
 - LUKS2 active online-re-encryption: initialized and in-progress metadata with
   `in-reencryption` hotzone/multi-key segments is opened by concatenating the
   active segments in id order with each segment's own keyslot key, cipher,

@@ -131,6 +131,8 @@ command and option.
 | `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs read-only) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
+| `multipath:<path>,<path>,...` | Failover across multiple paths to the same block device |
+| `cache[@SIZE]:<member>` | Bounded LRU read cache (write-through; default `16M`) |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; degraded assembly where reconstructable) |
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (requires the `crypto` feature) |
 | `luks:"KEY-SPEC":(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata) |

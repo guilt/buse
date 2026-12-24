@@ -295,6 +295,8 @@ Rules:
 | `raid5[@CHUNK]:m,m,m,...` | Rotating distributed parity | Read-modify-write for partial stripes |
 | `raidz[@SECTOR]:m,m,...` | ZFS-style variable-width parity | Default sector `4K` |
 | `escrow:m,m,...,m` | k-way bit escrow | Per-bit majority vote, corrects up to `(k-1)/2` bad members for odd `k` |
+| `multipath:m,m,...` | Paths to the same block device | Reads/writes fail over to the next path on error; all paths must have the same size; read-only only if all paths are read-only |
+| `cache[@SIZE]:m` | Bounded in-memory read cache over one member | Default `16M`; 512-byte LRU sectors; write-through with invalidation; read-only if member is read-only |
 | `enc@CIPHER:"KEY-SPEC":(m)` | Raw sector encryption | Requires `crypto` feature; see [Encryption](#6-encryption-and-key-specs) |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
@@ -319,8 +321,9 @@ Notes:
 - `usable` is the largest multiple of the chunk/sector that fits in the
   smallest member.
 - `raid0`, `raid4`, `raid5`, and `raidz` become read-only if any member is
-  read-only. `raid1` and `escrow` allow degraded operation and become read-only
-  only if all members are read-only.
+  read-only. `raid1`, `escrow` and `multipath` allow degraded operation and
+  become read-only only if all members are read-only. `cache` delegates
+  read-only to its member.
 - For even `k`, `escrow` majority ties fall back to the lowest-index readable
   member.
 

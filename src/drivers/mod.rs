@@ -14,20 +14,24 @@
 //! disks, or other drivers) and implement the same trait, so they can be served
 //! over NBD or attached through any buse platform frontend.
 
+mod cache;
 mod common;
 #[cfg(feature = "crypto")]
 mod enc;
 mod escrow;
+mod multipath;
 mod raid0;
 mod raid1;
 mod raid4;
 mod raid5;
 mod raidz;
 
+pub use cache::{Cache, DEFAULT_CACHE_SIZE};
 pub use common::{DEFAULT_CHUNK, DEFAULT_RAIDZ_SECTOR, MIN_CHUNK};
 #[cfg(feature = "crypto")]
 pub use enc::Enc;
 pub use escrow::Escrow;
+pub use multipath::Multipath;
 pub use raid0::Raid0;
 pub use raid1::Raid1;
 pub use raid4::Raid4;

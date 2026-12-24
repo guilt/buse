@@ -66,6 +66,8 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     raid5[@CHUNK]:<m>,<m>,<m>,...       distributed rotating parity
     raidz[@SECTOR]:<m>,<m>,<m>,...      ZFS-style variable-width parity
     escrow:<m>,<m>,...,<m>              k-way bit escrow + majority vote
+    multipath:<path>,<path>,...         identical paths; failover reads/writes
+    cache[@SIZE]:<member>               bounded LRU read cache (write-through)
     enc@CIPHER:\"<key-spec>\":(<m>)       sector encryption (crypto feature;
                                         see `buse ciphers`; e.g. aes-256-xts)
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;

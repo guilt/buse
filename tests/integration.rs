@@ -543,3 +543,120 @@ fn fixed_vhd_footer_and_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct Flaky {
+    inner: Arc<dyn BlockDevice>,
+    fail_reads: std::sync::atomic::AtomicBool,
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl BlockDevice for Flaky {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> buse::Result<()> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(buse::Error::invalid("injected read failure"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> buse::Result<()> {
+        if self.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(buse::Error::invalid("injected write failure"));
+        }
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&self) -> buse::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn multipath_backend_failover_and_spec() {
+    let spec = BackendSpec::parse("multipath:mem:64K,mem:64K").unwrap();
+    assert_eq!(BackendSpec::parse(&spec.to_string()).unwrap(), spec);
+    match &spec {
+        BackendSpec::Driver(d) => assert_eq!(d.kind, buse::backends::DriverKind::Multipath),
+        _ => panic!("expected multipath driver"),
+    }
+    assert!(BackendSpec::parse("multipath@4K:mem:64K,mem:64K").is_err());
+    assert!(BackendSpec::parse("multipath:mem:64K,mem:32K")
+        .unwrap()
+        .open(true)
+        .is_err());
+
+    let first_backing: Arc<dyn BlockDevice> =
+        Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let second_backing: Arc<dyn BlockDevice> =
+        Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let flaky = Arc::new(Flaky {
+        inner: first_backing.clone(),
+        fail_reads: std::sync::atomic::AtomicBool::new(true),
+        fail_writes: std::sync::atomic::AtomicBool::new(true),
+    });
+    let dev = buse::Multipath::new(vec![flaky.clone(), second_backing.clone()]).unwrap();
+    assert_eq!(dev.paths(), 2);
+    assert!(!dev.read_only());
+    dev.write_at(0, b"multipath").unwrap();
+    let mut buf = [0u8; 9];
+    second_backing.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"multipath");
+    dev.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"multipath");
+    dev.discard(0, 512).unwrap();
+    dev.flush().unwrap();
+
+    // With the first path still failing, a fresh multipath device reads
+    // through the second path and moves its active path there.
+    let second = MemoryBackend::new(64 * 1024, false).unwrap();
+    second.write_at(0, b"shared!").unwrap();
+    first_backing.write_at(0, b"stale!!").unwrap();
+    let dev = buse::Multipath::new(vec![flaky, Arc::new(second)]).unwrap();
+    let mut buf = [0u8; 7];
+    dev.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"shared!");
+}
+
+#[test]
+fn cache_backend_read_write_and_spec() {
+    let spec = BackendSpec::parse("cache@1K:mem:64K").unwrap();
+    assert_eq!(BackendSpec::parse(&spec.to_string()).unwrap(), spec);
+    match &spec {
+        BackendSpec::Driver(d) => {
+            assert_eq!(d.kind, buse::backends::DriverKind::Cache);
+            assert_eq!(d.param, Some(1024));
+        }
+        _ => panic!("expected cache driver"),
+    }
+    assert!(BackendSpec::parse("cache@0:mem:64K")
+        .unwrap()
+        .open(false)
+        .is_err());
+    let dev = spec.open(false).unwrap();
+    assert_eq!(dev.size(), 64 * 1024);
+    let pattern: Vec<u8> = (0..4096).map(|i| (i * 37 + 11) as u8).collect();
+    dev.write_at(700, &pattern).unwrap();
+    let mut got = vec![0u8; pattern.len()];
+    dev.read_at(700, &mut got).unwrap();
+    assert_eq!(got, pattern);
+    // Evict early sectors by reading more than the 1 KiB capacity.
+    let mut scratch = [0u8; 1024];
+    for offset in (0..64 * 1024).step_by(1024) {
+        dev.read_at(offset, &mut scratch).unwrap();
+    }
+    dev.read_at(700, &mut got).unwrap();
+    assert_eq!(got, pattern);
+    dev.discard(700, 512).unwrap();
+    let mut zeroed = vec![0xFFu8; 512];
+    dev.read_at(700, &mut zeroed).unwrap();
+    assert!(zeroed.iter().all(|&b| b == 0));
+    dev.flush().unwrap();
+
+    let ro = BackendSpec::parse("cache:mem:4K")
+        .unwrap()
+        .open(true)
+        .unwrap();
+    assert!(ro.read_only());
+    assert!(ro.write_at(0, b"x").is_err());
+    assert!(BackendSpec::parse("cache@1K:").is_err());
+}
