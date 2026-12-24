@@ -10,7 +10,7 @@ For user-facing usage see the [README](../README.md) and
 ```sh
 make build          # release binary with crypto + iscsi features
 make test           # default feature tests
-make test-all       # tests with all features (crypto + iscsi)
+make test-all       # tests with all features (crypto + iscsi + tls)
 make check          # fmt-check + clippy + test + test-all + docs-check
 make docs           # regenerate docs/CLI.md from the binary
 make docs-check     # verify docs/CLI.md is current
@@ -35,9 +35,9 @@ Everything is a `BlockDevice`; layers compose in any order:
 
 ```mermaid
 flowchart BT
-    A["byte sources<br/>file: / mem:"] --> B["image formats<br/>vhd / vhdx / qcow2 / vmdk"]
-    B --> C["transforms<br/>enc / RAID / escrow"]
-    C --> D["volume parsers<br/>gpt / mbr / apm / slice"]
+    A["byte sources<br/>file: / mem: / nbd: / nbds:"] --> B["image formats<br/>vhd / vhdx / qcow2 / vmdk"]
+    B --> C["transforms<br/>RAID / escrow / multipath / cache / enc"]
+    C --> D["volumes / partitions<br/>gpt / mbr / apm / disklabel / disklabel64 / vtoc / slice / lvm / md / unlock"]
     D --> E["filesystem / application"]
 ```
 
@@ -60,12 +60,15 @@ flowchart TB
         MACOS["src/platform/macos.rs<br/>DiskImages frontend"]
         WINDOWS["src/platform/windows.rs<br/>Virtual Disk API frontend"]
         NBD["src/nbd.rs<br/>fixed-newstyle NBD server"]
+        NBDCLIENT["src/nbd_client.rs<br/>synchronous NBD client"]
+        ISCSI["src/iscsi.rs<br/>portable iSCSI target"]
     end
     subgraph CORE["core"]
         BLOCK["src/block.rs<br/>BlockDevice trait + bounds checks"]
-        BACKENDS["src/backends.rs<br/>file/mem backends + nested spec parser"]
+        BACKENDS["src/backends.rs<br/>file/mem/NBD backends + nested spec parser"]
         KEYS["src/keys.rs<br/>KeySpec key sources"]
         CIPHERS["src/ciphers.rs<br/>cipher registry + builders"]
+        TLS["src/nbd_tls.rs<br/>optional TLS cert/CA helpers"]
         VHD["src/vhd.rs<br/>fixed VHD footer helpers"]
         ERROR["src/error.rs<br/>error types"]
     end
@@ -76,16 +79,22 @@ flowchart TB
     end
     MAIN --> BACKENDS
     MAIN --> NBD
+    MAIN --> ISCSI
     MAIN --> VHD
     LINUX --> NBD
     LINUX --> BACKENDS
     MACOS --> BACKENDS
     WINDOWS --> BACKENDS
+    NBD --> TLS
+    NBDCLIENT --> TLS
     BACKENDS --> BLOCK
+    BACKENDS --> NBDCLIENT
     BACKENDS --> DRIVERS
     BACKENDS --> VOLUMES
     BACKENDS --> FORMATS
     BACKENDS --> KEYS
+    NBDCLIENT --> BLOCK
+    ISCSI --> BLOCK
     DRIVERS --> CIPHERS
     DRIVERS --> BLOCK
     VOLUMES --> BLOCK
@@ -132,7 +141,7 @@ is not implemented yet.
 | OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS non-file topologies use `buse iscsi`/`buse nbd` with an available initiator) |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, multipath path failover, bounded LRU read cache, `enc` raw sector transform (optional `crypto` feature: XTS/stream ciphers + key specs), nested `enc` cascades | authenticated/kdf native volume formats, PQC key slots, threshold shares |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts, XOR checksum, sanity/version, head×sector-track cylinder geometry, partition tags including system/VxVM/BIOS-boot/FreeBSD, and permission flags; `v_bootinfo` and timestamps are ignored as in illumos `read_vtoc`, and `extvtoc` is an in-memory view of the same label), Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 and thin/snapshot LVs across one or more PVs (dm-thin metadata B-trees, CRC32C and tag/data area layout; writable thin LVs with data-block allocation, mapping/device-details B-tree updates, data/metadata bitmap space maps, refcounts, balanced mapping-tree rebuilds, snapshot COW, and no mutation on read-only opens; validated with `thin_check` and real LVM activation), arbitrary `slice`, `buse parts` auto-probe | opening a thin-pool LV directly (control device with no data-address space; select a thin/snapshot LV) |
-| md / encrypted volumes | **md** 0.90 and 1.x metadata for linear (including expanded multi-member concatenation), RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates, degraded assembly for RAID-1/4/5/6/10 (including mid-reshape), and active reshape (old/new geometry, level/chunk/layout changes, per-member `new_offset`, backwards flag, old-capacity sizing); clustered metadata accepted single-host; RAID-4/5/6 write-intent journal replay (4 KiB ring log metadata and payload pages validated with seeded CRC32C; sequential DATA/PARITY/FLUSH payloads, data-only parity recomputation, read-only opens expose the replayed pages only through an in-memory overlay without writing members or metadata, writable opens apply pending pages and parity, flush, write an empty journal checkpoint, advance the journal tail and rewrite/checksum all v1 superblocks); **LUKS1/LUKS2** (AES-XTS/CBC plus XTS/CBC Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, PBKDF2/Argon2; dm-integrity segments with HMAC-SHA1/SHA256/SHA512, AES-CMAC, AEAD AES-GCM/AES-CCM or ChaCha20-Poly1305 tags, tag verification and re-encryption; online-re-encryption metadata with active-segment/keyslot filtering, backup segments, and active hotzone/multi-key segments (concatenated per-segment keys, ciphers, IV tweaks and sector sizes, with multi-passphrase `luks:"k1"+"k2":` unlock when active segment keyslots use different passwords)), **BitLocker** (password/recovery password, clear key, startup key via 32-byte key or `.bek`, AES-CBC/XTS and Elephant-diffuser CBC), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard, hidden, system-encrypted and hidden-system volumes (boot-loader header at 0x7c00 or hidden-system header at 64 KiB with the system flag; primary/`backup=` headers; PBKDF2 SHA-512/SHA-256/SHA-256-boot/BLAKE2s/BLAKE2s-boot/Whirlpool/Streebog or Argon2id, PIM 0–65535, keyfiles, XTS ciphers/cascades, partial encryption (including hidden volumes), and system/hidden-system volumes writable, `protect=` hidden-volume write protection) with options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=` and safe-write fallback (`crypto` feature for encrypted formats) | linear arrays carrying an active reshape flag (kernel linear has no generic reshape; growing linear arrays adds a contiguous role and is supported); LUKS2 non-`none` `journal_encryption`/`journal_integrity` metadata (cryptsetup requires and emits only `none`; it rejects journal-encrypted LUKS2 segments); BitLocker TPM-only/TPM-hybrid protectors requiring TPM hardware; fixtures for every vendor edge case |
+| md / encrypted volumes | **md** 0.90 and 1.x metadata for linear (including expanded multi-member concatenation), RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates, degraded assembly for RAID-1/4/5/6/10 (including mid-reshape), and active reshape (old/new geometry, level/chunk/layout changes, per-member `new_offset`, backwards flag, old-capacity sizing); clustered metadata accepted single-host; RAID-4/5/6 write-intent journal replay (4 KiB ring log metadata and payload pages validated with seeded CRC32C; sequential DATA/PARITY/FLUSH payloads, data-only parity recomputation, read-only opens expose the replayed pages only through an in-memory overlay without writing members or metadata, writable opens apply pending pages and parity, flush, write an empty journal checkpoint, advance the journal tail and rewrite/checksum all v1 superblocks); **LUKS1/LUKS2** (AES-XTS/CBC plus XTS/CBC Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, PBKDF2/Argon2; dm-integrity segments with HMAC-SHA1/SHA256/SHA512, AES-CMAC, AEAD AES-GCM/AES-CCM or ChaCha20-Poly1305 tags, tag verification and re-encryption; online-re-encryption metadata with active-segment/keyslot filtering, backup segments, and active hotzone/multi-key segments (concatenated per-segment keys, ciphers, IV tweaks and sector sizes, with multi-passphrase `luks:"k1"+"k2":` unlock when active segment keyslots use different passwords)), **BitLocker** (password/recovery password, clear key, startup key via 32-byte key or `.bek`, AES-CBC/XTS and Elephant-diffuser CBC), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard, hidden, system-encrypted and hidden-system volumes (boot-loader header at 0x7c00 or hidden-system header at 64 KiB with the system flag; primary/`backup=` headers; PBKDF2 SHA-512/SHA-256/SHA-256-boot/BLAKE2s/BLAKE2s-boot/Whirlpool/Streebog or Argon2id, PIM 0–65535, keyfiles, XTS ciphers/cascades, partial encryption (including hidden volumes), and system/hidden-system volumes writable, `protect=` hidden-volume write protection) with options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=` and safe-write fallback (`crypto` feature for encrypted formats) | linear arrays carrying an active reshape flag (kernel linear has no generic reshape; growing linear arrays adds a contiguous role and is supported); LUKS2 non-`none` `journal_encryption`/`journal_integrity` metadata (cryptsetup requires and emits only `none`; it rejects journal-encrypted LUKS2 segments); BitLocker TPM-only/TPM-hybrid protectors requiring TPM hardware |
 | Image formats | **VHD** fixed, dynamic and differencing read/write (`W2ru`/`W2ku` parent locators, `MacX` file-URL locators, `Max ` Mac alias/bookmark blobs, parent-name fallback); **VHDX** dynamic and differencing read/write for BAT states 0/2/3/6 plus state-7 partial blocks via sector bitmaps, and validated VHDX log replay (writable opens apply log entries and clear the log GUID; read-only opens overlay the logged state in memory without modifying the image); **qcow2** v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshot-preserving active-image writes, read-only snapshot selection (`qcow2@<name-or-id>`), external data files, legacy internal AES-128-CBC and embedded LUKS encryption (`qcow2@key:"<key-spec>":<image>`, `crypto` feature), and **read-only backing-file chains**; **VMDK** monolithic/hosted sparse v1, flat/split descriptors (FLAT/VMFS/ZERO/SPARSE extents), read-only SESPARSE extents (64-bit grain directory/tables, 4 KiB grains; no journal replay), stream-optimized compressed read-only, and differencing parent chains read/write | — |
 | OCI / containers | — (OCI images are layered tar archives with manifests/whiteouts, not block devices; they belong in a filesystem/overlay layer above `BlockDevice`) | OCI/Docker image parser/overlay filesystem |
 | Filesystems | — (buse is a block/volume layer; mount filesystems with the OS) | filesystem parsing (ext4/APFS/NTFS/etc.), APFS-native encryption/FileVault on APFS, filesystem-specific structures and mounting |
@@ -289,8 +298,8 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
 | `tests/partition_canaries.rs` + `tests/fixtures/partitions/` | committed golden disklabel/disklabel64/VTOC/LVM fixture bytes (linear/striped/mirror/RAID1/RAID5/RAID6/thin/snapshot), CLI `parts` canaries, corruption/truncation/random-input robustness, writable dm-thin allocation/COW and read-only raw-byte invariance | `cargo test --test partition_canaries` |
 | `tests/md.rs` | md 0.90/1.x metadata, linear/RAID-0/1/4/5/6/10 (near/far/offset/far-sets) assembly, degraded reconstruction and writes, parity updates, native RAID-10, active-reshape and write-intent-journal fixtures, journal read-only overlay and writable replay/checkpointing, malformed metadata | `cargo test --test md` |
-| `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2 (integrity HMAC/AEAD, re-encryption metadata including distinct multi-passphrase active segments, non-AES XTS), BitLocker (password/recovery, clear key, startup key, Elephant diffuser), FileVault and VeraCrypt fixtures (PIM, keyfiles, Argon2id, hidden volumes, hidden-system, backup headers, cascades, system-encrypted read-only, hidden-volume protection): read/write unlock, wrong keys, options grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
-| `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/snapshot selection/external data/backing COW, VHD/VHDX/VMDK differencing and VHD `MacX` locators, VHDX partial blocks, VMDK flat/split/VMFS/stream-optimized, layering, `qemu-img check` | `cargo test --test formats` |
+| `tests/volume_unlock.rs` (`crypto`) | LUKS1/LUKS2 (integrity HMAC/AEAD, re-encryption metadata including distinct multi-passphrase active segments, non-AES XTS), BitLocker (password/recovery, clear key, startup key, Elephant diffuser), FileVault and VeraCrypt fixtures (PIM, keyfiles, Argon2id, hidden volumes, hidden-system, backup headers, cascades, system-encrypted writable, hidden-volume protection): read/write unlock, wrong keys, options grammar, CLI info | `cargo test --features crypto --test volume_unlock` |
+| `tests/formats.rs` | fixed VHD; qemu-generated qcow2/VMDK/VHD/VHDX, qcow2 refcount widths/compression/snapshots/snapshot selection/external data/backing COW, legacy AES and embedded LUKS encryption, VHD/VHDX/VMDK differencing and VHD `W2ru`/`W2ku`/`MacX`/`Max ` alias/bookmark locators, VHDX partial blocks and dirty-log replay, VMDK flat/split/VMFS/stream-optimized/SESPARSE, layering, `qemu-img check` | `cargo test --test formats` |
 | `tests/fuzz_smoke.rs` | deterministic malformed-input parser/spec robustness | `cargo test --test fuzz_smoke` |
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets; with `--features iscsi`: `buse iscsi` + optional iSCSIKit read test (skipped unless the signed dext and `iscsikitd` are available) | `cargo test` on macOS (runs automatically, no root); `cargo test --features iscsi --test platform_macos` |
 | `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount; with `--features iscsi`: real open-iscsi (`iscsiadm` + `iscsi_tcp`) discovery/login, `/dev/sdX` write/read | `scripts/vm-test-linux-platform.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1` |
@@ -392,12 +401,12 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
     `aarch64-unknown-freebsd`, `x86_64-unknown-netbsd`,
     `x86_64-unknown-illumos`, and `x86_64-pc-solaris`, both default core and
     `crypto,iscsi` features.
-  * Crypto / iSCSI: `tests/keys.rs` runs everywhere; a `crypto` job runs
+  * Features: `tests/keys.rs` runs everywhere; a `crypto` job runs
     `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
-    and Windows, and the lint job runs clippy/tests with all features plus
-    separate `crypto` and `iscsi` feature test runs. The portable Rust iSCSI
-    client integration test (`cli_iscsi_serves_backend_read_write`) runs in
-    these feature test jobs everywhere, including macOS (which has no
+    and Windows. The lint job runs clippy with all features plus separate test
+    runs for default features, `crypto`, `iscsi`, and `tls`. The portable Rust
+    iSCSI client integration test (`cli_iscsi_serves_backend_read_write`) runs
+    in these feature test jobs everywhere, including macOS (which has no
     built-in host iSCSI initiator); native initiator tests run on Linux
     (`open-iscsi`) and Windows (`MSiSCSI`).
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds
@@ -514,6 +523,10 @@ specifications:
   Aphek/pheki — the optional `crypto` feature's cipher implementations,
   PBKDF2/Argon2id key derivation for VeraCrypt, generic XTS sector transform and key
   wiping.
+* **rustls** ([rustls/rustls](https://github.com/rustls/rustls), with the
+  `ring` provider, `rustls-native-certs`, and `rustls-pemfile`) — the
+  optional `tls` feature's TLS 1.2/1.3 transport, PEM certificate/key parsing,
+  and system trust-root loading for `NBD_OPT_STARTTLS` and `nbds://`.
 * **Atlas** (`atlas-luks`, `atlas-bitlocker`, `atlas-corestorage`,
   `atlas-fs-core`, MIT OR Apache-2.0) — pure-Rust LUKS1/LUKS2, BitLocker and
   Apple CoreStorage/FileVault 2 readers/writers used by the optional `crypto`

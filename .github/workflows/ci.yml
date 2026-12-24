@@ -52,6 +52,9 @@ jobs:
       - name: Test (iscsi feature)
         run: cargo test --release --locked --features iscsi
 
+      - name: Test (tls feature)
+        run: cargo test --release --locked --features tls
+
   # Every standard GitHub-hosted runner image (free for public repositories).
   # This covers old Ubuntu kernels (22.04 = 5.15, 24.04 = 6.8), the latest
   # Ubuntu 26.04, arm64 Linux, old/new Intel and Apple Silicon macOS, and

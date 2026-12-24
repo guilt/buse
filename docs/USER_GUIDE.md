@@ -79,9 +79,9 @@ any order; a plain file is already a valid backend.
 
 ```mermaid
 flowchart BT
-    SRC["byte sources<br/>file: · mem:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
-    FMT --> XFORM["transforms<br/>RAID · escrow · enc"]
-    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · slice"]
+    SRC["byte sources<br/>file: · mem: · nbd: · nbds:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
+    FMT --> XFORM["transforms<br/>RAID · escrow · multipath · cache · enc"]
+    XFORM --> PARTS["volumes / partitions<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · md · unlock · slice"]
     PARTS --> USE["filesystem / application"]
 ```
 
@@ -310,7 +310,7 @@ Rules:
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
 | `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs allocate data blocks and COW shared blocks on write (read-only opens never mutate) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
-| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes |
+| `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes; write-intent journal replay |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase(s) in key spec (multiple quoted specs joined by `+` for active re-encryption segments with different keyslots); AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
@@ -422,17 +422,13 @@ format drivers (creating other container formats is out of scope; use
   striped, mirrored, RAID1/5/6 and thin/snapshot logical volumes
   (`stripe_count >= 1`, `stripe_size` chunk rotation across PVs, mirror images
   across PVs, or dm-thin metadata B-trees with shared snapshot blocks).
-  Thin/snapshot LVs are writable: unmapped chunk writes allocate free pool
-  data blocks, insert mappings, update the device's mapped-block count and
-  data/metadata space maps, and rebuild the mapping B-tree when a leaf fills;
-  writes to blocks shared by snapshots COW-copy the old chunk before updating
-  the mapping. Read-only opens only parse metadata and never modify the PV
-  bytes. Select a thin/snapshot LV, not the thin pool itself.
-
-Not implemented / rejected by design: opening a thin-pool LV directly (the
-pool LV is a control device with no data-address space; select one of its thin
-or snapshot LVs). LVM RAID5/RAID6 use the default LVM layouts
-(left-symmetric / rotating-zero-restart).
+  Thin/snapshot LVs are writable: writes allocate free pool data blocks on
+  first use, COW-copy blocks shared with snapshots, update the mapping/
+  device-details B-trees and space maps, and persist to the PV metadata.
+  Read-only opens never modify PV bytes. Select a thin/snapshot LV rather than
+  the thin-pool LV itself (the pool is a control device with no data-address
+  space). LVM RAID5/6 use the default layouts (left-symmetric /
+  rotating-zero-restart).
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and
 filesystem-level encryption (including APFS-native encryption and FileVault on
@@ -516,7 +512,7 @@ buse info 'bitlocker:file:startup.bek:(file:windows.img)'
 buse info 'filevault:"utf8:my password":(file:mac.img)'
 buse info 'filevault:env:FV_KEY:(file:mac.img)'
 
-# VeraCrypt standard or hidden volume (password selects the hidden header)
+# VeraCrypt standard or hidden volume (hidden header is tried when needed)
 buse info 'veracrypt:"utf8:my password":(file:volume.hc)'
 buse parts 'veracrypt:env:VC_KEY:(file:volume.hc)'
 
@@ -527,7 +523,7 @@ buse info 'veracrypt@kdf=argon2;pim=12:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@hidden=hidden:"utf8:hidden password":(file:volume.hc)'
 buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@hidden=normal;protect="utf8:hidden password":"utf8:outer password":(file:volume.hc)'
-# System-encrypted volume image (boot header at 0x7c00; read-only)
+# System-encrypted volume image (boot header at 0x7c00; writable)
 buse info 'veracrypt@pim=1:"utf8:system password":(file:system-disk.img)'
 # Hidden system volume (hidden header at 64 KiB with the system flag)
 buse info 'veracrypt@hidden=hidden;pim=1:"utf8:system password":(file:system-disk.img)'
@@ -546,8 +542,8 @@ Notes:
 - Passphrases/secrets are resolved through the same key-spec syntax and must
   be UTF-8. Use `env:` or `file:` to avoid putting them on the command line.
 - `buse info` opens read-only. `nbd`/`attach` open writable by default; writes
-  re-encrypt through the volume layer. Some formats fall back to read-only when
-  their metadata/state does not permit safe writes.
+  re-encrypt through the volume layer. Some formats are read-only by design
+  (for example qcow2 snapshot selection and SESPARSE VMDK extents).
 - LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC,
   AES-CMAC, AES-GCM, AES-CCM or ChaCha20-Poly1305 tags on read and regenerate
   tags on write; corrupt tags fail with an authentication error. LUKS2 cipher
@@ -570,27 +566,18 @@ Notes:
   era format). Modern APFS-native FileVault encryption is stored inside APFS
   volume metadata rather than an outer CoreStorage container and is out of
   scope (see the filesystem scope note above).
-- VeraCrypt support covers standard, hidden and system-encrypted volumes:
-  primary and `backup=` headers, PBKDF2-HMAC-SHA512, SHA-256 (boot schedule
-  for system volumes), BLAKE2s (boot schedule on system volumes), Whirlpool and
-  Streebog, or Argon2id, PIM 0–65535, keyfiles, the 256-bit XTS ciphers AES,
-  Serpent, Twofish, Camellia and Kuznyechik plus all of VeraCrypt's cipher
-  cascades (for example AES-Twofish-Serpent), and partially encrypted volumes
-  (the encrypted prefix is transformed; the plaintext tail is read/written
-  raw). A system-encrypted image is detected by its header at offset 0x7c00
-  (the last sector of the 63-sector boot area); encrypted data begins at the
-  header's encrypted-area start and system/partial volumes can be written
-  (when the data area does not overlap the header). Partially encrypted
-  hidden volumes behave the same way: the encrypted prefix is transformed and
-  the plaintext tail is read/written raw. Hidden-volume write
-  protection is enabled with `protect="<hidden key-spec>"` on an outer standard
-  volume: writes overlapping the hidden volume's data range are rejected while
-  other outer-volume writes remain allowed. `system=` is detected
-  automatically. Hidden system volumes use the same 64 KiB hidden-header
-  location with the system flag and boot KDF schedules; both primary and
-  `backup=` hidden headers are supported and writes are allowed outside the
-  encrypted header areas. System volumes (including hidden system volumes)
-  have no separate outer-volume protection target.
+- VeraCrypt support covers standard, hidden, system-encrypted and
+  hidden-system volumes: primary and `backup=` headers, SHA-512/SHA-256/
+  BLAKE2s/Whirlpool/Streebog KDFs (including system boot schedules) or
+  Argon2id, PIM 0–65535, keyfiles, 256-bit XTS ciphers/cascades, and partially
+  encrypted volumes (encrypted prefix transformed; plaintext tail read/written
+  raw). System-encrypted images are detected by the boot-area header at
+  0x7c00; hidden-system volumes use the 64 KiB hidden header with the system
+  flag. System, hidden-system and partial volumes are writable outside their
+  encrypted header areas. Hidden-volume write protection via
+  `protect="<hidden key-spec>"` on an outer standard volume rejects writes
+  overlapping the hidden volume while allowing other outer writes. System
+  volumes have no separate outer-volume protection target.
 - APFS-native encryption is an APFS filesystem feature, not a block/volume
   container format, and is out of scope (see the filesystem scope note above).
 

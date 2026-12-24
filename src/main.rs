@@ -89,11 +89,12 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     filevault:\"<key-spec>\":(<image>)    unlock Apple CoreStorage/FileVault 2
                                         volume (crypto feature)
     veracrypt[@opts]:\"<key-spec>\":(<image>)
-                                        unlock VeraCrypt standard/hidden/system
-                                        volume (crypto feature; opts: pim=,
-                                        hidden=,kdf=,backup=,protect=,keyfile=;
-                                        PBKDF2-SHA/Blake2s/Whirlpool/Streebog,
-                                        Argon2id, cascades; system/partial writable)
+                                        unlock VeraCrypt standard/hidden/system/
+                                        hidden-system volume (crypto feature;
+                                        opts: pim=,kdf=,hidden=,backup=,protect=,
+                                        keyfile=; PBKDF2-SHA/Blake2s/Whirlpool/
+                                        Streebog, Argon2id, cascades; system/
+                                        hidden-system/partial writable)
     gpt@N:(<disk>)                       slice GPT partition N (1-based)
     mbr@N:(<disk>)                       slice MBR partition N (logical 5+)
     apm@N:(<disk>)                       slice Apple Partition Map entry N
@@ -105,11 +106,12 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
     qcow2[@snapshot]:<image>             qcow2 image wrapper (snapshot = read-only)
+    qcow2@key:\"<key-spec>\":<image>       legacy AES or embedded LUKS qcow2 (crypto feature)
     vmdk:<image>                         VMware sparse image wrapper
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 
-KEY SPECS (for enc@.../luks/bitlocker/filevault/veracrypt; prefer env:/file: over inline keys):
+KEY SPECS (for enc@.../luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
     hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
     file:<path>   utf8:<text> | text:<text>
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img);

@@ -126,8 +126,9 @@ All notable changes to `buse` are documented here. The format follows
   `FLAT` extents).
 - LVM2 thin pools and snapshots: dm-thin metadata B-trees (CRC32C-verified)
   map virtual blocks to pool data chunks, including sparse holes and shared
-  copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures are
-  covered. Thin and snapshot LVs are read-only.
+  copy-on-write snapshot blocks; native `lvm2` thin/snapshot PV fixtures cover
+  metadata parsing and mappings (writes/allocation are covered in the latest
+  thin entry above).
 - LUKS2 authenticated encryption (dm-integrity): `hmac(sha1|sha256|sha512)`
   detached tags, `cmac(aes)` detached AES-CMAC tags (RFC 4493), `aead`
   AES-GCM and AES-CCM (RFC 4309, random 8-byte IV), and `poly1305` with

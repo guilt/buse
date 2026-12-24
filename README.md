@@ -48,7 +48,7 @@ buse attach disk.raw
 buse detach disk.raw
 ```
 
-Standard packages include the `iscsi` feature, so any backend works; `.vhd`/`.vhdx` files use the native Virtual Disk API instead.
+Standard packages include the `crypto` and `iscsi` features, so any backend works; `.vhd`/`.vhdx` files use the native Virtual Disk API instead.
 
 No image file is required for inspection or NBD — try a RAM disk:
 
@@ -63,10 +63,10 @@ need. `file:disk.img` is already a usable backend.
 
 ```mermaid
 flowchart LR
-    SRC["byte sources<br/>file: · mem:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
-    FMT --> XFORM["transforms<br/>RAID · escrow · enc"]
-    XFORM --> PARTS["partition slices<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · slice"]
-    PARTS --> USE["info / parts / nbd / attach"]
+    SRC["byte sources<br/>file: · mem: · nbd: · nbds:"] --> FMT["image formats<br/>VHD · VHDX · qcow2 · VMDK"]
+    FMT --> XFORM["transforms<br/>RAID · escrow · multipath · cache · enc"]
+    XFORM --> PARTS["volumes / partitions<br/>GPT · MBR · APM · disklabel · disklabel64 · VTOC · LVM · md · unlock · slice"]
+    PARTS --> USE["info / parts / nbd / iscsi / attach"]
 ```
 
 ```mermaid
@@ -97,9 +97,9 @@ flowchart TB
 | `buse iscsi <backend> [options]` | Serve a backend over iSCSI (`iscsi` feature). |
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
-| `buse list` | List attached volumes using OS tooling. |
+| `buse list` | List attached volumes using OS tooling (`ls` alias). |
 | `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
-| `buse ciphers` | List encryption ciphers, key sizes, modes, and aliases. |
+| `buse ciphers` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
 
 Common options:
@@ -108,10 +108,13 @@ Common options:
 |---|---|---|
 | `--size SIZE` | `create` | Image size, e.g. `64M`, `1G`, `4096`, `10MiB`. `K/M/G/T` are binary multiples (1024^n). |
 | `--vhd` | `create` | Create a fixed VHD instead of a raw sparse file. |
-| `--listen ADDR` | `nbd` | TCP listen address (default `127.0.0.1:10809`). |
+| `--listen ADDR` | `nbd`, `iscsi` | TCP listen address (NBD default `127.0.0.1:10809`; iSCSI default `127.0.0.1:3260`). `iscsi` also accepts `--bind`. |
 | `--unix PATH` | `nbd` | Listen on a Unix domain socket instead of TCP (Unix only). |
 | `--export NAME` | `nbd`, `attach` | NBD export name (default `buse`). |
-| `--read-only`, `--readonly` | `nbd`, `attach` | Open the backend and export/attach it read-only. |
+| `--target IQN` | `iscsi` | iSCSI target IQN (default `iqn.2026-12.buse:disk`). |
+| `--log-file PATH` | `iscsi` | Append debug logs to a file (`BUSE_ISCSI_LOG=1` enables logging to stderr when omitted). |
+| `--quiet`, `-q` | `iscsi` | Suppress the startup line. |
+| `--read-only`, `--readonly` | `nbd`, `iscsi`, `attach` | Open the backend and export/attach it read-only. |
 | `--tls-cert PEM`, `--tls-key PEM` | `nbd` | Require NBD TLS (`NBD_OPT_STARTTLS`) using the PEM certificate chain and key; requires the `tls` feature. |
 
 Run `buse --help` or see the generated [CLI reference](docs/CLI.md) for every
@@ -140,7 +143,7 @@ command and option.
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), B-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
-| `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`) |
+| `veracrypt[@options]:"KEY-SPEC":(image)` | Unlock a VeraCrypt standard/hidden/system-encrypted/hidden-system volume (`crypto` feature; options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=`; system/hidden-system writable) |
 
 Wrap a nested driver in parentheses:
 
@@ -168,11 +171,11 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --export data
 
 | Format | Support |
 |---|---|
-| VHD | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku`/`MacX` parent locators); dynamic allocates 2 MiB blocks |
-| VHDX | Dynamic and differencing read/write, state-7 partial blocks, and log replay (read-only replay is in-memory) |
+| VHD | Fixed, dynamic and differencing read/write (`W2ru`/`W2ku`/`MacX` parent locators, `Max ` Mac alias/bookmark blobs); dynamic allocates 2 MiB blocks |
+| VHDX | Dynamic and differencing read/write, state-7 partial blocks, and validated log replay (writable opens apply logs and clear the log GUID; read-only opens overlay the replayed state in memory) |
 | qcow2 | v2/v3 standard and deflate-compressed clusters, 1–64-bit refcounts, COW, internal snapshots and read-only snapshot selection (`qcow2@<name-or-id>:`), external data files, read-only backing-file chains, legacy internal AES encryption and embedded LUKS encryption (`qcow2@key:"<key-spec>":`) |
 | VMDK | Monolithic/hosted sparse v1, flat/split/VMFS descriptors, stream-optimized and SESPARSE extents (read-only), and differencing read/write |
-| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1/RAID5/RAID6 LVs, and arbitrary `slice` |
+| Partition tables / volumes | GPT, MBR (including extended/logical partitions), APM, BSD disklabel/disklabel64, Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16), Linux LVM2 linear/striped/mirrored/RAID1/RAID5/RAID6/thin/snapshot LVs (thin/snapshot writable with allocation and COW), md RAID, and arbitrary `slice` |
 
 ## Encryption
 
@@ -207,11 +210,12 @@ buse info 'bitlocker:hex:<64-hex-char-startup-key>:(file:windows.img)'
 # Apple CoreStorage / FileVault 2
 buse info 'filevault:"utf8:my password":(file:mac.img)'
 
-# VeraCrypt standard/hidden volume (PBKDF2 or Argon2id, PIM, keyfiles, cascades)
+# VeraCrypt standard/hidden/system/hidden-system volume (PBKDF2 or Argon2id, PIM, keyfiles, cascades)
 buse info 'veracrypt:env:VC_KEY:(file:volume.hc)'
 buse info 'veracrypt@pim=123;kdf=argon2:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@backup=backup:"utf8:my password":(file:volume.hc)'
 buse info 'veracrypt@hidden=normal;protect="utf8:hidden password":"utf8:outer password":(file:volume.hc)'
+buse info 'veracrypt@hidden=hidden;pim=1:"utf8:system password":(file:system-disk.img)'
 ```
 
 Linux md arrays can be assembled directly from their members:
