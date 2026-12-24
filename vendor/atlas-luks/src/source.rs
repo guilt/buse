@@ -525,6 +525,8 @@ pub enum IntegrityAuth {
     /// dm-crypt authenc(cmac(aes), ...): a detached AES-CMAC over the AAD and
     /// ciphertext, with a 16-byte MAC key at the end of the LUKS2 volume key.
     CmacAes,
+    /// dm-crypt rfc7539(chacha20,poly1305): ChaCha20-Poly1305 AEAD.
+    Poly1305,
 }
 
 impl IntegrityAuth {
@@ -536,6 +538,7 @@ impl IntegrityAuth {
             "hmac(sha256)" => Ok(Self::Hmac(Hash::Sha256)),
             "hmac(sha512)" => Ok(Self::Hmac(Hash::Sha512)),
             "cmac(aes)" => Ok(Self::CmacAes),
+            "poly1305" => Ok(Self::Poly1305),
             other => Err(Error::unsupported(format!(
                 "LUKS2 integrity type {}",
                 clip(other)
@@ -543,12 +546,24 @@ impl IntegrityAuth {
         }
     }
 
-    /// Authentication tag bytes stored per sector by dm-integrity.
-    pub fn tag_size(self) -> usize {
-        match self {
-            Self::Aead => 16 + 12,
-            Self::Hmac(hash) => hash.output_len(),
-            Self::CmacAes => 16,
+    /// Authentication tag bytes stored per sector by dm-integrity for this
+    /// integrity type and segment cipher spec.
+    pub fn tag_size_for(self, cipher: &str) -> Result<usize> {
+        match (self, cipher) {
+            (Self::Aead, "aes-gcm-random") => Ok(28),
+            (Self::Aead, "aes-ccm-random") => Ok(24),
+            (Self::Aead, other) => Err(Error::unsupported(format!(
+                "LUKS2 AEAD cipher {}",
+                clip(other)
+            ))),
+            (Self::Poly1305, "chacha20-plain64") => Ok(16),
+            (Self::Poly1305, "chacha20-random") => Ok(28),
+            (Self::Poly1305, other) => Err(Error::unsupported(format!(
+                "LUKS2 poly1305 cipher {}",
+                clip(other)
+            ))),
+            (Self::Hmac(hash), _) => Ok(hash.output_len()),
+            (Self::CmacAes, _) => Ok(16),
         }
     }
 }
@@ -576,6 +591,15 @@ pub enum PayloadCipher {
         key: AesKey,
         tag_len: usize,
     },
+    /// AES-CCM (RFC 4309): 3-byte key salt plus an 8-byte random IV stored
+    /// after the 16-byte authentication tag.
+    Ccm { key: AesKey, salt: [u8; 3] },
+    /// ChaCha20-Poly1305 (RFC 7539) with a 12-byte nonce, either derived from
+    /// the sector number (`chacha20-plain64`) or stored after the tag.
+    ChachaPoly {
+        key: Zeroizing<[u8; 32]>,
+        random_iv: bool,
+    },
 }
 
 impl PayloadCipher {
@@ -584,21 +608,52 @@ impl PayloadCipher {
     pub fn parse(spec: &str, auth: Option<IntegrityAuth>, key: &[u8]) -> Result<Self> {
         match auth {
             None => Ok(Self::Plain(SectorCipher::parse(spec, key)?)),
-            Some(IntegrityAuth::Aead) => {
-                if spec != "aes-gcm-random" {
-                    return Err(Error::unsupported(format!(
-                        "LUKS2 AEAD cipher {}",
-                        clip(spec)
-                    )));
+            Some(IntegrityAuth::Aead) => match spec {
+                "aes-gcm-random" => {
+                    let key = AesKey::new(key)
+                        .ok_or_else(|| Error::unsupported("LUKS2 AES-GCM key size"))?;
+                    Ok(Self::Gcm {
+                        key,
+                        tag_len: 16,
+                        iv_len: 12,
+                    })
                 }
-                let key = AesKey::new(key)
-                    .ok_or_else(|| Error::unsupported("LUKS2 AES-GCM key size"))?;
-                Ok(Self::Gcm {
-                    key,
-                    tag_len: 16,
-                    iv_len: 12,
-                })
-            }
+                "aes-ccm-random" => {
+                    if key.len() <= 3 {
+                        return Err(Error::unsupported("LUKS2 AES-CCM key is too short"));
+                    }
+                    let (aes_key, salt) = key.split_at(key.len() - 3);
+                    let key = AesKey::new(aes_key)
+                        .ok_or_else(|| Error::unsupported("LUKS2 AES-CCM key size"))?;
+                    let mut salt_bytes = [0u8; 3];
+                    salt_bytes.copy_from_slice(salt);
+                    Ok(Self::Ccm {
+                        key,
+                        salt: salt_bytes,
+                    })
+                }
+                other => Err(Error::unsupported(format!(
+                    "LUKS2 AEAD cipher {}",
+                    clip(other)
+                ))),
+            },
+            Some(IntegrityAuth::Poly1305) => match spec {
+                "chacha20-plain64" | "chacha20-random" => {
+                    if key.len() != 32 {
+                        return Err(Error::unsupported("LUKS2 ChaCha20-Poly1305 key size"));
+                    }
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(key);
+                    Ok(Self::ChachaPoly {
+                        key: Zeroizing::new(raw),
+                        random_iv: spec == "chacha20-random",
+                    })
+                }
+                other => Err(Error::unsupported(format!(
+                    "LUKS2 poly1305 cipher {}",
+                    clip(other)
+                ))),
+            },
             Some(IntegrityAuth::Hmac(hash)) => {
                 let mac_len = hash.output_len();
                 if key.len() <= mac_len {
@@ -644,6 +699,14 @@ impl PayloadCipher {
                 tag_len, iv_len, ..
             } => tag_len + iv_len,
             Self::Cmac { tag_len, .. } => *tag_len,
+            Self::Ccm { .. } => 16 + 8,
+            Self::ChachaPoly { random_iv, .. } => {
+                if *random_iv {
+                    16 + 12
+                } else {
+                    16
+                }
+            }
         }
     }
 
@@ -713,6 +776,34 @@ impl PayloadCipher {
                 }
                 base.decrypt_sector(iv_number, data);
                 Ok(())
+            }
+            Self::Ccm { key, salt } => {
+                if tag.len() < 24 {
+                    return Err(tag_mismatch());
+                }
+                let mut nonce = [0u8; 11];
+                nonce[..3].copy_from_slice(salt);
+                nonce[3..].copy_from_slice(&tag[16..24]);
+                let aad = aad_sector.to_le_bytes();
+                ccm_decrypt(key, &nonce, &aad, data, &tag[..16])
+            }
+            Self::ChachaPoly { key, random_iv } => {
+                if tag.len() < 16 {
+                    return Err(tag_mismatch());
+                }
+                let mut nonce = [0u8; 12];
+                if *random_iv {
+                    if tag.len() < 28 {
+                        return Err(tag_mismatch());
+                    }
+                    nonce.copy_from_slice(&tag[16..28]);
+                } else {
+                    nonce[..8].copy_from_slice(&iv_number.to_le_bytes());
+                }
+                let mut aad = [0u8; 20];
+                aad[..8].copy_from_slice(&aad_sector.to_le_bytes());
+                aad[8..].copy_from_slice(&nonce);
+                chacha_poly_decrypt(key, &nonce, &aad, data, &tag[..16])
             }
         }
     }
@@ -787,6 +878,52 @@ impl PayloadCipher {
                 tag[..*tag_len].copy_from_slice(&computed[..*tag_len]);
                 if tag.len() > *tag_len {
                     tag[*tag_len..].fill(0);
+                }
+                Ok(())
+            }
+            Self::Ccm { key, salt } => {
+                if tag.len() < 24 {
+                    return Err(tag_mismatch());
+                }
+                let mut nonce = [0u8; 11];
+                nonce[..3].copy_from_slice(salt);
+                getrandom::getrandom(&mut nonce[3..])
+                    .map_err(|_| Error::unsupported("no randomness for LUKS2 AES-CCM IV"))?;
+                let aad = aad_sector.to_le_bytes();
+                let auth_tag = ccm_encrypt(key, &nonce, &aad, data);
+                tag[..16].copy_from_slice(&auth_tag);
+                tag[16..24].copy_from_slice(&nonce[3..]);
+                if tag.len() > 24 {
+                    tag[24..].fill(0);
+                }
+                Ok(())
+            }
+            Self::ChachaPoly { key, random_iv } => {
+                if tag.len() < 16 {
+                    return Err(tag_mismatch());
+                }
+                let mut nonce = [0u8; 12];
+                if *random_iv {
+                    if tag.len() < 28 {
+                        return Err(tag_mismatch());
+                    }
+                    getrandom::getrandom(&mut nonce)
+                        .map_err(|_| Error::unsupported("no randomness for ChaCha20-Poly1305 nonce"))?;
+                } else {
+                    nonce[..8].copy_from_slice(&iv_number.to_le_bytes());
+                }
+                let mut aad = [0u8; 20];
+                aad[..8].copy_from_slice(&aad_sector.to_le_bytes());
+                aad[8..].copy_from_slice(&nonce);
+                let auth_tag = chacha_poly_encrypt(key, &nonce, &aad, data);
+                tag[..16].copy_from_slice(&auth_tag);
+                if *random_iv {
+                    tag[16..28].copy_from_slice(&nonce);
+                    if tag.len() > 28 {
+                        tag[28..].fill(0);
+                    }
+                } else if tag.len() > 16 {
+                    tag[16..].fill(0);
                 }
                 Ok(())
             }
@@ -885,6 +1022,349 @@ fn cmac_aes_into(key: &AesKey, parts: &[&[u8]], out: &mut [u8]) {
     if out.len() >= 16 {
         out[..16].copy_from_slice(&state);
     }
+}
+
+/// AES-CCM (RFC 3610, L=4, M=16) of a sector with an 11-byte nonce and
+/// 8-byte associated data. Encrypts `data` in place and returns the tag.
+fn ccm_encrypt(key: &AesKey, nonce: &[u8; 11], aad: &[u8; 8], data: &mut [u8]) -> [u8; 16] {
+    let tag = ccm_tag(key, nonce, aad, data);
+    ccm_ctr_xor(key, nonce, data);
+    tag
+}
+
+/// Decrypts `data` in place and verifies its 16-byte AES-CCM tag.
+fn ccm_decrypt(
+    key: &AesKey,
+    nonce: &[u8; 11],
+    aad: &[u8; 8],
+    data: &mut [u8],
+    expected: &[u8],
+) -> Result<()> {
+    ccm_ctr_xor(key, nonce, data);
+    let tag = ccm_tag(key, nonce, aad, data);
+    if !kdf::ct_eq(&tag, expected) {
+        data.fill(0);
+        return Err(tag_mismatch());
+    }
+    Ok(())
+}
+
+fn ccm_tag(key: &AesKey, nonce: &[u8; 11], aad: &[u8; 8], plaintext: &[u8]) -> [u8; 16] {
+    let mut x = [0u8; 16];
+    x[0] = 0x7b; // Adata=1, M'=7 (16-byte tag), L'=3 (4-byte length)
+    x[1..12].copy_from_slice(nonce);
+    let len = u32::try_from(plaintext.len()).unwrap_or(u32::MAX);
+    x[12..16].copy_from_slice(&len.to_be_bytes());
+    key.encrypt(&mut x);
+
+    let mut block = [0u8; 16];
+    block[0..2].copy_from_slice(&(aad.len() as u16).to_be_bytes());
+    block[2..10].copy_from_slice(aad);
+    for (a, b) in x.iter_mut().zip(&block) {
+        *a ^= *b;
+    }
+    key.encrypt(&mut x);
+
+    for chunk in plaintext.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        for (a, b) in x.iter_mut().zip(&block) {
+            *a ^= *b;
+        }
+        key.encrypt(&mut x);
+    }
+
+    let mut s0 = [0u8; 16];
+    s0[0] = 0x03; // L'=3
+    s0[1..12].copy_from_slice(nonce);
+    key.encrypt(&mut s0);
+    for (a, b) in x.iter_mut().zip(&s0) {
+        *a ^= *b;
+    }
+    x
+}
+
+fn ccm_ctr_xor(key: &AesKey, nonce: &[u8; 11], data: &mut [u8]) {
+    for (index, chunk) in data.chunks_mut(16).enumerate() {
+        let counter = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let mut block = [0u8; 16];
+        block[0] = 0x03;
+        block[1..12].copy_from_slice(nonce);
+        block[12..16].copy_from_slice(&counter.to_be_bytes());
+        key.encrypt(&mut block);
+        for (byte, stream) in chunk.iter_mut().zip(&block) {
+            *byte ^= *stream;
+        }
+    }
+}
+
+fn chacha20_quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut initial = [0u32; 16];
+    initial[0] = 0x6170_7865;
+    initial[1] = 0x3320_646e;
+    initial[2] = 0x7962_2d32;
+    initial[3] = 0x6b20_6574;
+    for i in 0..8 {
+        initial[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    initial[12] = counter;
+    for i in 0..3 {
+        initial[13 + i] = u32::from_le_bytes(nonce[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let mut state = initial;
+    for _ in 0..10 {
+        chacha20_quarter_round(&mut state, 0, 4, 8, 12);
+        chacha20_quarter_round(&mut state, 1, 5, 9, 13);
+        chacha20_quarter_round(&mut state, 2, 6, 10, 14);
+        chacha20_quarter_round(&mut state, 3, 7, 11, 15);
+        chacha20_quarter_round(&mut state, 0, 5, 10, 15);
+        chacha20_quarter_round(&mut state, 1, 6, 11, 12);
+        chacha20_quarter_round(&mut state, 2, 7, 8, 13);
+        chacha20_quarter_round(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = state[i].wrapping_add(initial[i]);
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
+    for (index, chunk) in data.chunks_mut(64).enumerate() {
+        let counter = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let stream = chacha20_block(key, counter, nonce);
+        for (byte, mask) in chunk.iter_mut().zip(&stream) {
+            *byte ^= *mask;
+        }
+    }
+}
+
+/// Poly1305 (RFC 8439) over a sequence of byte slices.
+struct Poly1305 {
+    r: [u32; 5],
+    s: [u32; 4],
+    h: [u32; 5],
+    buffer: [u8; 16],
+    buffered: usize,
+}
+
+impl Poly1305 {
+    fn new(key: &[u8; 32]) -> Self {
+        let r0 = u32::from_le_bytes(key[0..4].try_into().unwrap()) & 0x03ff_ffff;
+        let r1 = (u32::from_le_bytes(key[3..7].try_into().unwrap()) >> 2) & 0x03ff_ff03;
+        let r2 = (u32::from_le_bytes(key[6..10].try_into().unwrap()) >> 4) & 0x03ff_c0ff;
+        let r3 = (u32::from_le_bytes(key[9..13].try_into().unwrap()) >> 6) & 0x03f0_3fff;
+        let r4 = (u32::from_le_bytes(key[12..16].try_into().unwrap()) >> 8) & 0x000f_ffff;
+        let mut s = [0u32; 4];
+        for (i, slot) in s.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(key[16 + i * 4..20 + i * 4].try_into().unwrap());
+        }
+        Self {
+            r: [r0, r1, r2, r3, r4],
+            s,
+            h: [0; 5],
+            buffer: [0; 16],
+            buffered: 0,
+        }
+    }
+
+    fn blocks(&mut self, data: &[u8], full: bool) {
+        let [r0, r1, r2, r3, r4] = self.r.map(u64::from);
+        let s1 = r1 * 5;
+        let s2 = r2 * 5;
+        let s3 = r3 * 5;
+        let s4 = r4 * 5;
+        let hibit = if full { 1u64 << 24 } else { 0 };
+        for block in data.as_chunks::<16>().0 {
+            let w0 = u32::from_le_bytes(block[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(block[3..7].try_into().unwrap());
+            let w2 = u32::from_le_bytes(block[6..10].try_into().unwrap());
+            let w3 = u32::from_le_bytes(block[9..13].try_into().unwrap());
+            let w4 = u32::from_le_bytes(block[12..16].try_into().unwrap());
+            let mut h0 = u64::from(self.h[0]) + u64::from(w0 & 0x03ff_ffff);
+            let mut h1 = u64::from(self.h[1]) + u64::from((w1 >> 2) & 0x03ff_ffff);
+            let mut h2 = u64::from(self.h[2]) + u64::from((w2 >> 4) & 0x03ff_ffff);
+            let mut h3 = u64::from(self.h[3]) + u64::from((w3 >> 6) & 0x03ff_ffff);
+            let mut h4 = u64::from(self.h[4]) + u64::from((w4 >> 8) | hibit as u32);
+            let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+            let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+            let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+            let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+            let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+            let mask = 0x03ff_ffffu64;
+            let mut c = d0 >> 26;
+            h0 = d0 & mask;
+            d1 += c;
+            c = d1 >> 26;
+            h1 = d1 & mask;
+            d2 += c;
+            c = d2 >> 26;
+            h2 = d2 & mask;
+            d3 += c;
+            c = d3 >> 26;
+            h3 = d3 & mask;
+            d4 += c;
+            c = d4 >> 26;
+            h4 = d4 & mask;
+            h0 += c * 5;
+            c = h0 >> 26;
+            h0 &= mask;
+            h1 += c;
+            self.h = [h0 as u32, h1 as u32, h2 as u32, h3 as u32, h4 as u32];
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        if self.buffered > 0 {
+            let take = (16 - self.buffered).min(data.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 16 {
+                let buf = self.buffer;
+                self.blocks(&buf, true);
+                self.buffered = 0;
+            }
+        }
+        let bulk = data.len() / 16 * 16;
+        if bulk > 0 {
+            self.blocks(&data[..bulk], true);
+            data = &data[bulk..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        if self.buffered > 0 {
+            let at = self.buffered;
+            self.buffer[at] = 1;
+            self.buffer[at + 1..].fill(0);
+            let buf = self.buffer;
+            self.blocks(&buf, false);
+        }
+        let mut h0 = self.h[0];
+        let mut h1 = self.h[1];
+        let mut h2 = self.h[2];
+        let mut h3 = self.h[3];
+        let mut h4 = self.h[4];
+        let mask = 0x03ff_ffffu32;
+        let mut c = h1 >> 26;
+        h1 &= mask;
+        h2 = h2.wrapping_add(c);
+        c = h2 >> 26;
+        h2 &= mask;
+        h3 = h3.wrapping_add(c);
+        c = h3 >> 26;
+        h3 &= mask;
+        h4 = h4.wrapping_add(c);
+        c = h4 >> 26;
+        h4 &= mask;
+        h0 = h0.wrapping_add(c.wrapping_mul(5));
+        c = h0 >> 26;
+        h0 &= mask;
+        h1 = h1.wrapping_add(c);
+
+        let mut g0 = h0.wrapping_add(5);
+        c = g0 >> 26;
+        g0 &= mask;
+        let mut g1 = h1.wrapping_add(c);
+        c = g1 >> 26;
+        g1 &= mask;
+        let mut g2 = h2.wrapping_add(c);
+        c = g2 >> 26;
+        g2 &= mask;
+        let mut g3 = h3.wrapping_add(c);
+        c = g3 >> 26;
+        g3 &= mask;
+        let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
+        let select = (g4 >> 31).wrapping_sub(1);
+        g0 &= select;
+        g1 &= select;
+        g2 &= select;
+        g3 &= select;
+        let g4 = g4 & select;
+        let keep = !select;
+        h0 = (h0 & keep) | g0;
+        h1 = (h1 & keep) | g1;
+        h2 = (h2 & keep) | g2;
+        h3 = (h3 & keep) | g3;
+        h4 = (h4 & keep) | g4;
+        let w0 = h0 | (h1 << 26);
+        let w1 = (h1 >> 6) | (h2 << 20);
+        let w2 = (h2 >> 12) | (h3 << 14);
+        let w3 = (h3 >> 18) | (h4 << 8);
+        let f = u64::from(w0) + u64::from(self.s[0]);
+        let add0 = f as u32;
+        let mut carry = f >> 32;
+        let f = u64::from(w1) + u64::from(self.s[1]) + carry;
+        let add1 = f as u32;
+        carry = f >> 32;
+        let f = u64::from(w2) + u64::from(self.s[2]) + carry;
+        let add2 = f as u32;
+        carry = f >> 32;
+        let f = u64::from(w3) + u64::from(self.s[3]) + carry;
+        let add3 = f as u32;
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&add0.to_le_bytes());
+        out[4..8].copy_from_slice(&add1.to_le_bytes());
+        out[8..12].copy_from_slice(&add2.to_le_bytes());
+        out[12..16].copy_from_slice(&add3.to_le_bytes());
+        out
+    }
+}
+
+fn chacha_poly_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let block0 = chacha20_block(key, 0, nonce);
+    let mut poly_key = [0u8; 32];
+    poly_key.copy_from_slice(&block0[..32]);
+    let mut mac = Poly1305::new(&poly_key);
+    mac.update(aad);
+    let aad_pad = (16 - aad.len() % 16) % 16;
+    mac.update(&[0u8; 16][..aad_pad]);
+    mac.update(ciphertext);
+    let data_pad = (16 - ciphertext.len() % 16) % 16;
+    mac.update(&[0u8; 16][..data_pad]);
+    let mut tail = [0u8; 16];
+    tail[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
+    tail[8..].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    mac.update(&tail);
+    mac.finalize()
+}
+
+fn chacha_poly_encrypt(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+    chacha20_xor(key, nonce, data);
+    chacha_poly_tag(key, nonce, aad, data)
+}
+
+fn chacha_poly_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+    expected: &[u8],
+) -> Result<()> {
+    let tag = chacha_poly_tag(key, nonce, aad, data);
+    if !kdf::ct_eq(&tag, expected) {
+        data.fill(0);
+        return Err(tag_mismatch());
+    }
+    chacha20_xor(key, nonce, data);
+    Ok(())
 }
 
 fn tag_mismatch() -> Error {
@@ -1518,5 +1998,83 @@ mod cmac_tests {
             cmac_aes_into(&key, &[message], &mut out);
             assert_eq!(&hex(&out[..16]), expected, "len {}", message.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod aead_tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn chacha20_block_matches_rfc_8439() {
+        let key: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
+        let nonce = hex("000000090000004a00000000");
+        let nonce: [u8; 12] = nonce.try_into().unwrap();
+        let block = chacha20_block(&key, 1, &nonce);
+        assert_eq!(
+            hex_of(&block),
+            "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e"
+        );
+    }
+
+    #[test]
+    fn poly1305_matches_rfc_8439() {
+        let key: [u8; 32] = hex(
+            "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
+        )
+        .try_into()
+        .unwrap();
+        let mut mac = Poly1305::new(&key);
+        mac.update(b"Cryptographic ");
+        mac.update(b"Forum Research Group");
+        assert_eq!(
+            hex_of(&mac.finalize()),
+            "a8061dc1305136c6c22b8baf0c0127a9"
+        );
+    }
+
+    #[test]
+    fn chacha20_poly1305_matches_aead_vector() {
+        let key: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
+        let nonce: [u8; 12] = (0u8..12).collect::<Vec<_>>().try_into().unwrap();
+        let aad: [u8; 20] = (0u8..20).collect::<Vec<_>>().try_into().unwrap();
+        let plain: Vec<u8> = (0u8..64).collect();
+        let mut data = plain.clone();
+        let tag = chacha_poly_encrypt(&key, &nonce, &aad, &mut data);
+        assert_eq!(
+            hex_of(&data),
+            "89fa0a032d12a347bf8a35f89410006cd961a0f44561bbaefe8e35de69ddb823cca10ed0c23b97bf1f1b5cf349b9a10c4eb59b47c91d8eac2a81e33cac72a0e9"
+        );
+        assert_eq!(hex_of(&tag), "521770aa959f0409670728d8d6063de2");
+        chacha_poly_decrypt(&key, &nonce, &aad, &mut data, &tag).unwrap();
+        assert_eq!(data, plain);
+    }
+
+    #[test]
+    fn aes_ccm_matches_reference_vector() {
+        let key = AesKey::new(&(0u8..16).collect::<Vec<_>>()).unwrap();
+        let nonce: [u8; 11] = hex("101112131415161718191a").try_into().unwrap();
+        let aad: [u8; 8] = hex("0807060504030201").try_into().unwrap();
+        let plain: Vec<u8> = (0u8..32).collect();
+        let mut data = plain.clone();
+        let tag = ccm_encrypt(&key, &nonce, &aad, &mut data);
+        assert_eq!(
+            hex_of(&data),
+            "4c6e7fd8c4b857ac8605e3682e6e90a13179ca4a5bc86cf8f2599c1881e5ccf5"
+        );
+        assert_eq!(hex_of(&tag), "05e7fa29eaf858378921a1655307cee1");
+        ccm_decrypt(&key, &nonce, &aad, &mut data, &tag).unwrap();
+        assert_eq!(data, plain);
     }
 }

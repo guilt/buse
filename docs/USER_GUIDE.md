@@ -305,7 +305,7 @@ Rules:
 | `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs are read-only |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes |
-| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC, re-encryption metadata |
+| `luks:"KEY-SPEC":(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase in key spec; AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
 | `bitlocker:"KEY-SPEC":(image)` | BitLocker encrypted volume | `crypto` feature; password, 48-digit recovery password, clear key, or startup key (32-byte external key / `.bek` file); AES-CBC/XTS and Elephant diffuser |
 | `filevault:"KEY-SPEC":(image)` | Apple CoreStorage/FileVault 2 volume | `crypto` feature; passphrase or recovery key; `corestorage` alias |
 | `veracrypt[@options]:"KEY-SPEC":(image)` | Standard, hidden or system-encrypted VeraCrypt volume | `crypto` feature; options `pim=`, `kdf=pbkdf2\|blake2s\|whirlpool\|streebog\|argon2\|auto`, `hidden=auto\|normal\|hidden`, `backup=primary\|backup\|auto`, `protect=`, `keyfile=` (repeatable); PBKDF2-HMAC-SHA512/SHA256/Blake2s/Whirlpool/Streebog (boot schedules on system volumes), Argon2id, keyfiles, single XTS ciphers and cascades; system and partially encrypted volumes are writable; `truecrypt` alias |
@@ -483,7 +483,7 @@ decrypted payload as a normal `BlockDevice` (so `info`, `parts`, `nbd` and
 `attach` work on it):
 
 ```sh
-# LUKS1 / LUKS2 (XTS/CBC, optional dm-integrity HMAC/AEAD/CMAC tags)
+# LUKS1 / LUKS2 (XTS/CBC, optional dm-integrity tags)
 buse info 'luks:env:LUKS_KEY:(file:disk.img)'
 buse parts 'luks:env:LUKS_KEY:(file:disk.img)'   # parse a GPT inside LUKS
 buse nbd 'luks:env:LUKS_KEY:(file:disk.img)' --export unlocked
@@ -528,8 +528,8 @@ Notes:
 - `buse info` opens read-only. `nbd`/`attach` open writable by default; writes
   re-encrypt through the volume layer. Some formats fall back to read-only when
   their metadata/state does not permit safe writes.
-- LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC, AES-CMAC or
-  AES-GCM tags on read and regenerate tags on write; corrupt tags fail with an
+- LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC, AES-CMAC,
+  AES-GCM, AES-CCM or ChaCha20-Poly1305   AES-GCM tags on read and regenerate tags on write; corrupt tags fail with an
   authentication error. LUKS2 cipher agility includes XTS and CBC modes for
   Serpent, Twofish, Camellia, ARIA, SM4, Kuznyechik and Cast6. LUKS2 metadata with backup segments from an initialized
   online re-encryption (`online-reencrypt*` requirements) is accepted for the

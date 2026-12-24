@@ -1396,7 +1396,7 @@ fn parse_segments(root: &Value, source: &dyn BlockSource) -> Result<Vec<V2Segmen
                 }
             }
             let auth = IntegrityAuth::parse(kind)?;
-            let expected_tag = u32::try_from(auth.tag_size())
+            let expected_tag = u32::try_from(auth.tag_size_for(&cipher)?)
                 .map_err(|_| bad_field(JSON_STRUCTURE, "integrity", 0))?;
             let layout = IntegrityLayout::parse(source, offset, sector_size, expected_tag)?;
             Some(V2Integrity { auth, layout })

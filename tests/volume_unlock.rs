@@ -107,6 +107,13 @@ fn luks2_integrity_hmac_gcm_read_write_and_tamper() {
         ("luks2-integrity-hmac.img", 5616u64 * 512, 0x122000usize),
         ("luks2-integrity-gcm.img", 5648u64 * 512, 0x122000usize),
         ("luks2-integrity-cmac.img", 5616u64 * 512, 0x12a000usize),
+        ("luks2-integrity-ccm.img", 5616u64 * 512, 0x12a000usize),
+        ("luks2-integrity-chacha.img", 5616u64 * 512, 0x122000usize),
+        (
+            "luks2-integrity-chacha-plain.img",
+            5616u64 * 512,
+            0x12a000usize,
+        ),
     ] {
         let spec = fixture_spec("luks", "utf8:luks-TEST", name);
         let parsed = BackendSpec::parse(&spec).unwrap();
