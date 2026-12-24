@@ -1423,7 +1423,7 @@ impl<'a> SpecParser<'a> {
         }
         if kind == DriverKind::Vault {
             let raw_cipher = param_str.ok_or_else(|| {
-                Error::invalid("vault: expected vault@<cipher>:<pass|mlkem768>:<key-spec>:<member>")
+                Error::invalid("vault: expected vault@<cipher>:<pass|mlkem768|x25519-mlkem768>:<key-spec>:<member>")
             })?;
             let cipher = crate::aead::normalize(raw_cipher)?.name.to_string();
             self.skip_ws();
@@ -1431,9 +1431,9 @@ impl<'a> SpecParser<'a> {
                 Error::invalid("vault: expected ':' after key kind (pass or mlkem768)")
             })?;
             let key_kind = self.input[self.pos..colon].trim().to_string();
-            if !matches!(key_kind.as_str(), "pass" | "mlkem768") {
+            if !matches!(key_kind.as_str(), "pass" | "mlkem768" | "x25519-mlkem768") {
                 return Err(Error::invalid(format!(
-                    "vault: unknown key kind '{key_kind}' (use pass or mlkem768)"
+                    "vault: unknown key kind '{key_kind}' (use pass, mlkem768 or x25519-mlkem768)"
                 )));
             }
             self.pos = colon + 1;

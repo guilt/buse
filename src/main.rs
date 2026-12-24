@@ -95,11 +95,18 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     split@<t>:<m>,<m>,...               threshold secret sharing (crypto feature;
                                         any t of N shares reconstruct; writes
                                         update all members; 2..255 members)
-    vault@CIPHER:<pass|mlkem768>:\"<key-spec>\":(<image>)
+    vault@CIPHER:<pass|mlkem768|x25519-mlkem768>:\"<key-spec>\":(<image>)
                                         native authenticated volume with 4 KiB
-                                        header + key slot (crypto feature; pass =
-                                        Argon2id, mlkem768 = ML-KEM-768 PQC; run
+                                        header + key slots (crypto feature; pass =
+                                        Argon2id, mlkem768 = ML-KEM-768 PQC,
+                                        x25519-mlkem768 = hybrid PQ slot; run
                                         `buse init` once before reading)
+
+    vault add-slot <backend> <kind> <key-spec>
+    vault remove-slot <backend>
+        Manage `vault@` key slots: add a pass/mlkem768/x25519-mlkem768 slot
+        using the backend's current key, or remove the slot matched by the
+        backend's key spec (never the last slot).
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
@@ -487,6 +494,37 @@ fn cmd_ciphers() -> buse::Result<()> {
     Ok(())
 }
 
+fn cmd_vault(args: &[String]) -> buse::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("add-slot") => {
+            if args.len() != 4 {
+                return Err(buse::Error::invalid(
+                    "vault add-slot requires <backend> <kind> <key-spec>",
+                ));
+            }
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            let key = buse::keys::KeySpec::parse(&args[3])?.resolve()?;
+            dev.add_key_slot(&args[2], &key)?;
+            println!("vault: added {} key slot", args[2]);
+            Ok(())
+        }
+        Some("remove-slot") => {
+            if args.len() != 2 {
+                return Err(buse::Error::invalid("vault remove-slot requires <backend>"));
+            }
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            dev.remove_key_slot()?;
+            println!("vault: removed key slot");
+            Ok(())
+        }
+        _ => Err(buse::Error::invalid(
+            "vault requires add-slot or remove-slot",
+        )),
+    }
+}
+
 fn cmd_init(args: &[String]) -> buse::Result<()> {
     let spec_str = args
         .first()
@@ -564,6 +602,7 @@ fn run(args: &[String]) -> buse::Result<()> {
         "ciphers" => cmd_ciphers(),
         "parts" => cmd_parts(&args[1..]),
         "init" => cmd_init(&args[1..]),
+        "vault" => cmd_vault(&args[1..]),
         other => Err(buse::Error::invalid(format!(
             "unknown command '{other}' (try --help)"
         ))),

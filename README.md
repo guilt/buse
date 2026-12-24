@@ -100,6 +100,7 @@ flowchart TB
 | `buse list` | List attached volumes using OS tooling (`ls` alias). |
 | `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
 | `buse init <backend>` | Initialize driver-owned metadata/authenticated records (e.g. AEAD zero sectors or split share headers). |
+| `buse vault add-slot <backend> <kind> <key-spec>` / `vault remove-slot <backend>` | Add/remove `vault@` key slots (`pass`, `mlkem768`, `x25519-mlkem768`; never removes the last slot). |
 | `buse ciphers` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
 
@@ -144,7 +145,7 @@ command and option.
 | `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (`crypto` feature); raw XTS/stream ciphers are deterministic and unauthenticated, while `aes-256-gcm` / `chacha20-poly1305` automatically use the authenticated record layout |
 | `aead@CIPHER:"KEY-SPEC":(member)` | Explicit alias for authenticated per-sector encryption (`aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector) |
 | `split@T:<m>,<m>,...` | Threshold secret sharing (`crypto` feature; Shamir over GF(2^8), per-chunk generation + double-buffered slots, share headers, and `repair()`; any `T` readable members reconstruct) |
-| `vault@CIPHER:<pass\|mlkem768>:"<key-spec>":(image)` | Native authenticated volume (`crypto` feature; 4 KiB header + key slot, Argon2id passphrase or ML-KEM-768 post-quantum slot, AEAD data records) |
+| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"<key-spec>":(image)` | Native authenticated volume (`crypto` feature; 4 KiB header + up to 3 key slots, Argon2id passphrase, ML-KEM-768 PQC or hybrid X25519+ML-KEM-768 slot, AEAD data records) |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), AES-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
@@ -203,9 +204,14 @@ buse info 'enc@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'   # aead@aes-256-gcm al
 buse init 'split@2:file:share1.img,file:share2.img,file:share3.img'
 buse info 'split@2:file:share1.img,file:share2.img,file:share3.img'
 
-# Native vault: self-contained header + Argon2id passphrase slot (or mlkem768)
+# Native vault: self-contained header + Argon2id passphrase slot
 buse init 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
 buse info 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
+
+# Mixed/hybrid slots: 64-byte ML-KEM seed or 96-byte X25519+ML-KEM seed
+buse init 'vault@chacha20-poly1305:x25519-mlkem768:file:hybrid.seed:(file:pq.img)'
+buse vault add-slot 'vault@aes-256-gcm:pass:"utf8:old":(file:vault.img)' mlkem768 file:mlkem.seed
+buse vault remove-slot 'vault@aes-256-gcm:pass:"utf8:old":(file:vault.img)'
 ```
 
 Key specs: `hex:`, `base64:` / `b64:`, `env:`, `file:`, `utf8:` / `text:`, or

@@ -265,7 +265,7 @@ this automatically; `buse init` is useful for explicit setup and scripts).
 The `crypto` feature adds a self-contained native authenticated volume:
 
 ```text
-vault@<cipher>:<pass|mlkem768>:"<key-spec>":(member)
+vault@<cipher>:<pass|mlkem768|x25519-mlkem768>:"<key-spec>":(member)
 ```
 
 - `cipher` is the AEAD data cipher: `aes-256-gcm` or `chacha20-poly1305`.
@@ -274,6 +274,10 @@ vault@<cipher>:<pass|mlkem768>:"<key-spec>":(member)
 - `mlkem768` takes a 64-byte ML-KEM-768 decapsulation-key seed (e.g. `file:` or
   `hex:` with 128 hex digits), encapsulates a fresh shared secret in the slot,
   and wraps the data key with it. This is the post-quantum key slot.
+- `x25519-mlkem768` is the hybrid post-quantum slot. Its key spec resolves to
+  96 bytes: a 64-byte ML-KEM-768 seed followed by a 32-byte X25519 static
+  secret. The slot stores an ML-KEM ciphertext and an ephemeral X25519 public
+  key; HKDF-SHA256 combines both shared secrets for the wrapping key.
 - The first 4 KiB of the backing device hold the magic/version/cipher/slot
   header and up to three 1280-byte key slots; the header and slot parameters
   are authenticated by the wrapped-key AEAD (AAD). The rest of the backing
@@ -293,13 +297,25 @@ buse info 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
 
 # Post-quantum ML-KEM-768 slot (64-byte seed file or hex spec)
 buse init 'vault@chacha20-poly1305:mlkem768:file:mlkem.seed:(file:pq-vault.img)'
+
+# Hybrid X25519+ML-KEM-768 slot (96-byte seed: 64 ML-KEM + 32 X25519)
+buse init 'vault@aes-256-gcm:x25519-mlkem768:file:hybrid.seed:(file:hybrid.img)'
+
+# Key-slot management (opened with the vault's current key spec)
+buse vault add-slot 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)' \
+  mlkem768 file:mlkem.seed
+buse vault remove-slot 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
 ```
 
-Not yet included: hybrid X25519+ML-KEM slots, PQC signatures, multiple
-passphrase/PQC slot management/rekeying. (The header has room for up to three
-slots; the current creator writes one slot.) Use `buse init` on a backing file
-sized manually (`4 KiB + records * 540` bytes), or let the trailing bytes be
-ignored as with `aead@`.
+`vault add-slot` writes the same data key into a free slot (up to three);
+`vault remove-slot` clears the slot matched by the backend's key spec and
+refuses to remove the last remaining slot. Rotate by adding the new slot,
+verifying it opens, then removing the old slot with the old spec. The mutable
+slot count is excluded from slot AAD; other prefix bytes and all slot
+parameters are authenticated. Not yet included: PQC signature slots, threshold
+key sharing, and external/offline recovery headers. Use `buse init` on a
+backing file sized manually (`4 KiB + records * 540` bytes), or let trailing
+bytes be ignored as with `aead@`.
 
 ### `ciphers`
 
@@ -364,7 +380,7 @@ Rules:
 | `enc@CIPHER:"KEY-SPEC":(m)` | Sector encryption | Requires `crypto` feature; raw XTS/stream ciphers are deterministic and unauthenticated; `aes-256-gcm`/`chacha20-poly1305` automatically use the AEAD record layout (see [Encryption](#6-encryption-and-key-specs)) |
 | `aead@CIPHER:"KEY-SPEC":(m)` | Explicit authenticated per-sector encryption | Requires `crypto` feature; alias of `enc@` with `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; run `buse init` once on blank backing (see [Encryption](#6-encryption-and-key-specs)) |
 | `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members, headers carry share index/threshold; per-512-byte chunk generation + two slots; any `T` readable shares reconstruct; writes update every member; unmatched generations detected on read and `repair()` fills missing/stale slots; `T` must be 1..=members |
-| `vault@CIPHER:<pass\|mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 4 KiB header + one key slot (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed), `aes-256-gcm` or `chacha20-poly1305` data records; run `buse init` on a new backing |
+| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 4 KiB header + up to 3 key slots (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed, `x25519-mlkem768` = 96-byte hybrid seed), `aes-256-gcm` or `chacha20-poly1305` data records; `buse vault add-slot/remove-slot` manages slots; run `buse init` on a new backing |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |

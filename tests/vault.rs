@@ -200,3 +200,173 @@ fn vault_spec_parse_and_cli_init() {
     assert!(bytes[..HEADER as usize].iter().any(|&b| b != 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vault_hybrid_x25519_mlkem768_slot_roundtrip() {
+    let backing_size = HEADER + 3 * AEAD_RECORD_SIZE as u64;
+    let mut seed = [0u8; 96];
+    seed[..64].fill(0x7a);
+    seed[64..].fill(0x3b);
+    let member = mem(backing_size);
+    let dev = Vault::new(member.clone(), "aes-256-gcm", "x25519-mlkem768", &seed).unwrap();
+    dev.initialize().unwrap();
+    let data = pattern(0xCC, 600);
+    dev.write_at(90, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(90, &mut got).unwrap();
+    assert_eq!(got, data);
+
+    let mut bytes = vec![0u8; backing_size as usize];
+    member.read_at(0, &mut bytes).unwrap();
+    let same = Vault::new(
+        Arc::new(MemoryBackend::from_bytes(bytes.clone(), true)),
+        "aes-256-gcm",
+        "x25519-mlkem768",
+        &seed,
+    )
+    .unwrap();
+    let mut got = vec![0u8; data.len()];
+    same.read_at(90, &mut got).unwrap();
+    assert_eq!(got, data);
+
+    // Wrong X25519 secret or wrong ML-KEM seed fails opening.
+    let mut bad_seed = seed;
+    bad_seed[65] ^= 1;
+    assert!(Vault::new(
+        Arc::new(MemoryBackend::from_bytes(bytes.clone(), false)),
+        "aes-256-gcm",
+        "x25519-mlkem768",
+        &bad_seed
+    )
+    .is_err());
+    let mut bad_seed = seed;
+    bad_seed[0] ^= 1;
+    assert!(Vault::new(
+        Arc::new(MemoryBackend::from_bytes(bytes.clone(), false)),
+        "aes-256-gcm",
+        "x25519-mlkem768",
+        &bad_seed
+    )
+    .is_err());
+
+    // Tampering with either hybrid parameter fails opening.
+    let tampered = MemoryBackend::from_bytes(bytes.clone(), false);
+    let mut byte = [0u8; 1];
+    tampered.read_at(220, &mut byte).unwrap();
+    byte[0] ^= 1;
+    tampered.write_at(220, &byte).unwrap();
+    assert!(Vault::new(Arc::new(tampered), "aes-256-gcm", "x25519-mlkem768", &seed).is_err());
+
+    let tampered = MemoryBackend::from_bytes(bytes, false);
+    tampered.read_at(1215, &mut byte).unwrap();
+    byte[0] ^= 1;
+    tampered.write_at(1215, &byte).unwrap();
+    assert!(Vault::new(Arc::new(tampered), "aes-256-gcm", "x25519-mlkem768", &seed).is_err());
+}
+
+#[test]
+fn vault_multi_slot_add_remove_and_cli_management() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("buse-vault-slots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.img");
+    let size = HEADER + 3 * AEAD_RECORD_SIZE as u64;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let old_spec = format!(
+        "vault@aes-256-gcm:pass:\"utf8:old-pass\":(file:{})",
+        path.display()
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["init", &old_spec]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ml_seed = "7b".repeat(64);
+    let ml_arg = format!("hex:{ml_seed}");
+    let out = run(&["vault", "add-slot", &old_spec, "mlkem768", &ml_arg]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ml_spec = format!(
+        "vault@aes-256-gcm:mlkem768:\"hex:{ml_seed}\":(file:{})",
+        path.display()
+    );
+    assert!(run(&["info", &old_spec]).status.success());
+    assert!(run(&["info", &ml_spec]).status.success());
+
+    // Remove the passphrase slot using its own spec; mlkem slot remains.
+    let out = run(&["vault", "remove-slot", &old_spec]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!run(&["info", &old_spec]).status.success());
+    assert!(run(&["info", &ml_spec]).status.success());
+    // Removing the last remaining slot is refused.
+    let out = run(&["vault", "remove-slot", &ml_spec]);
+    assert!(!out.status.success());
+    assert!(run(&["info", &ml_spec]).status.success());
+
+    // Direct API: add a hybrid slot alongside the mlkem slot, then remove it.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let member = Arc::new(MemoryBackend::from_bytes(std::mem::take(&mut bytes), false));
+    let mut seed64 = [0u8; 64];
+    seed64.fill(0x7b);
+    let dev = Vault::new(
+        Arc::clone(&member) as Arc<dyn BlockDevice>,
+        "aes-256-gcm",
+        "mlkem768",
+        &seed64,
+    )
+    .unwrap();
+    let mut hybrid = [0u8; 96];
+    hybrid[..64].fill(0x11);
+    hybrid[64..].fill(0x22);
+    // Slot 0 (old passphrase) and slot 2 are free; adding reuses slot 0.
+    assert_eq!(dev.add_slot("x25519-mlkem768", &hybrid).unwrap(), 0);
+    assert_eq!(dev.add_slot("pass", b"third").unwrap(), 2);
+    assert!(dev.add_slot("pass", b"overflow").is_err());
+    let hybrid_dev = Vault::new(
+        Arc::clone(&member) as Arc<dyn BlockDevice>,
+        "aes-256-gcm",
+        "x25519-mlkem768",
+        &hybrid,
+    )
+    .unwrap();
+    hybrid_dev.remove_current_slot().unwrap();
+    assert!(Vault::new(
+        Arc::clone(&member) as Arc<dyn BlockDevice>,
+        "aes-256-gcm",
+        "x25519-mlkem768",
+        &hybrid
+    )
+    .is_err());
+    let third = Vault::new(
+        Arc::clone(&member) as Arc<dyn BlockDevice>,
+        "aes-256-gcm",
+        "pass",
+        b"third",
+    )
+    .unwrap();
+    third.remove_current_slot().unwrap();
+    assert!(Vault::new(
+        Arc::clone(&member) as Arc<dyn BlockDevice>,
+        "aes-256-gcm",
+        "mlkem768",
+        &seed64
+    )
+    .is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}

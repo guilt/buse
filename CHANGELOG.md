@@ -7,6 +7,15 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Vault hybrid PQC key slots and slot management: `vault@` now accepts
+  `x25519-mlkem768` (96-byte seed: 64-byte ML-KEM-768 seed + 32-byte X25519
+  secret), combining both KEM secrets via HKDF-SHA256 and storing the
+  ML-KEM ciphertext + ephemeral X25519 public key in a slot. Added
+  `buse vault add-slot <backend> <kind> <key-spec>` and `buse vault
+  remove-slot <backend>` (never removes the last slot) with the mutable slot
+  count excluded from slot AAD so existing slots remain valid across
+  add/remove. Tests cover hybrid wrong-key/tamper rejection and CLI/API slot
+  lifecycle.
 - Native authenticated volume format `vault@<cipher>:<pass|mlkem768>:"KEY-SPEC":(member)`:
   4 KiB authenticated header (magic/version/cipher/slot count) + up to three
   1280-byte key slots, wrapping a random 32-byte data key over the AEAD sector

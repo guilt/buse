@@ -58,6 +58,22 @@ pub trait BlockDevice: Send + Sync {
     fn initialize(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Add a key slot to a native `vault@` device (opened with an existing
+    /// key). Default: unsupported.
+    fn add_key_slot(&self, _kind: &str, _key_material: &[u8]) -> Result<()> {
+        Err(Error::unsupported(
+            "key slots are not supported by this block device",
+        ))
+    }
+
+    /// Remove the key slot matched when opening a native `vault@` device.
+    /// Default: unsupported.
+    fn remove_key_slot(&self) -> Result<()> {
+        Err(Error::unsupported(
+            "key slots are not supported by this block device",
+        ))
+    }
 }
 
 /// Validate that `offset..offset+len` lies within `size`.
