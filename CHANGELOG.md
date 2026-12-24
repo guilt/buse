@@ -7,6 +7,9 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VeraCrypt partially encrypted hidden volumes: the encrypted prefix is
+  transformed and the raw plaintext tail is read/written; native
+  `veracrypt-hidden-partial.img` fixture included.
 - qcow2 legacy internal AES encryption (`crypt_method = 1`):
   `qcow2@key:"<key-spec>":<image>` (with the `crypto` feature) uses
   QEMU's AES-128-CBC per 512-byte sector with plain64 virtual-sector IVs,

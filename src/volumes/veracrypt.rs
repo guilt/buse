@@ -312,11 +312,6 @@ fn parse_decrypted(
         ));
     }
     let partial = flags & 0x2 != 0 || data_len != volume_size;
-    if is_hidden && partial {
-        return Err(Error::unsupported(
-            "veracrypt: partially encrypted hidden volumes are not supported",
-        ));
-    }
     let required = algorithm.required_key_len();
     if required > KEY_AREA_LEN {
         return Err(Error::invalid(format!(

@@ -551,7 +551,9 @@ Notes:
   raw). A system-encrypted image is detected by its header at offset 0x7c00
   (the last sector of the 63-sector boot area); encrypted data begins at the
   header's encrypted-area start and system/partial volumes can be written
-  (when the data area does not overlap the header). Hidden-volume write
+  (when the data area does not overlap the header). Partially encrypted
+  hidden volumes behave the same way: the encrypted prefix is transformed and
+  the plaintext tail is read/written raw. Hidden-volume write
   protection is enabled with `protect="<hidden key-spec>"` on an outer standard
   volume: writes overlapping the hidden volume's data range are rejected while
   other outer-volume writes remain allowed. `system=` is detected

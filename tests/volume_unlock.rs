@@ -844,6 +844,56 @@ fn veracrypt_pim_keyfiles_argon2_hidden_and_cascades() {
 }
 
 #[test]
+fn veracrypt_partial_hidden_volume_read_write() {
+    let name = "veracrypt-hidden-partial.img";
+    let parsed = BackendSpec::parse(&format!(
+        "veracrypt@hidden=hidden:\"utf8:hidden-TEST\":(file:{})",
+        veracrypt_fixture(name)
+    ))
+    .unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), 16 * 1024);
+    let mut tag = [0u8; 16];
+    ro.read_at(0, &mut tag).unwrap();
+    assert_eq!(&tag, b"VERACRYPT-HIDDEN");
+    let tail_at = 8 * 1024 + 100;
+    let mut tail = [0u8; 12];
+    ro.read_at(tail_at, &mut tail).unwrap();
+    assert_eq!(&tail, b"PARTIAL-TAIL");
+
+    let member = fixture(name);
+    let options = buse::volumes::VeraCryptOptions::parse("hidden=hidden").unwrap();
+    let rw =
+        buse::volumes::open_veracrypt_with_options(member.clone(), b"hidden-TEST", false, &options)
+            .unwrap();
+    assert!(!rw.read_only());
+    // A write crossing the encrypted/plaintext boundary transforms the first
+    // part and stores the tail raw in the container.
+    let crossing = b"crossing-boundary-write";
+    let start = 8 * 1024 - 8;
+    rw.write_at(start, crossing).unwrap();
+    let raw_tail_len = crossing.len() - 8;
+    let mut raw = vec![0u8; raw_tail_len];
+    let data_offset = 180_224;
+    member.read_at(data_offset + 8 * 1024, &mut raw).unwrap();
+    assert_eq!(raw, &crossing[8..]);
+    let mut got = vec![0u8; crossing.len()];
+    rw.read_at(start, &mut got).unwrap();
+    assert_eq!(got, crossing);
+
+    let tail_patch = b"plain hidden tail";
+    rw.write_at(12 * 1024, tail_patch).unwrap();
+    let mut raw = vec![0u8; tail_patch.len()];
+    member.read_at(data_offset + 12 * 1024, &mut raw).unwrap();
+    assert_eq!(raw, tail_patch);
+    let reopened =
+        buse::volumes::open_veracrypt_with_options(member, b"hidden-TEST", true, &options).unwrap();
+    let mut got = vec![0u8; tail_patch.len()];
+    reopened.read_at(12 * 1024, &mut got).unwrap();
+    assert_eq!(got, tail_patch);
+}
+
+#[test]
 fn unlocked_volumes_work_through_memory_backends_and_cli_info() {
     // Passing a MemoryBackend directly through the public unlock helpers.
     let luks = fixture("luks1.img");
