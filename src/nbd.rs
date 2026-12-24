@@ -202,6 +202,23 @@ impl NbdServer {
         self.tls = Some(Arc::new(crate::nbd_tls::ServerTls::from_pem_files(
             cert_path.as_ref(),
             key_path.as_ref(),
+            None,
+        )?));
+        Ok(self)
+    }
+
+    /// Require TLS and verify client certificates against `client_ca_path`.
+    #[cfg(feature = "tls")]
+    pub fn with_mtls(
+        mut self,
+        cert_path: impl AsRef<std::path::Path>,
+        key_path: impl AsRef<std::path::Path>,
+        client_ca_path: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        self.tls = Some(Arc::new(crate::nbd_tls::ServerTls::from_pem_files(
+            cert_path.as_ref(),
+            key_path.as_ref(),
+            Some(client_ca_path.as_ref()),
         )?));
         Ok(self)
     }

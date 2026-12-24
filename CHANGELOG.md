@@ -7,6 +7,29 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Safest default write quorums for replication: `escrow` defaults to a strict
+  majority (`k/2+1`) and `raid1` defaults to all members, preventing silent
+  divergence unless `@quorum=N` is explicitly set for degraded writes.
+  Insufficient-quorum errors now report failed member indices, and
+  `Escrow::repair()` / `Raid1::repair_from(source)` reconcile divergent copies.
+- Dead-simple AEAD usage: `enc@` accepts `aes-256-gcm` and
+  `chacha20-poly1305` and routes to the authenticated `SectorDevice` layout
+  automatically (`aead@` remains an explicit alias). AEAD backing sizes use
+  `floor(size/540)*512` logical bytes with trailing partial records ignored;
+  new `buse init <backend>` initializes authenticated zero sectors (and split
+  headers), and unaudited sector ciphers emit a runtime warning.
+- Hardened `split@` share format: 64-byte CRC-protected headers record
+  version/threshold/share index/total/data size, and each 512-byte chunk uses
+  two 524-byte generation + CRC32C slots so failed writes preserve the previous
+  generation. Reads select the highest generation with at least `T` valid
+  shares, unwritten chunks read as zeros, and `Split::repair()` restores
+  missing/stale slots from `T` shares. Shared CRC32C helpers replace duplicated
+  implementations in VHDX/md/LVM.
+- Mutual TLS for NBD: server `--tls-client-ca PEM` / `NbdServer::with_mtls`
+  requires verified client certificates; `NbdClient::connect_mtls` and
+  `nbds://...?cert=PEM&key=PEM` present a client identity. Standard release
+  packages and `make build` now include the `tls` feature; client certificate
+  fixtures and CLI/library tests added.
 - Configurable write/flush/discard quorum for `raid1` and `escrow`:
   `raid1@quorum=N:...` and `escrow@quorum=N:...` require at least `N` member
   acknowledgements (default remains 1 for compatibility), with clear

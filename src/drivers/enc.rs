@@ -52,6 +52,12 @@ impl Enc {
             )));
         }
         let info = ciphers::normalize(cipher_name)?;
+        if info.audit == ciphers::AuditStatus::Unaudited {
+            eprintln!(
+                "buse: warning: cipher '{}' is unaudited; prefer aes-256-gcm, chacha20-poly1305, aes-256-xts or chacha20",
+                info.name
+            );
+        }
         let cipher = ciphers::build(info, key)?;
         let codec = EncCodec { cipher };
         Ok(Self {

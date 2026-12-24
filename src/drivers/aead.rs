@@ -69,11 +69,14 @@ impl SectorCodec for AeadCodec {
 
 impl Aead {
     /// Logical size exposed for a backing store of `backing_size` bytes.
+    ///
+    /// The backing size must hold at least one full 540-byte record; any
+    /// trailing partial record is ignored.
     pub fn logical_size(backing_size: u64) -> Result<u64> {
         let record = AEAD_RECORD_SIZE as u64;
-        if backing_size == 0 || !backing_size.is_multiple_of(record) {
+        if backing_size < record {
             return Err(Error::invalid(format!(
-                "aead: backing device size {backing_size} must be a non-zero multiple of {record} bytes"
+                "aead: backing device size {backing_size} must be at least one {record}-byte record"
             )));
         }
         Ok((backing_size / record) * AEAD_SECTOR_SIZE as u64)
@@ -82,6 +85,9 @@ impl Aead {
     /// Wrap `inner` with an authenticated cipher and raw `key` bytes.
     pub fn new(inner: Arc<dyn BlockDevice>, cipher_name: &str, key: &[u8]) -> Result<Self> {
         let info = aead::normalize(cipher_name)?;
+        if info.audit == crate::ciphers::AuditStatus::Unaudited {
+            eprintln!("buse: warning: cipher '{}' is unaudited", info.name);
+        }
         let size = Self::logical_size(inner.size())?;
         let cipher = aead::build(info, key)?;
         Ok(Self {
@@ -141,5 +147,9 @@ impl BlockDevice for Aead {
 
     fn discard(&self, offset: u64, len: u64) -> Result<()> {
         self.device.discard(offset, len)
+    }
+
+    fn initialize(&self) -> Result<()> {
+        Aead::initialize(self)
     }
 }

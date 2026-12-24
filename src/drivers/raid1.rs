@@ -6,9 +6,10 @@ use std::sync::Arc;
 /// RAID-1: N-way mirror. Every write goes to every member; reads fall back to
 /// the next member when one fails. Capacity is the smallest member size.
 ///
-/// A write succeeds if at least `quorum` members accept it (default 1,
-/// degraded mirror; configure with `raid1@quorum=N`). The device reports
-/// `read_only` only when *all* members are read-only.
+/// A write succeeds if at least `quorum` members accept it. The default
+/// quorum is all members (no silent divergence); use `raid1@quorum=1` (or a
+/// lower value) for explicit degraded writes. The device reports `read_only`
+/// only when *all* members are read-only.
 pub struct Raid1 {
     members: Vec<Arc<dyn BlockDevice>>,
     size: u64,
@@ -18,7 +19,8 @@ pub struct Raid1 {
 
 impl Raid1 {
     pub fn new(members: Vec<Arc<dyn BlockDevice>>) -> Result<Self> {
-        Self::with_quorum(members, 1)
+        let quorum = members.len();
+        Self::with_quorum(members, quorum)
     }
 
     /// Require at least `quorum` member acknowledgements for writes, flushes
@@ -39,6 +41,28 @@ impl Raid1 {
     /// Required member acknowledgements for writes/flushes/discards.
     pub fn quorum(&self) -> usize {
         self.quorum
+    }
+
+    /// Copy the full device from member `source` to every other member,
+    /// repairing a divergent mirror. The source must be readable and every
+    /// other member must accept the write and flush.
+    pub fn repair_from(&self, source: usize) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let from = self.members.get(source).ok_or_else(|| {
+            Error::invalid(format!("raid1: repair source {source} is out of range"))
+        })?;
+        let targets: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != source)
+            .map(|(_, member)| Arc::clone(member))
+            .collect();
+        rewrite_members(&targets, self.size, "raid1 repair", |off, buf| {
+            from.read_at(off, buf)
+        })
     }
 }
 

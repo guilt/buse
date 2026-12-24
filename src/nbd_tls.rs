@@ -2,11 +2,12 @@
 //!
 //! The NBD server and client use rustls over the existing TCP stream. Clients
 //! verify the server certificate and hostname against either system roots or a
-//! PEM CA file; the server presents a PEM certificate chain and private key.
+//! PEM CA file; the server presents a PEM certificate chain and private key and
+//! can optionally require client certificates signed by a supplied CA.
 
 use crate::error::{Error, Result};
 use crate::nbd::IoStream;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
@@ -33,46 +34,84 @@ fn open_reader(path: &Path, what: &str) -> Result<BufReader<File>> {
     Ok(BufReader::new(file))
 }
 
+fn load_certs(path: &Path, what: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut reader = open_reader(path, what)?;
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| {
+            Error::invalid(format!(
+                "nbd tls: cannot parse {what} {}: {e}",
+                path.display()
+            ))
+        })?;
+    if certs.is_empty() {
+        return Err(Error::invalid(format!(
+            "nbd tls: {} contains no certificates",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+fn load_key(path: &Path, what: &str) -> Result<PrivateKeyDer<'static>> {
+    let mut reader = open_reader(path, what)?;
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| {
+            Error::invalid(format!(
+                "nbd tls: cannot parse {what} {}: {e}",
+                path.display()
+            ))
+        })?
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "nbd tls: {} contains no private key",
+                path.display()
+            ))
+        })
+}
+
+fn load_roots(path: &Path, what: &str) -> Result<RootCertStore> {
+    let certs = load_certs(path, what)?;
+    let mut roots = RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(Error::invalid(format!(
+            "nbd tls: {} contains no usable CA certificates",
+            path.display()
+        )));
+    }
+    Ok(roots)
+}
+
 /// Server-side TLS configuration loaded from PEM files.
 pub(crate) struct ServerTls {
     config: Arc<ServerConfig>,
 }
 
 impl ServerTls {
-    pub(crate) fn from_pem_files(cert_path: &Path, key_path: &Path) -> Result<Self> {
-        let mut cert_reader = open_reader(cert_path, "certificate")?;
-        let certs = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
-            .map_err(|e| {
-                Error::invalid(format!(
-                    "nbd tls: cannot parse certificate {}: {e}",
-                    cert_path.display()
-                ))
-            })?;
-        if certs.is_empty() {
-            return Err(Error::invalid(format!(
-                "nbd tls: {} contains no certificates",
-                cert_path.display()
-            )));
-        }
-        let mut key_reader = open_reader(key_path, "private key")?;
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| {
-                Error::invalid(format!(
-                    "nbd tls: cannot parse private key {}: {e}",
-                    key_path.display()
-                ))
-            })?
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "nbd tls: {} contains no private key",
-                    key_path.display()
-                ))
-            })?;
-        let config = ServerConfig::builder_with_provider(provider())
+    pub(crate) fn from_pem_files(
+        cert_path: &Path,
+        key_path: &Path,
+        client_ca: Option<&Path>,
+    ) -> Result<Self> {
+        let certs = load_certs(cert_path, "certificate")?;
+        let key = load_key(key_path, "private key")?;
+        let builder = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
-            .map_err(|e| Error::invalid(format!("nbd tls: unsupported TLS versions: {e}")))?
-            .with_no_client_auth()
+            .map_err(|e| Error::invalid(format!("nbd tls: unsupported TLS versions: {e}")))?;
+        let builder = if let Some(ca_path) = client_ca {
+            let roots = Arc::new(load_roots(ca_path, "client CA file")?);
+            let verifier =
+                rustls::server::WebPkiClientVerifier::builder_with_provider(roots, provider())
+                    .build()
+                    .map_err(|e| {
+                        Error::invalid(format!("nbd tls: invalid client CA configuration: {e}"))
+                    })?;
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let config = builder
             .with_single_cert(certs, key)
             .map_err(|e| Error::invalid(format!("nbd tls: invalid certificate/key: {e}")))?;
         Ok(Self {
@@ -93,39 +132,24 @@ impl ServerTls {
     }
 }
 
-/// Client-side TLS configuration (roots plus the expected server name).
+/// Client-side TLS configuration (roots, expected server name and optional
+/// client certificate/key for mutual TLS).
 pub(crate) struct ClientTls {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
 }
 
 impl ClientTls {
-    pub(crate) fn new(ca: Option<&Path>, server_name: &str) -> Result<Self> {
-        let mut roots = RootCertStore::empty();
-        if let Some(ca_path) = ca {
-            let mut reader = open_reader(ca_path, "CA file")?;
-            let certs = rustls_pemfile::certs(&mut reader)
-                .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()
-                .map_err(|e| {
-                    Error::invalid(format!(
-                        "nbd tls: cannot parse CA file {}: {e}",
-                        ca_path.display()
-                    ))
-                })?;
-            if certs.is_empty() {
-                return Err(Error::invalid(format!(
-                    "nbd tls: {} contains no CA certificates",
-                    ca_path.display()
-                )));
-            }
-            let (added, _ignored) = roots.add_parsable_certificates(certs);
-            if added == 0 {
-                return Err(Error::invalid(format!(
-                    "nbd tls: {} contains no usable CA certificates",
-                    ca_path.display()
-                )));
-            }
+    pub(crate) fn new(
+        ca: Option<&Path>,
+        server_name: &str,
+        client_cert: Option<&Path>,
+        client_key: Option<&Path>,
+    ) -> Result<Self> {
+        let roots = if let Some(ca_path) = ca {
+            load_roots(ca_path, "CA file")?
         } else {
+            let mut roots = RootCertStore::empty();
             let native = rustls_native_certs::load_native_certs();
             for cert in native.certs {
                 let _ = roots.add(cert);
@@ -135,12 +159,27 @@ impl ClientTls {
                     "nbd tls: no system CA certificates available; pass ca=<PEM file>",
                 ));
             }
-        }
-        let config = ClientConfig::builder_with_provider(provider())
+            roots
+        };
+        let builder = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::invalid(format!("nbd tls: unsupported TLS versions: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+        let config = match (client_cert, client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let certs = load_certs(cert_path, "client certificate")?;
+                let key = load_key(key_path, "client key")?;
+                builder.with_client_auth_cert(certs, key).map_err(|e| {
+                    Error::invalid(format!("nbd tls: invalid client certificate/key: {e}"))
+                })?
+            }
+            (None, None) => builder.with_no_client_auth(),
+            _ => {
+                return Err(Error::invalid(
+                    "nbd tls: client certificate and key must be supplied together",
+                ))
+            }
+        };
         let server_name = ServerName::try_from(server_name.to_owned()).map_err(|e| {
             Error::invalid(format!("nbd tls: invalid server name '{server_name}': {e}"))
         })?;

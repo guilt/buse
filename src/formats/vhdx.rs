@@ -11,6 +11,7 @@
 //! an in-memory overlay without modifying the image.
 
 use crate::block::{check_bounds, BlockDevice};
+use crate::crc32c::{checksum as crc32c, update as crc32c_update};
 use crate::error::{Error, Result};
 use crate::volumes::{le_u16, le_u32, le_u64};
 use std::sync::{Arc, Mutex};
@@ -44,21 +45,6 @@ const PARENT_LOCATOR_GUID: [u8; 16] = [
 const PARENT_LOCATOR_TYPE_GUID: [u8; 16] = [
     0xb7, 0xef, 0x4a, 0xb0, 0x9e, 0xd1, 0x81, 0x4a, 0xb7, 0x89, 0x25, 0xb8, 0xe9, 0x44, 0x59, 0x13,
 ];
-
-fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    crc
-}
-
-fn crc32c(data: &[u8]) -> u32 {
-    !crc32c_update(0xFFFF_FFFF, data)
-}
 
 const LOG_SECTOR: usize = 4096;
 const LOG_SECTOR_U64: u64 = 4096;

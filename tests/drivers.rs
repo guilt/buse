@@ -306,11 +306,15 @@ fn raid1_mirrors_and_falls_back_on_read_failure() {
     degraded.read_at(0, &mut got).unwrap();
     assert_eq!(&got[..], &b"mirror-data"[..]);
 
-    // A member that fails writes is skipped while the healthy member commits.
+    // Safest default requires all mirror writes; explicit quorum=1 allows a
+    // member that fails writes to be skipped.
     let m2 = mem(32 * 1024);
     let m3 = mem(32 * 1024);
     let bad_writer = Arc::new(Failing::new(as_dev(&m2), true, true)) as Arc<dyn BlockDevice>;
-    let degraded_w = Raid1::new(vec![bad_writer, as_dev(&m3)]).unwrap();
+    let strict = Raid1::new(vec![bad_writer.clone(), as_dev(&m3)]).unwrap();
+    assert_eq!(strict.quorum(), 2);
+    assert!(strict.write_at(0, b"strict").is_err());
+    let degraded_w = Raid1::with_quorum(vec![bad_writer, as_dev(&m3)], 1).unwrap();
     degraded_w.write_at(0, b"degraded").unwrap();
     assert_eq!(read_chunk(&m3, 0, 8), b"degraded".to_vec());
     let mut got = vec![0u8; 8];
@@ -335,10 +339,14 @@ fn raid1_capacity_readonly_and_integrity() {
     cross_boundary(&dev, 4096);
     assert_bounds(&dev);
 
-    // One read-only member: still writable via the other (degraded mirror).
+    // One read-only member: default quorum rejects writes, explicit
+    // quorum=1 writes through the healthy mirror copy.
     let rw = mem(8192);
     let ro_member = Arc::new(MemoryBackend::new(8192, true).unwrap()) as Arc<dyn BlockDevice>;
-    let mixed = Raid1::new(vec![ro_member, as_dev(&rw)]).unwrap();
+    let strict = Raid1::new(vec![ro_member.clone(), as_dev(&rw)]).unwrap();
+    assert!(!strict.read_only());
+    assert!(strict.write_at(0, b"no").is_err());
+    let mixed = Raid1::with_quorum(vec![ro_member, as_dev(&rw)], 1).unwrap();
     assert!(!mixed.read_only());
     mixed.write_at(0, b"ok").unwrap();
     assert_eq!(read_chunk(&rw, 0, 2), b"ok".to_vec());
@@ -841,7 +849,10 @@ fn escrow_two_way_capacity_readonly_and_integrity() {
 
     let rw = mem(8192);
     let one_ro = Arc::new(MemoryBackend::new(8192, true).unwrap()) as Arc<dyn BlockDevice>;
-    let mixed_ro = Escrow::new(vec![one_ro, as_dev(&rw)]).unwrap();
+    let strict = Escrow::new(vec![one_ro.clone(), as_dev(&rw)]).unwrap();
+    assert!(!strict.read_only());
+    assert!(strict.write_at(0, b"no").is_err());
+    let mixed_ro = Escrow::with_quorum(vec![one_ro, as_dev(&rw)], 1).unwrap();
     assert!(!mixed_ro.read_only());
     mixed_ro.write_at(0, b"ok").unwrap();
     assert_eq!(read_chunk(&rw, 0, 2), b"ok".to_vec());
@@ -1198,4 +1209,70 @@ fn escrow_and_raid1_quorum_writes_and_specs() {
             "{bad_spec} should fail"
         );
     }
+}
+
+#[test]
+fn default_quorums_and_divergence_repair() {
+    // Default escrow quorum is strict majority; default raid1 quorum is all.
+    let members = mems(3, 8192);
+    let e = Escrow::new(devs(&members)).unwrap();
+    assert_eq!(e.quorum(), 2);
+    let r = Raid1::new(devs(&members)).unwrap();
+    assert_eq!(r.quorum(), 3);
+
+    // Escrow repair majority-votes away one corrupted copy.
+    let data = pattern(0xD1, 4096);
+    e.write_at(0, &data).unwrap();
+    let mut bad = vec![0u8; data.len()];
+    members[1].read_at(0, &mut bad).unwrap();
+    bad[7] ^= 0xff;
+    members[1].write_at(0, &bad).unwrap();
+    let mut got = vec![0u8; data.len()];
+    e.read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+    e.repair().unwrap();
+    for (i, m) in members.iter().enumerate() {
+        assert_eq!(
+            read_chunk(m, 0, data.len()),
+            data,
+            "member {i} after repair"
+        );
+    }
+
+    // Explicit lower-quorum write with one stale member: repair restores the
+    // majority copy on all three members.
+    let members = mems(3, 4096);
+    let degraded = Escrow::with_quorum(devs(&members), 2).unwrap();
+    degraded.write_at(0, b"good").unwrap();
+    let mut wrong = vec![0u8; 4096];
+    wrong[0] = b'X';
+    members[0].write_at(0, &wrong).unwrap();
+    degraded.repair().unwrap();
+    for (i, m) in members.iter().enumerate() {
+        assert_eq!(read_chunk(m, 0, 4), b"good".to_vec(), "degraded member {i}");
+    }
+
+    // RAID-1 repair copies from an explicit good source to a corrupted mirror.
+    let rmembers = mems(3, 4096);
+    let r = Raid1::new(devs(&rmembers)).unwrap();
+    r.write_at(0, b"mirror").unwrap();
+    let mut bad = vec![0u8; 4096];
+    bad[0] = b'!';
+    rmembers[1].write_at(0, &bad).unwrap();
+    r.repair_from(0).unwrap();
+    for (i, m) in rmembers.iter().enumerate() {
+        assert_eq!(read_chunk(m, 0, 6), b"mirror".to_vec(), "member {i}");
+    }
+    assert!(r.repair_from(9).is_err());
+    let ro = Raid1::new(ro_mems(2, 4096)).unwrap();
+    assert!(matches!(ro.repair_from(0), Err(Error::ReadOnly)));
+    let ro_e = Escrow::new(ro_mems(3, 4096)).unwrap();
+    assert!(matches!(ro_e.repair(), Err(Error::ReadOnly)));
+
+    // Insufficient-quorum error names failed members.
+    let bad: Arc<dyn BlockDevice> = Arc::new(Failing::new(as_dev(&mem(4096)), false, true));
+    let e = Escrow::with_quorum(vec![as_dev(&mem(4096)), as_dev(&mem(4096)), bad], 3).unwrap();
+    let err = e.write_at(0, b"x").unwrap_err().to_string();
+    assert!(err.contains("failed members"), "{err}");
+    assert!(err.contains("[2]"), "{err}");
 }

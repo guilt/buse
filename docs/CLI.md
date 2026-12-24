@@ -27,9 +27,10 @@ COMMANDS:
         Print size, block size and read-only state of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
-        [--tls-cert PEM --tls-key PEM]
+        [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]
         Serve a backend over NBD (default listen: 127.0.0.1:10809);
-        --tls-cert/--tls-key require the tls feature and reject plaintext clients.
+        --tls-cert/--tls-key require the tls feature and reject plaintext clients;
+        --tls-client-ca additionally requires a verified client certificate.
 
     iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
         Serve a backend over iSCSI (iscsi feature; --listen also accepts --bind;
@@ -61,14 +62,20 @@ COMMANDS:
         VTOC and print scheme, sector size, optional disk id and partitions
         (index, type, name, start offset, size, boot, raw flags).
 
+    init <backend>
+        Initialize driver-owned metadata/authenticated records (e.g. write
+        authenticated zero sectors for an uninitialized `aead`/`enc` AEAD
+        backing store) on a writable backend.
+
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
     nbd://host[:port]/export
                     NBD client backend (default port 10809)
-    nbds://host[:port]/export[?ca=PEM&name=NAME]
+    nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]
                     TLS NBD client backend (tls feature; verifies the server
-                    against system roots or the percent-encoded ca PEM file)
+                    against system roots or the percent-encoded ca PEM file;
+                    cert/key provide a client identity for mutual TLS)
 
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
@@ -80,12 +87,15 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     escrow[@quorum=N]:<m>,...,<m>       k-way bit escrow + majority vote (write quorum)
     multipath:<path>,<path>,...         identical paths; failover reads/writes
     cache[@SIZE]:<member>               bounded LRU read cache (write-through)
-    enc@CIPHER:"<key-spec>":(<m>)       raw sector encryption (crypto feature;
-                                        unauthenticated; see `buse ciphers`)
-    aead@CIPHER:"<key-spec>":(<m>)      authenticated per-sector encryption
-                                        (crypto feature; aes-256-gcm or
-                                        chacha20-poly1305; 540-byte record per
-                                        512-byte sector, random nonce + tag)
+    enc@CIPHER:"<key-spec>":(<m>)       sector encryption (crypto feature;
+                                        raw XTS/stream ciphers are
+                                        unauthenticated; aes-256-gcm or
+                                        chacha20-poly1305 automatically use
+                                        AEAD records; see `buse ciphers`)
+    aead@CIPHER:"<key-spec>":(<m>)      explicit authenticated per-sector
+                                        encryption (crypto feature; equivalent
+                                        to enc@ with an AEAD cipher; 540-byte
+                                        record per 512-byte sector)
     split@<t>:<m>,<m>,...               threshold secret sharing (crypto feature;
                                         any t of N shares reconstruct; writes
                                         update all members; 2..255 members)

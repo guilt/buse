@@ -465,14 +465,17 @@ pub enum BackendSpec {
         port: u16,
         export: String,
     },
-    /// TLS NBD client (`nbds://`). `ca` is an optional PEM CA bundle and
-    /// `server_name` overrides certificate hostname verification.
+    /// TLS NBD client (`nbds://`). `ca` is an optional PEM CA bundle,
+    /// `server_name` overrides certificate hostname verification, and
+    /// `client_cert`/`client_key` present a mutual-TLS client identity.
     Nbds {
         host: String,
         port: u16,
         export: String,
         ca: Option<PathBuf>,
         server_name: Option<String>,
+        client_cert: Option<PathBuf>,
+        client_key: Option<PathBuf>,
     },
     Driver(DriverSpec),
 }
@@ -499,13 +502,17 @@ impl BackendSpec {
                 export,
                 ca,
                 server_name,
-            } => Ok(Arc::new(crate::nbd_client::NbdClient::connect_tls(
+                client_cert,
+                client_key,
+            } => Ok(Arc::new(crate::nbd_client::NbdClient::connect_mtls(
                 host,
                 *port,
                 export,
                 read_only,
                 ca.as_deref(),
                 server_name.as_deref(),
+                client_cert.as_deref(),
+                client_key.as_deref(),
             )?)),
             BackendSpec::Driver(d) => {
                 #[cfg(not(feature = "crypto"))]
@@ -576,7 +583,11 @@ impl BackendSpec {
                             .into_iter()
                             .next()
                             .ok_or_else(|| Error::invalid("enc: missing member device"))?;
-                        Arc::new(crate::drivers::Enc::new(member, cipher, &key)?)
+                        if crate::aead::find(cipher).is_some() {
+                            Arc::new(crate::drivers::Aead::new(member, cipher, &key)?)
+                        } else {
+                            Arc::new(crate::drivers::Enc::new(member, cipher, &key)?)
+                        }
                     }
                     #[cfg(not(feature = "crypto"))]
                     DriverKind::Enc => unreachable!("checked above"),
@@ -778,21 +789,34 @@ impl fmt::Display for BackendSpec {
                 export,
                 ca,
                 server_name,
+                client_cert,
+                client_key,
             } => {
                 if host.contains(':') {
                     write!(f, "nbds://[{host}]:{port}/{export}")?;
                 } else {
                     write!(f, "nbds://{host}:{port}/{export}")?;
                 }
-                if ca.is_some() || server_name.is_some() {
+                let mut options = Vec::new();
+                if let Some(ca) = ca {
+                    options.push(("ca", ca.to_string_lossy().into_owned()));
+                }
+                if let Some(name) = server_name {
+                    options.push(("name", name.clone()));
+                }
+                if let Some(cert) = client_cert {
+                    options.push(("cert", cert.to_string_lossy().into_owned()));
+                }
+                if let Some(key) = client_key {
+                    options.push(("key", key.to_string_lossy().into_owned()));
+                }
+                if !options.is_empty() {
                     write!(f, "?")?;
-                    let mut separator = "";
-                    if let Some(ca) = ca {
-                        write!(f, "{separator}ca={}", percent_encode(&ca.to_string_lossy()))?;
-                        separator = "&";
-                    }
-                    if let Some(name) = server_name {
-                        write!(f, "{separator}name={}", percent_encode(name))?;
+                    for (index, (key, value)) in options.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, "&")?;
+                        }
+                        write!(f, "{key}={}", percent_encode(value))?;
                     }
                 }
                 Ok(())
@@ -1003,7 +1027,15 @@ fn split_driver_head(head: &str) -> (&str, Option<&str>) {
 }
 
 type NbdUrlParts = (String, u16, String, Option<String>);
-type NbdsUrlParts = (String, u16, String, Option<PathBuf>, Option<String>);
+type NbdsUrlParts = (
+    String,
+    u16,
+    String,
+    Option<PathBuf>,
+    Option<String>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
 
 fn parse_nbd_url_parts(raw: &str) -> Result<NbdUrlParts> {
     let (base, query) = match raw.split_once('?') {
@@ -1112,6 +1144,8 @@ fn parse_nbds_url(raw: &str) -> Result<NbdsUrlParts> {
     let (host, port, export, query) = parse_nbd_url_parts(raw)?;
     let mut ca = None;
     let mut server_name = None;
+    let mut client_cert = None;
+    let mut client_key = None;
     if let Some(query) = query {
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -1140,15 +1174,38 @@ fn parse_nbds_url(raw: &str) -> Result<NbdsUrlParts> {
                     }
                     server_name = Some(value);
                 }
+                "cert" => {
+                    if client_cert.is_some() {
+                        return Err(Error::invalid("nbd: duplicate cert query option"));
+                    }
+                    if value.is_empty() {
+                        return Err(Error::invalid("nbd: empty cert query option"));
+                    }
+                    client_cert = Some(PathBuf::from(value));
+                }
+                "key" => {
+                    if client_key.is_some() {
+                        return Err(Error::invalid("nbd: duplicate key query option"));
+                    }
+                    if value.is_empty() {
+                        return Err(Error::invalid("nbd: empty key query option"));
+                    }
+                    client_key = Some(PathBuf::from(value));
+                }
                 other => {
                     return Err(Error::invalid(format!(
-                        "nbd: unknown query option '{other}' (use ca= or name=)"
+                        "nbd: unknown query option '{other}' (use ca=, name=, cert= or key=)"
                     )))
                 }
             }
         }
     }
-    Ok((host, port, export, ca, server_name))
+    if client_cert.is_some() != client_key.is_some() {
+        return Err(Error::invalid(
+            "nbd: cert= and key= query options must be supplied together",
+        ));
+    }
+    Ok((host, port, export, ca, server_name, client_cert, client_key))
 }
 
 fn parse_nbd_port(raw: &str) -> Result<u16> {
@@ -1160,6 +1217,19 @@ fn parse_nbd_port(raw: &str) -> Result<u16> {
 
 fn normalize_cipher(cipher: &str) -> Result<String> {
     crate::ciphers::normalize(cipher).map(|info| info.name.to_string())
+}
+
+fn normalize_enc_cipher(cipher: &str) -> Result<String> {
+    if let Ok(name) = normalize_cipher(cipher) {
+        return Ok(name);
+    }
+    if let Ok(info) = crate::aead::normalize(cipher) {
+        return Ok(info.name.to_string());
+    }
+    Err(Error::invalid(format!(
+        "enc: unknown cipher '{}' (use `buse ciphers` to list supported ciphers)",
+        cipher.trim().to_ascii_lowercase()
+    )))
 }
 
 /// Recursive-descent parser for backend specs.
@@ -1288,7 +1358,7 @@ impl<'a> SpecParser<'a> {
                 ))
             })?;
             let cipher = if kind == DriverKind::Enc {
-                normalize_cipher(raw_cipher)?
+                normalize_enc_cipher(raw_cipher)?
             } else {
                 crate::aead::normalize(raw_cipher)?.name.to_string()
             };
@@ -1759,13 +1829,16 @@ impl<'a> SpecParser<'a> {
         }
         let raw = &self.input[start..self.pos];
         if nbds {
-            let (host, port, export, ca, server_name) = parse_nbds_url(raw)?;
+            let (host, port, export, ca, server_name, client_cert, client_key) =
+                parse_nbds_url(raw)?;
             Ok(BackendSpec::Nbds {
                 host,
                 port,
                 export,
                 ca,
                 server_name,
+                client_cert,
+                client_key,
             })
         } else {
             let (host, port, export) = parse_nbd_url(raw)?;

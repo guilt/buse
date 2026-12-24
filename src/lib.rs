@@ -12,6 +12,7 @@ pub mod aead;
 pub mod backends;
 pub mod block;
 pub mod ciphers;
+mod crc32c;
 pub mod drivers;
 pub mod error;
 pub mod formats;

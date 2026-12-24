@@ -12,8 +12,9 @@ use std::sync::Arc;
 /// * For odd `k`, up to `(k-1)/2` members may hold corrupted bits (or fail)
 ///   and reads still return the original data.
 /// * For even `k`, a tie is resolved using the lowest-index readable member.
-/// * A write succeeds if at least `quorum` members accept it (default 1,
-///   degraded mode; configure with `escrow@quorum=N`).
+/// * A write succeeds if at least `quorum` members accept it. The default
+///   quorum is a strict majority (`k/2 + 1`), keeping writes consistent with
+///   majority reads; use `escrow@quorum=1` for explicit degraded writes.
 ///
 /// Capacity is the smallest member size.
 pub struct Escrow {
@@ -25,7 +26,8 @@ pub struct Escrow {
 
 impl Escrow {
     pub fn new(members: Vec<Arc<dyn BlockDevice>>) -> Result<Self> {
-        Self::with_quorum(members, 1)
+        let quorum = members.len() / 2 + 1;
+        Self::with_quorum(members, quorum)
     }
 
     /// Require at least `quorum` member acknowledgements for writes, flushes
@@ -51,6 +53,18 @@ impl Escrow {
     /// Required member acknowledgements for writes/flushes/discards.
     pub fn quorum(&self) -> usize {
         self.quorum
+    }
+
+    /// Majority-vote the current device content and rewrite every member,
+    /// repairing divergent/corrupted copies. Requires every member write and
+    /// flush to succeed.
+    pub fn repair(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        rewrite_members(&self.members, self.size, "escrow repair", |off, buf| {
+            self.read_at(off, buf)
+        })
     }
 }
 

@@ -23,9 +23,10 @@ COMMANDS:
         Print size, block size and read-only state of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
-        [--tls-cert PEM --tls-key PEM]
+        [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]
         Serve a backend over NBD (default listen: 127.0.0.1:10809);
-        --tls-cert/--tls-key require the tls feature and reject plaintext clients.
+        --tls-cert/--tls-key require the tls feature and reject plaintext clients;
+        --tls-client-ca additionally requires a verified client certificate.
 
     iscsi <backend> [--listen ADDR] [--target IQN] [--log-file PATH] [--read-only] [--quiet]
         Serve a backend over iSCSI (iscsi feature; --listen also accepts --bind;
@@ -57,14 +58,20 @@ COMMANDS:
         VTOC and print scheme, sector size, optional disk id and partitions
         (index, type, name, start offset, size, boot, raw flags).
 
+    init <backend>
+        Initialize driver-owned metadata/authenticated records (e.g. write
+        authenticated zero sectors for an uninitialized `aead`/`enc` AEAD
+        backing store) on a writable backend.
+
 BACKENDS:
     file:<path>     raw image file (plain <path> also works)
     mem:<size>      in-memory RAM disk (e.g. mem:64M)
     nbd://host[:port]/export
                     NBD client backend (default port 10809)
-    nbds://host[:port]/export[?ca=PEM&name=NAME]
+    nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]
                     TLS NBD client backend (tls feature; verifies the server
-                    against system roots or the percent-encoded ca PEM file)
+                    against system roots or the percent-encoded ca PEM file;
+                    cert/key provide a client identity for mutual TLS)
 
 DRIVERS (comma-separated members: file:, mem:, or paths; wrap a nested
 topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:64K)):
@@ -76,12 +83,15 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     escrow[@quorum=N]:<m>,...,<m>       k-way bit escrow + majority vote (write quorum)
     multipath:<path>,<path>,...         identical paths; failover reads/writes
     cache[@SIZE]:<member>               bounded LRU read cache (write-through)
-    enc@CIPHER:\"<key-spec>\":(<m>)       raw sector encryption (crypto feature;
-                                        unauthenticated; see `buse ciphers`)
-    aead@CIPHER:\"<key-spec>\":(<m>)      authenticated per-sector encryption
-                                        (crypto feature; aes-256-gcm or
-                                        chacha20-poly1305; 540-byte record per
-                                        512-byte sector, random nonce + tag)
+    enc@CIPHER:\"<key-spec>\":(<m>)       sector encryption (crypto feature;
+                                        raw XTS/stream ciphers are
+                                        unauthenticated; aes-256-gcm or
+                                        chacha20-poly1305 automatically use
+                                        AEAD records; see `buse ciphers`)
+    aead@CIPHER:\"<key-spec>\":(<m>)      explicit authenticated per-sector
+                                        encryption (crypto feature; equivalent
+                                        to enc@ with an AEAD cipher; 540-byte
+                                        record per 512-byte sector)
     split@<t>:<m>,<m>,...               threshold secret sharing (crypto feature;
                                         any t of N shares reconstruct; writes
                                         update all members; 2..255 members)
@@ -244,6 +254,7 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
     let mut read_only = false;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
+    let mut tls_client_ca: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -252,6 +263,7 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
             "--export" => export = need_arg(args, &mut i, "--export")?,
             "--tls-cert" => tls_cert = Some(need_arg(args, &mut i, "--tls-cert")?),
             "--tls-key" => tls_key = Some(need_arg(args, &mut i, "--tls-key")?),
+            "--tls-client-ca" => tls_client_ca = Some(need_arg(args, &mut i, "--tls-client-ca")?),
             "--read-only" | "--readonly" => read_only = true,
             s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
             s if s.starts_with("--unix=") => unix_path = Some(s["--unix=".len()..].to_string()),
@@ -260,6 +272,9 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
                 tls_cert = Some(s["--tls-cert=".len()..].to_string())
             }
             s if s.starts_with("--tls-key=") => tls_key = Some(s["--tls-key=".len()..].to_string()),
+            s if s.starts_with("--tls-client-ca=") => {
+                tls_client_ca = Some(s["--tls-client-ca=".len()..].to_string())
+            }
             s if s.starts_with('-') => {
                 return Err(buse::Error::invalid(format!("unknown option: {s}")));
             }
@@ -283,17 +298,26 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
         (Some(cert), Some(key)) => {
             #[cfg(feature = "tls")]
             {
-                server = server.with_tls(&cert, &key)?;
+                server = match tls_client_ca.as_deref() {
+                    Some(ca) => server.with_mtls(&cert, &key, ca)?,
+                    None => server.with_tls(&cert, &key)?,
+                };
             }
             #[cfg(not(feature = "tls"))]
             {
-                let _ = (cert, key);
+                let _ = (cert, key, tls_client_ca);
                 return Err(buse::Error::unsupported(
                     "nbd: TLS support requires the 'tls' feature",
                 ));
             }
         }
-        (None, None) => {}
+        (None, None) => {
+            if tls_client_ca.is_some() {
+                return Err(buse::Error::invalid(
+                    "nbd: --tls-client-ca requires --tls-cert and --tls-key",
+                ));
+            }
+        }
         _ => {
             return Err(buse::Error::invalid(
                 "nbd: --tls-cert and --tls-key must be used together",
@@ -458,6 +482,17 @@ fn cmd_ciphers() -> buse::Result<()> {
     Ok(())
 }
 
+fn cmd_init(args: &[String]) -> buse::Result<()> {
+    let spec_str = args
+        .first()
+        .ok_or_else(|| buse::Error::invalid("init requires <backend>"))?;
+    let spec = BackendSpec::parse(spec_str)?;
+    let dev = spec.open(false)?;
+    dev.initialize()?;
+    println!("initialized {spec_str}");
+    Ok(())
+}
+
 fn cmd_parts(args: &[String]) -> buse::Result<()> {
     let spec_str = args
         .first()
@@ -523,6 +558,7 @@ fn run(args: &[String]) -> buse::Result<()> {
         "list" | "ls" => cmd_list(),
         "ciphers" => cmd_ciphers(),
         "parts" => cmd_parts(&args[1..]),
+        "init" => cmd_init(&args[1..]),
         other => Err(buse::Error::invalid(format!(
             "unknown command '{other}' (try --help)"
         ))),

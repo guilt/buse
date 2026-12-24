@@ -165,3 +165,61 @@ fn aead_inside_escrow_is_meaningful_against_one_bad_copy() {
     members[1].write_at(0, &bad).unwrap();
     assert!(dev.read_at(512, &mut got).is_err());
 }
+
+#[test]
+fn enc_aead_routes_and_cli_init() {
+    let key_hex = "55".repeat(32);
+    let spec = format!(
+        "enc@aes-256-gcm:\"hex:{key_hex}\":(mem:{})",
+        AEAD_RECORD_SIZE * 4 + 17
+    );
+    let dev = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
+    assert_eq!(dev.size(), 4 * AEAD_SECTOR_SIZE as u64);
+    let mut buf = [0u8; AEAD_SECTOR_SIZE];
+    assert!(dev.read_at(0, &mut buf).is_err());
+    dev.initialize().unwrap();
+    let data = pattern(0xE0E0, 900);
+    dev.write_at(300, &data).unwrap();
+    let mut got = vec![0u8; data.len()];
+    dev.read_at(300, &mut got).unwrap();
+    assert_eq!(got, data);
+
+    // Trailing bytes beyond full records are ignored for sizing.
+    let trailing = mem(AEAD_RECORD_SIZE as u64 * 2 + 100);
+    let dev = Aead::new(trailing, "chacha20-poly1305", &key(0x22)).unwrap();
+    assert_eq!(dev.size(), 2 * AEAD_SECTOR_SIZE as u64);
+    assert!(Aead::new(
+        mem(AEAD_RECORD_SIZE as u64 - 1),
+        "chacha20-poly1305",
+        &key(1)
+    )
+    .is_err());
+
+    // CLI `buse init` initializes an AEAD-encrypted raw file.
+    let dir = std::env::temp_dir().join(format!("buse-aead-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("disk.img");
+    std::fs::File::create(&path).unwrap().set_len(1080).unwrap();
+    let file_spec = format!(
+        "enc@aes-256-gcm:\"hex:{key_hex}\":(file:{})",
+        path.display()
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
+        .args(["init", &file_spec])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("initialized"));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 1080);
+    assert!(
+        bytes[..1080].iter().any(|&b| b != 0),
+        "records were not written"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

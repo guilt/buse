@@ -48,7 +48,7 @@ buse attach disk.raw
 buse detach disk.raw
 ```
 
-Standard packages include the `crypto` and `iscsi` features, so any backend works; `.vhd`/`.vhdx` files use the native Virtual Disk API instead.
+Standard packages include the `crypto`, `iscsi` and `tls` features, so any backend works (TLS NBD included); `.vhd`/`.vhdx` files use the native Virtual Disk API instead.
 
 No image file is required for inspection or NBD — try a RAM disk:
 
@@ -93,12 +93,13 @@ flowchart TB
 | `buse create <path> --size <size> [--vhd]` | Create a raw sparse image (default) or a fixed VHD. |
 | `buse make-vhd <raw> [out.vhd]` | Wrap a raw image in a fixed VHD for Windows attach. |
 | `buse info <backend>` | Show size, block size, and read-only state. |
-| `buse nbd <backend> [options]` | Serve a backend over NBD (optional TLS with the `tls` feature). |
+| `buse nbd <backend> [options]` | Serve a backend over NBD (TLS/STARTTLS with the `tls` feature, included in standard packages). |
 | `buse iscsi <backend> [options]` | Serve a backend over iSCSI (`iscsi` feature). |
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
 | `buse list` | List attached volumes using OS tooling (`ls` alias). |
 | `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
+| `buse init <backend>` | Initialize driver-owned metadata/authenticated records (e.g. AEAD zero sectors or split share headers). |
 | `buse ciphers` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
 
@@ -116,6 +117,7 @@ Common options:
 | `--quiet`, `-q` | `iscsi` | Suppress the startup line. |
 | `--read-only`, `--readonly` | `nbd`, `iscsi`, `attach` | Open the backend and export/attach it read-only. |
 | `--tls-cert PEM`, `--tls-key PEM` | `nbd` | Require NBD TLS (`NBD_OPT_STARTTLS`) using the PEM certificate chain and key; requires the `tls` feature. |
+| `--tls-client-ca PEM` | `nbd` | Require mutual TLS: verify client certificates against the PEM CA bundle (with `--tls-cert`/`--tls-key`). |
 
 Run `buse --help` or see the generated [CLI reference](docs/CLI.md) for every
 command and option.
@@ -127,7 +129,7 @@ command and option.
 | `file:<path>` or a bare path | Raw image file |
 | `mem:<size>` | In-memory RAM disk, e.g. `mem:64M` |
 | `nbd://host[:port]/export` | NBD client backend (default port 10809) |
-| `nbds://host[:port]/export[?ca=PEM&name=NAME]` | TLS NBD client backend (`tls` feature; verified against system roots or the `ca` PEM file) |
+| `nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]` | TLS NBD client backend (`tls` feature; verified against system roots or `ca`; `cert`/`key` present a mutual-TLS client identity) |
 | `vhd:<image>` / `vhdx:<image>` | VHD / VHDX disk image |
 | `qcow2[@snapshot]:<image>` / `vmdk:<image>` | qcow2 (optionally a read-only internal snapshot) / VMware sparse image |
 | `qcow2@key:"<key-spec>":<image>` | AES- or LUKS-encrypted qcow2 (`crypto` feature) |
@@ -135,13 +137,13 @@ command and option.
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
 | `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs allocate/COW on write) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
-| `raid0`, `raid1[@quorum=N]`, `raid4`, `raid5`, `raidz`, `escrow[@quorum=N]` | Software RAID, mirroring, and escrow transforms (quorum sets required member write acknowledgements; default 1) |
+| `raid0`, `raid1[@quorum=N]`, `raid4`, `raid5`, `raidz`, `escrow[@quorum=N]` | Software RAID, mirroring, and escrow transforms (default write quorum: `raid1` = all members, `escrow` = strict majority; explicit `@quorum=N` overrides) |
 | `multipath:<path>,<path>,...` | Failover across multiple paths to the same block device |
 | `cache[@SIZE]:<member>` | Bounded LRU read cache (write-through; default `16M`) |
 | `md:<m>,<m>,...` | Assemble a Linux md RAID array from its member devices (linear, RAID-0/1/4/5/6/10 near/far/offset/far-sets; active reshape; write-intent journal replay; degraded assembly where reconstructable) |
-| `enc@CIPHER:"KEY-SPEC":(member)` | Raw sector encryption (requires the `crypto` feature; deterministic and unauthenticated) |
-| `aead@CIPHER:"KEY-SPEC":(member)` | Authenticated per-sector encryption (`crypto` feature; `aes-256-gcm` or `chacha20-poly1305`, 540-byte record per 512-byte logical sector) |
-| `split@T:<m>,<m>,...` | Threshold secret sharing (`crypto` feature; Shamir shares over GF(2^8), any `T` readable members reconstruct, writes update all members) |
+| `enc@CIPHER:"KEY-SPEC":(member)` | Sector encryption (`crypto` feature); raw XTS/stream ciphers are deterministic and unauthenticated, while `aes-256-gcm` / `chacha20-poly1305` automatically use the authenticated record layout |
+| `aead@CIPHER:"KEY-SPEC":(member)` | Explicit alias for authenticated per-sector encryption (`aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector) |
+| `split@T:<m>,<m>,...` | Threshold secret sharing (`crypto` feature; Shamir over GF(2^8), per-chunk generation + double-buffered slots, share headers, and `repair()`; any `T` readable members reconstruct) |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | Unlock a LUKS1/LUKS2 volume (`crypto` feature; XTS/CBC ciphers, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata; multiple quoted passphrases cover active re-encryption segments with different keyslots) |
 | `bitlocker:"KEY-SPEC":(image)` | Unlock a BitLocker volume: password/recovery, clear key, startup key (`.bek`/32-byte), AES-CBC/XTS and Elephant diffuser (`crypto` feature) |
 | `filevault:"KEY-SPEC":(image)` | Unlock a CoreStorage/FileVault 2 volume (`crypto` feature) |
@@ -191,20 +193,24 @@ buse ciphers
 export BUSE_KEY="hex:$(openssl rand -hex 64)"
 buse info 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)'
 
-# Authenticated per-sector encryption (AES-256-GCM or ChaCha20-Poly1305)
+# Authenticated per-sector encryption is just enc@ with an AEAD cipher
 export AEAD_KEY="hex:$(openssl rand -hex 32)"
-buse info 'aead@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'
+buse init 'enc@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'   # initialize blank backing
+buse info 'enc@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'   # aead@aes-256-gcm also works
 
-# Threshold shares: any 2 of 3 members reconstruct (shares stay distinct)
+# Threshold shares: any 2 of 3 members reconstruct; `buse init` writes share headers
+buse init 'split@2:file:share1.img,file:share2.img,file:share3.img'
 buse info 'split@2:file:share1.img,file:share2.img,file:share3.img'
 ```
 
 Key specs: `hex:`, `base64:` / `b64:`, `env:`, `file:`, `utf8:` / `text:`, or
 plain hex/base64. AES-XTS and (X)ChaCha20 are the recommended raw ciphers;
-`aead@aes-256-gcm` and `aead@chacha20-poly1305` add integrity and bind each
-sector to its offset. See the
-[user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for examples and
-the AEAD record/initialization details.
+`aes-256-gcm` and `chacha20-poly1305` add integrity and bind each sector to
+its offset, whether written as `enc@aes-256-gcm` (preferred) or
+`aead@aes-256-gcm`. Run `buse init <backend>` once on a blank AEAD backing
+store (or call `Aead::initialize`) to write authenticated zero sectors. See the
+[user guide](docs/USER_GUIDE.md#6-encryption-and-key-specs) for record/layout
+details.
 
 The `crypto` feature also unlocks existing encrypted volumes, including
 partitions inside them:
@@ -265,8 +271,8 @@ Build from source:
 ```sh
 cargo build --release                          # core (no external dependencies)
 cargo build --release --features crypto        # adds encryption
-cargo build --release --features crypto,iscsi  # standard build (adds Windows iSCSI attach)
-cargo build --release --features crypto,iscsi,tls  # adds TLS NBD
+cargo build --release --features crypto,iscsi,tls  # standard build (TLS NBD + Windows iSCSI attach)
+cargo build --release --features crypto,iscsi      # without TLS NBD
 ./target/release/buse --help
 ```
 

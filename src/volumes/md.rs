@@ -9,6 +9,7 @@
 //! single-host access (no cluster locking).
 
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
+use crate::crc32c::update as crc32c_update;
 use crate::error::{Error, Result};
 use crate::gf256::{inv as gf_inv, mul as gf_mul};
 use std::collections::BTreeMap;
@@ -588,17 +589,6 @@ enum JournalOp {
         pages: Vec<Box<[u8; 4096]>>,
     },
     Flush(Vec<u64>),
-}
-
-fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
-        }
-    }
-    crc
 }
 
 fn journal_ring_add(start: u64, delta: u64, size: u64) -> Result<u64> {

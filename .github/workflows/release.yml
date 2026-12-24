@@ -32,8 +32,8 @@ jobs:
       - name: Test (default features)
         run: cargo test --release --locked
 
-      - name: Test (crypto + iscsi features)
-        run: cargo test --release --locked --features crypto,iscsi
+      - name: Test (crypto + iscsi + tls features)
+        run: cargo test --release --locked --features crypto,iscsi,tls
 
   build:
     name: Build ${{ matrix.platform }}
@@ -159,9 +159,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.cross }}" == "true" ]]; then
-            cross build --release --locked --features crypto,iscsi --target "${{ matrix.target }}"
+            cross build --release --locked --features crypto,iscsi,tls --target "${{ matrix.target }}"
           else
-            cargo build --release --locked --features crypto,iscsi --target "${{ matrix.target }}"
+            cargo build --release --locked --features crypto,iscsi,tls --target "${{ matrix.target }}"
           fi
 
       - name: Build (rust9x)

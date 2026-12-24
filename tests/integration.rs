@@ -292,16 +292,36 @@ fn backend_spec_and_sizes() {
             export,
             ca,
             server_name,
+            client_cert,
+            client_key,
         } => {
             assert_eq!(host, "host");
             assert_eq!(*port, 10809);
             assert_eq!(export, "export");
             assert_eq!(ca.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
             assert_eq!(server_name.as_deref(), Some("localhost"));
+            assert!(client_cert.is_none() && client_key.is_none());
         }
         other => panic!("expected TLS NBD backend, got {other:?}"),
     }
     assert_eq!(BackendSpec::parse(&nbds.to_string()).unwrap(), nbds);
+    let mtls = BackendSpec::parse(
+        "nbds://host/export?ca=/ca.pem&name=localhost&cert=/client.pem&key=/client.key",
+    )
+    .unwrap();
+    assert!(matches!(
+        &mtls,
+        BackendSpec::Nbds {
+            client_cert: Some(_),
+            client_key: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        mtls.to_string(),
+        "nbds://host:10809/export?ca=/ca.pem&name=localhost&cert=/client.pem&key=/client.key"
+    );
+    assert_eq!(BackendSpec::parse(&mtls.to_string()).unwrap(), mtls);
     for bad in [
         "nbd://host",
         "nbd://host/",
@@ -315,6 +335,9 @@ fn backend_spec_and_sizes() {
         "nbds://host/export?bogus=1",
         "nbds://host/export?ca=%ZZ",
         "nbds://host/export?ca=/a&ca=/b",
+        "nbds://host/export?cert=/c.pem",
+        "nbds://host/export?key=/k.pem",
+        "nbds://host/export?cert=&key=/k.pem",
     ] {
         assert!(BackendSpec::parse(bad).is_err(), "{bad} should fail");
     }
@@ -791,6 +814,78 @@ fn nbd_tls_starttls_roundtrip_and_policy() {
 
 #[cfg(feature = "tls")]
 #[test]
+fn nbd_tls_mutual_auth() {
+    let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
+    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = NbdServer::new(dev, "buse", false)
+        .with_mtls(
+            tls_fixture("server.pem"),
+            tls_fixture("server.key"),
+            tls_fixture("ca.pem"),
+        )
+        .unwrap();
+    thread::spawn(move || {
+        let _ = server.serve(listener);
+    });
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    let port: u16 = port.parse().unwrap();
+    let ca = tls_fixture("ca.pem");
+    let client_cert = tls_fixture("client.pem");
+    let client_key = tls_fixture("client.key");
+
+    // No client certificate is rejected by the client-cert verifier.
+    assert!(
+        NbdClient::connect_tls(host, port, "buse", false, Some(&ca), Some("localhost")).is_err()
+    );
+
+    // Supplying only one half of the client identity fails locally.
+    assert!(NbdClient::connect_mtls(
+        host,
+        port,
+        "buse",
+        false,
+        Some(&ca),
+        Some("localhost"),
+        Some(&client_cert),
+        None
+    )
+    .is_err());
+
+    // Verified client certificate/key round-trips.
+    let client = NbdClient::connect_mtls(
+        host,
+        port,
+        "buse",
+        false,
+        Some(&ca),
+        Some("localhost"),
+        Some(&client_cert),
+        Some(&client_key),
+    )
+    .unwrap();
+    client.write_at(0, b"mtls").unwrap();
+    let mut buf = [0u8; 4];
+    client.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"mtls");
+
+    // `nbds://` with cert/key query options carries the client identity.
+    let spec = format!(
+        "nbds://{addr}/buse?ca={}&name=localhost&cert={}&key={}",
+        ca.display(),
+        client_cert.display(),
+        client_key.display()
+    );
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    assert_eq!(parsed.to_string(), spec);
+    let opened = parsed.open(false).unwrap();
+    opened.write_at(0, b"spec").unwrap();
+    opened.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"spec");
+}
+
+#[cfg(feature = "tls")]
+#[test]
 fn cli_nbd_tls_serves_backend() {
     use std::net::TcpListener;
     use std::process::Stdio;
@@ -801,6 +896,7 @@ fn cli_nbd_tls_serves_backend() {
     drop(listener);
     let cert = tls_fixture("server.pem");
     let key = tls_fixture("server.key");
+    let ca = tls_fixture("ca.pem");
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
         .args([
             "nbd",
@@ -813,6 +909,8 @@ fn cli_nbd_tls_serves_backend() {
             cert.to_str().unwrap(),
             "--tls-key",
             key.to_str().unwrap(),
+            "--tls-client-ca",
+            ca.to_str().unwrap(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -831,14 +929,17 @@ fn cli_nbd_tls_serves_backend() {
         thread::sleep(Duration::from_millis(20));
     }
     let (host, port) = addr.rsplit_once(':').unwrap();
-    let ca = tls_fixture("ca.pem");
-    let client = NbdClient::connect_tls(
+    let client_cert = tls_fixture("client.pem");
+    let client_key = tls_fixture("client.key");
+    let client = NbdClient::connect_mtls(
         host,
         port.parse().unwrap(),
         "buse",
         false,
         Some(&ca),
         Some("localhost"),
+        Some(&client_cert),
+        Some(&client_key),
     )
     .unwrap();
     client.write_at(0, b"cli tls").unwrap();

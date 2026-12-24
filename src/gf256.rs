@@ -52,12 +52,12 @@ pub(crate) fn inv(a: u8) -> Result<u8> {
     Ok(result)
 }
 
-/// Lagrange basis weights at x = 0 for the distinct evaluation points `xs`.
+/// Lagrange basis weights at evaluation point `at` for the distinct points
+/// `xs`. `xs` must be non-empty, distinct and non-zero.
 ///
-/// For shares `f(x_i)`, `f(0) = XOR_i(weights[i] * f(x_i))`. `xs` must be
-/// non-empty, distinct and non-zero.
+/// For shares `f(x_i)`, `f(at) = XOR_i(weights[i] * f(x_i))`.
 #[cfg(feature = "crypto")]
-pub(crate) fn lagrange_weights_at_zero(xs: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn lagrange_weights(xs: &[u8], at: u8) -> Result<Vec<u8>> {
     if xs.is_empty() {
         return Err(Error::invalid(
             "GF(2^8): interpolation needs at least one point",
@@ -79,12 +79,18 @@ pub(crate) fn lagrange_weights_at_zero(xs: &[u8]) -> Result<Vec<u8>> {
                     "GF(2^8): interpolation points must be non-zero and distinct",
                 ));
             }
-            numerator = mul(numerator, xj);
+            numerator = mul(numerator, at ^ xj);
             denominator = mul(denominator, xi ^ xj);
         }
         weights.push(mul(numerator, inv(denominator)?));
     }
     Ok(weights)
+}
+
+/// Convenience wrapper for interpolating the secret at x = 0.
+#[cfg(feature = "crypto")]
+pub(crate) fn lagrange_weights_at_zero(xs: &[u8]) -> Result<Vec<u8>> {
+    lagrange_weights(xs, 0)
 }
 
 #[cfg(test)]
@@ -121,6 +127,16 @@ mod tests {
                 value ^= mul(w, eval(x));
             }
             assert_eq!(value, 0x42, "subset {xs:?}");
+        }
+        // Reconstruct f(x) at another x by Lagrange interpolation.
+        let xs = [2u8, 5, 9];
+        for at in [0u8, 1, 7, 200] {
+            let weights = lagrange_weights(&xs, at).unwrap();
+            let mut value = 0u8;
+            for (&w, &x) in weights.iter().zip(&xs) {
+                value ^= mul(w, eval(x));
+            }
+            assert_eq!(value, eval(at), "interpolate at {at}");
         }
         assert!(lagrange_weights_at_zero(&[0]).is_err());
         assert!(lagrange_weights_at_zero(&[1, 1]).is_err());

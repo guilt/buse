@@ -27,7 +27,7 @@ Download a package from [Releases](https://github.com/guilt/buse/releases), or
 build locally:
 
 ```sh
-make build                 # release binary with crypto + iscsi features
+make build                 # release binary with crypto + iscsi + tls features
 ./target/release/buse --version
 ```
 
@@ -152,7 +152,7 @@ read-only, so `read_only: true` is expected.
 
 ```text
 buse nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
-          [--tls-cert PEM --tls-key PEM]
+          [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]
 ```
 
 Serves any backend over NBD.
@@ -164,6 +164,7 @@ Serves any backend over NBD.
 | `--export NAME` | `buse` | NBD export name. |
 | `--read-only`, `--readonly` | off | Reject writes and advertise the export read-only. |
 | `--tls-cert PEM`, `--tls-key PEM` | — | Require NBD TLS (`NBD_OPT_STARTTLS`) with the given PEM certificate chain and private key; requires the `tls` feature. Plaintext export negotiation is rejected with `NBD_REP_ERR_TLS_REQD`/connection close. |
+| `--tls-client-ca PEM` | — | Require mutual TLS: verify client certificates against the PEM CA bundle (requires `--tls-cert`/`--tls-key`). |
 
 ### `iscsi`
 
@@ -246,6 +247,19 @@ Probes GPT, MBR, APM, BSD disklabel/disklabel64, or Sun VTOC and prints the
 scheme, sector size, optional disk id, and each partition's index, type, name,
 start offset, size, boot flag, and scheme-specific raw flags (when nonzero).
 
+### `init`
+
+```text
+buse init <backend>
+```
+
+Initializes driver-owned metadata or authenticated records on a writable
+backend. For AEAD backends (`enc@` with `aes-256-gcm`/`chacha20-poly1305`, or
+`aead@`) it writes authenticated zero plaintext for every logical sector, making
+a freshly created raw file immediately readable even for partial-sector
+writes. For `split@` it writes share headers (fresh writable `split@` opens do
+this automatically; `buse init` is useful for explicit setup and scripts).
+
 ### `ciphers`
 
 ```text
@@ -254,7 +268,9 @@ buse ciphers
 
 Lists registered sector (`enc@`) and authenticated (`aead@`) ciphers with key
 length in bytes, mode, audit status, hardware support, availability in the
-current build, and aliases.
+current build, and aliases. Selecting an unaudited sector cipher prints a
+runtime warning on stderr; prefer `aes-256-gcm`, `chacha20-poly1305`,
+`aes-256-xts` or `chacha20`.
 
 ### `--version` / `--help`
 
@@ -295,18 +311,18 @@ Rules:
 | `file:<path>` / bare path | Raw image file | — |
 | `mem:<size>` | In-memory RAM disk | e.g. `mem:64M` |
 | `nbd://host[:port]/export` | Synchronous NBD client (default port 10809) | e.g. `nbd://127.0.0.1:10809/buse` |
-| `nbds://host[:port]/export[?ca=PEM&name=NAME]` | TLS NBD client (`tls` feature) | Sends `NBD_OPT_STARTTLS`, verifies the server certificate/hostname against system roots or the percent-encoded `ca` PEM bundle; `name` overrides the verified hostname |
+| `nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]` | TLS NBD client (`tls` feature) | Sends `NBD_OPT_STARTTLS`, verifies the server certificate/hostname against system roots or the percent-encoded `ca` PEM bundle; `name` overrides the verified hostname; `cert`/`key` present a mutual-TLS client certificate/key |
+| `raid1[@quorum=N]:m,m,...` | N-way mirror | Degraded reads allowed; writes/flushes/discards require `N` acknowledgements (default: all members) |
 | `raid0[@CHUNK]:m,m,...` | Striping | Default chunk `64K`, minimum 512, power of two |
-| `raid1[@quorum=N]:m,m,...` | N-way mirror | Degraded reads allowed; writes/flushes/discards require `N` acknowledgements (default 1) |
 | `raid4[@CHUNK]:m,m,m,...` | Dedicated XOR parity | Read-modify-write for partial writes |
 | `raid5[@CHUNK]:m,m,m,...` | Rotating distributed parity | Read-modify-write for partial stripes |
 | `raidz[@SECTOR]:m,m,...` | ZFS-style variable-width parity | Default sector `4K` |
-| `escrow[@quorum=N]:m,m,...,m` | k-way bit escrow | Per-bit majority vote, corrects up to `(k-1)/2` bad members for odd `k`; writes/flushes/discards require `N` acknowledgements (default 1) |
+| `escrow[@quorum=N]:m,m,...,m` | k-way bit escrow | Per-bit majority vote, corrects up to `(k-1)/2` bad members for odd `k`; writes/flushes/discards require `N` acknowledgements (default: strict majority) |
 | `multipath:m,m,...` | Paths to the same block device | Reads/writes fail over to the next path on error; all paths must have the same size; read-only only if all paths are read-only |
 | `cache[@SIZE]:m` | Bounded in-memory read cache over one member | Default `16M`; 512-byte LRU sectors; write-through with invalidation; read-only if member is read-only |
-| `enc@CIPHER:"KEY-SPEC":(m)` | Raw sector encryption | Requires `crypto` feature; deterministic and unauthenticated; see [Encryption](#6-encryption-and-key-specs) |
-| `aead@CIPHER:"KEY-SPEC":(m)` | Authenticated per-sector encryption | Requires `crypto` feature; `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; backing size must be a non-zero multiple of 540; initialize before reading (see [Encryption](#6-encryption-and-key-specs)) |
-| `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members in original order; any `T` readable shares reconstruct; writes update every member; `T` must be 1..=members; see [Threshold sharing](#threshold-sharing-split) |
+| `enc@CIPHER:"KEY-SPEC":(m)` | Sector encryption | Requires `crypto` feature; raw XTS/stream ciphers are deterministic and unauthenticated; `aes-256-gcm`/`chacha20-poly1305` automatically use the AEAD record layout (see [Encryption](#6-encryption-and-key-specs)) |
+| `aead@CIPHER:"KEY-SPEC":(m)` | Explicit authenticated per-sector encryption | Requires `crypto` feature; alias of `enc@` with `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; run `buse init` once on blank backing (see [Encryption](#6-encryption-and-key-specs)) |
+| `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members, headers carry share index/threshold; per-512-byte chunk generation + two slots; any `T` readable shares reconstruct; writes update every member; unmatched generations detected on read and `repair()` fills missing/stale slots; `T` must be 1..=members |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
@@ -333,12 +349,17 @@ Notes:
   member is read-only. `raid1`, `escrow` and `multipath` allow degraded
   operation and become read-only only if all members are read-only. `cache`
   and `aead`/`enc` delegate read-only to their member.
+- Default write quorums are safest: `raid1` requires all members, `escrow`
+  requires a strict majority (`k/2 + 1`). Use `@quorum=1` (or another value)
+  explicitly for degraded writes. Failed partial writes report the failed
+  member indices; library callers can reconcile with `Escrow::repair()` and
+  `Raid1::repair_from(source)`.
 - For even `k`, `escrow` majority ties fall back to the lowest-index readable
-  member; with the default quorum of 1, `escrow`/`raid1` writes only need one
-  member acknowledgement. Use `@quorum=N` to require more.
-- `aead` records are `nonce[12] || ciphertext[512] || tag[16]`; all-zero
-  records are uninitialized and fail authentication. Use `Aead::initialize` or
-  write every sector before reading.
+  member; prefer odd `k` when treating escrow as fault-tolerant.
+- AEAD records are `nonce[12] || ciphertext[512] || tag[16]` (540 bytes); any
+  trailing bytes beyond full records are ignored when sizing the logical
+  device. All-zero records are uninitialized and fail authentication. Run
+  `buse init <backend>` (or `Aead::initialize`) before reading/partial writes.
 
 Examples:
 
@@ -361,15 +382,24 @@ buse info 'escrow@quorum=2:mem:64K,mem:64K,mem:64K'
 ### Threshold sharing (`split`)
 
 `split@T:m,m,...` applies Shamir secret sharing per byte over GF(2^8) across
-2–255 member devices (requires the `crypto` feature). Member order defines the
-evaluation points `1..=N`; keep the same member order when reopening. Any `T`
-readable shares reconstruct the data, while fewer than `T` shares reveal no
-information about it. Writes use fresh random polynomials and update every
-member; the operation fails if any member rejects a write, and the device is
-read-only if any member is read-only. `split` has no headers or integrity tags:
-`T` and member positions are part of the spec, and a corrupted share is not
-detected until a higher layer verifies it. Compose with `enc@` or `aead@` for
-confidentiality/integrity when share storage is untrusted:
+2–255 member devices (requires the `crypto` feature). Each member begins with
+a 64-byte CRC-protected header recording version, threshold, share index
+(`1..=N`), total member count and logical data size, so member reordering or a
+wrong threshold is rejected at open. Fresh writable members are auto-initialized
+(or use `buse init`); read-only opens require initialized headers.
+
+Each 512-byte logical chunk has two 524-byte share slots per member
+(`generation || share[512] || CRC32C`), so a failed write preserves the
+previous generation in the spare slot. Reads select the highest generation
+with at least `T` valid shares, ignore torn/corrupt records, reject mixed
+generations that never reach `T`, and read never-written chunks as zeros.
+`Split::repair()` recomputes missing/stale slots of the selected generation
+from any `T` valid shares. Writes use fresh random polynomials and update every
+member; the device is read-only if any member is read-only. Storage per member
+is a 64-byte header + two 524-byte slots per 512-byte logical chunk, so logical
+size is `floor((member_size - 64) / 1048) * 512`. `split` itself has no
+integrity/authentication tags; compose with `enc@`/`aead@` when share storage
+is untrusted:
 
 ```sh
 # Raw share devices
@@ -510,22 +540,22 @@ filesystems with the operating system.
 
 ## 6. Encryption and key specs
 
-The `crypto` feature adds two sector-encryption wrappers over 512-byte
-logical sectors:
+The `crypto` feature adds sector encryption over 512-byte logical sectors:
 
-- `enc@CIPHER:"KEY-SPEC":(member)` is the raw transform. XTS ciphers use the
-  sector index as the IEEE 1619 tweak; stream ciphers use it as a per-sector
-  nonce. It is deterministic and unauthenticated, with no on-disk header,
-  passphrase KDF, or PQC key slots.
-- `aead@CIPHER:"KEY-SPEC":(member)` adds authentication with
-  `aes-256-gcm` or `chacha20-poly1305` (both 32-byte keys). Each logical sector
-  is stored as a 540-byte record: 12-byte random nonce, 512-byte ciphertext,
-  16-byte tag. The sector index is authenticated as AAD, so records cannot be
-  moved or reused at another offset. The backing store size must be a non-zero
-  multiple of 540 bytes; the device exposes `(backing_size / 540) * 512`
-  logical bytes. All-zero records are uninitialized and fail authentication;
-  call `Aead::initialize` (writes authenticated zero sectors) or write every
-  sector before reading. Every write uses a fresh random nonce.
+- `enc@CIPHER:"KEY-SPEC":(member)` is the preferred entry point. Raw XTS/stream
+  ciphers (`aes-256-xts`, `chacha20`, etc.) use the sector index as the IEEE
+  1619 tweak or per-sector nonce and are deterministic/unauthenticated, with
+  no on-disk header, passphrase KDF, or PQC key slots. Choosing an AEAD cipher
+  (`aes-256-gcm` or `chacha20-poly1305`) automatically switches to the
+  authenticated layout below; `aead@CIPHER:...` is an equivalent explicit alias.
+- AEAD ciphers use 32-byte keys. Each logical sector is stored as a 540-byte
+  record: 12-byte random nonce, 512-byte ciphertext, 16-byte tag. The sector
+  index is authenticated as AAD, so records cannot be moved/reused at another
+  offset. Backing sizes below 540 bytes are rejected; the device exposes
+  `(backing_size / 540) * 512` logical bytes (a trailing partial record is
+  ignored). All-zero records are uninitialized and fail authentication; run
+  `buse init <backend>` once (or call `Aead::initialize`) to write authenticated
+  zeros before reading/partial writes. Every write uses a fresh random nonce.
 
 ```sh
 buse ciphers
@@ -540,9 +570,10 @@ buse info 'enc@sm4-xts:env:SM4_KEY:(mem:64K)'
 export CHACHA_KEY="hex:$(openssl rand -hex 32)"
 buse info 'enc@chacha20:env:CHACHA_KEY:(mem:64K)'
 
-# Authenticated per-sector encryption (or chacha20-poly1305)
+# Authenticated per-sector encryption (or chacha20-poly1305); aead@ is equivalent
 export AEAD_KEY="hex:$(openssl rand -hex 32)"
-buse info 'aead@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'
+buse init 'enc@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'
+buse info 'enc@aes-256-gcm:env:AEAD_KEY:(file:disk.img)'
 
 # Layering: decrypt a whole disk then parse GPT, or encrypt a partition
 buse info 'gpt@1:(enc@aes-256-xts:env:BUSE_KEY:(file:disk.img))'
@@ -576,11 +607,11 @@ Notes:
 - Required key lengths depend on the cipher; keys are resolved and
   length-checked when the device is opened. For XTS ciphers, the key is split
   in half into the data and tweak keys. `aead@` ciphers require a 32-byte key.
-- The backing device size must be a non-zero multiple of 512 bytes for `enc@`
-  and of 540 bytes for `aead@`. Partial sector writes use read-modify-write
-  under an internal lock. `aead@` reads verify the tag before returning data;
-  tampering with the nonce, ciphertext or tag fails with
-  `aead: authentication failed`.
+- The backing device size must be a non-zero multiple of 512 bytes for raw
+  `enc@` ciphers and at least one 540-byte record for AEAD ciphers. Partial
+  sector writes use read-modify-write under an internal lock. AEAD reads verify
+  the tag before returning data; tampering with the nonce, ciphertext or tag
+  fails with `aead: authentication failed`.
 
 ### Unlocking encrypted volumes
 
@@ -728,7 +759,7 @@ client.
 ### Windows
 
 Run from an Administrator prompt. Standard release packages include the
-`iscsi` and `crypto` features.
+`iscsi`, `crypto` and `tls` features.
 
 ```powershell
 buse create disk.raw --size 64M
@@ -781,10 +812,11 @@ Apple Virtualization.framework guest storage via
 with matching export name, macOS 14+). Apple's attachment is a guest-VM block
 device only; it does not create a host `/dev/diskN`.
 
-With the optional `tls` feature, serve NBD over TLS using
-`buse nbd <backend> --tls-cert server.pem --tls-key server.key` (clients must
-negotiate `NBD_OPT_STARTTLS` before choosing an export). The client side is
-available as the `nbds://` backend:
+With the `tls` feature (included in standard release packages), serve NBD over
+TLS using `buse nbd <backend> --tls-cert server.pem --tls-key server.key`
+(clients must negotiate `NBD_OPT_STARTTLS` before choosing an export). Add
+`--tls-client-ca ca.pem` to require mutual TLS with a verified client
+certificate. The client side is available as the `nbds://` backend:
 
 ```sh
 # TLS server (requires the tls feature; plaintext clients are rejected)
@@ -794,11 +826,15 @@ buse nbd mem:64M --listen 127.0.0.1:10809 --export data \
 # TLS client backend; ca= is optional when using system roots
 buse info 'nbds://127.0.0.1:10809/data?ca=ca.pem&name=localhost'
 buse nbd 'nbds://127.0.0.1:10809/data?ca=ca.pem' --export mirror
+
+# Mutual TLS: server verifies this client cert/key (cert= and key= together)
+buse info 'nbds://127.0.0.1:10809/data?ca=ca.pem&cert=client.pem&key=client.key'
 ```
 
-The `ca` query value is a percent-encoded PEM CA bundle; `name` overrides the
-hostname used for certificate verification (default: URL host). TLS support is
-compiled only with `--features tls`; the default core remains dependency-free.
+The `ca`, `cert` and `key` query values are percent-encoded PEM paths; `name`
+overrides the hostname used for certificate verification (default: URL host).
+TLS support is compiled only with `--features tls` (standard packages include
+it); the default core remains dependency-free.
 
 ### iSCSI
 
@@ -824,8 +860,8 @@ command (with `--quiet`) as its detached helper.
 | `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1, RAID5/6, thin or snapshot LV (writes allocate/COW through dm-thin metadata; select a thin/snapshot LV, not the thin pool). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
-| `aead: authentication failed` | Wrong key, uninitialized all-zero record (initialize the device or write every sector), or a tampered/moved record. Check that the backing size is a multiple of 540 bytes. |
-| `split: need at least ... readable shares` | Open `split@T` with the original number of members in the same order; at least `T` must be readable. A missing member cannot be omitted without shifting share indices. |
+| `aead: authentication failed` | Wrong key, uninitialized all-zero record (run `buse init` or write every sector), or a tampered/moved record. The backing must be at least 540 bytes; trailing partial records are ignored. |
+| `split: need at least ... readable shares` | Open `split@T` with the original number of `split` members in the same order (headers record share indices); at least `T` must be readable. Use `Split::repair()` to fill missing/stale slots when a generation still has `T` shares. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
 | Wrong password or key error on an encrypted volume | Check the passphrase/recovery password and the key-spec quoting; LUKS/BitLocker/FileVault/VeraCrypt secrets are UTF-8. For VeraCrypt, check the `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=` and `keyfile=` options and remember that PBKDF2 is the default KDF; system/hidden-system images use the boot or hidden-system header with boot SHA-256/BLAKE2s schedules, SHA-512, Whirlpool or Streebog. qcow2 snapshots are addressed with `qcow2@<name-or-id>:` and are read-only. For BitLocker, pass a UTF-8 password/recovery password, a raw 32-byte startup key (hex), or a `.bek` file. |
 | `attach` rejects a driver spec or `mem:` backend on macOS | Host attach supports only raw/sparse image files via DiskImages. Serve the topology with `buse iscsi` and connect with an installed iSCSI initiator, or with `buse nbd` and an NBD client / Apple Virtualization.framework guest (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+). |

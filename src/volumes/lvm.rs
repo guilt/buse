@@ -14,6 +14,7 @@
 
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
+use crate::crc32c::update as crc32c_update;
 use crate::error::{Error, Result};
 use crate::gf256::{mul as gf_mul, pow_two as gf_pow_two};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -385,20 +386,8 @@ const THIN_BITMAP_HEADER: usize = 16;
 const THIN_ENTRIES_PER_BLOCK: u64 = ((THIN_META_BLOCK as usize - THIN_BITMAP_HEADER) * 4) as u64;
 const THIN_MAX_METADATA_BITMAPS: usize = 255;
 
-fn crc32c_raw(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    crc
-}
-
 fn thin_checksum(data: &[u8], salt: u32) -> bool {
-    data.len() >= 4 && (crc32c_raw(&data[4..]) ^ le_u32(&data[..4])) == salt
+    data.len() >= 4 && (crc32c_update(0xFFFF_FFFF, &data[4..]) ^ le_u32(&data[0..4])) == salt
 }
 
 /// Walk a dm-persistent-data B-tree whose leaf values are little-endian u64
@@ -548,12 +537,12 @@ fn walk_thin_node(
 }
 
 fn thin_crc_set(block: &mut [u8], salt: u32) {
-    let crc = crc32c_raw(&block[4..]) ^ salt;
+    let crc = crc32c_update(0xFFFF_FFFF, &block[4..]) ^ salt;
     block[0..4].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn thin_crc_check(block: &[u8], salt: u32) -> bool {
-    block.len() >= 4 && (crc32c_raw(&block[4..]) ^ le_u32(&block[0..4])) == salt
+    block.len() >= 4 && (crc32c_update(0xFFFF_FFFF, &block[4..]) ^ le_u32(&block[0..4])) == salt
 }
 
 fn bitmap_get(block: &[u8], bit: usize) -> u32 {

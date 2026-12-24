@@ -106,10 +106,12 @@ where
 {
     let mut ok = 0usize;
     let mut first_err = None;
+    let mut failed = Vec::new();
     for (index, member) in members.iter().enumerate() {
         match op(index, member) {
             Ok(()) => ok += 1,
             Err(e) => {
+                failed.push(index);
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -122,8 +124,60 @@ where
         Err(first_err.unwrap_or_else(|| Error::invalid("no member devices")))
     } else {
         Err(Error::invalid(format!(
-            "{what}: only {ok} of {} members acknowledged (quorum {quorum})",
+            "{what}: only {ok} of {} members acknowledged (quorum {quorum}; failed members: {failed:?})",
             members.len()
         )))
     }
+}
+
+/// Copy `size` bytes into every member, taking content from `fill`. Used by
+/// mirror/escrow repair paths; every member write must succeed.
+pub(crate) fn rewrite_members<F>(
+    members: &[Arc<dyn BlockDevice>],
+    size: u64,
+    what: &str,
+    mut fill: F,
+) -> Result<()>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<()>,
+{
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; (size as usize).clamp(1, CHUNK)];
+    let mut offset = 0u64;
+    while offset < size {
+        let n = (size - offset).min(buf.len() as u64) as usize;
+        fill(offset, &mut buf[..n])?;
+        let mut failed = Vec::new();
+        let mut first_err = None;
+        for (index, member) in members.iter().enumerate() {
+            if let Err(e) = member.write_at(offset, &buf[..n]) {
+                failed.push(index);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(Error::invalid(format!(
+                "{what}: failed to rewrite members {failed:?}: {e}"
+            )));
+        }
+        offset += n as u64;
+    }
+    let mut failed = Vec::new();
+    let mut first_err = None;
+    for (index, member) in members.iter().enumerate() {
+        if let Err(e) = member.flush() {
+            failed.push(index);
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(Error::invalid(format!(
+            "{what}: failed to flush members {failed:?}: {e}"
+        )));
+    }
+    Ok(())
 }

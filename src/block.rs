@@ -52,6 +52,12 @@ pub trait BlockDevice: Send + Sync {
     fn path(&self) -> Option<&Path> {
         None
     }
+
+    /// Initialize driver-owned metadata or authenticated records on a
+    /// writable device. Default: no-op. Used by `buse init`.
+    fn initialize(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Validate that `offset..offset+len` lies within `size`.

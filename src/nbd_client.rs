@@ -78,14 +78,45 @@ impl NbdClient {
         ca: Option<&Path>,
         server_name: Option<&str>,
     ) -> Result<Self> {
+        Self::connect_mtls(host, port, export, read_only, ca, server_name, None, None)
+    }
+
+    /// Connect over NBD TLS and optionally present a client certificate/key
+    /// for mutual TLS. Both `client_cert` and `client_key` must be supplied
+    /// together when mutual authentication is required.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_mtls(
+        host: &str,
+        port: u16,
+        export: &str,
+        read_only: bool,
+        ca: Option<&Path>,
+        server_name: Option<&str>,
+        client_cert: Option<&Path>,
+        client_key: Option<&Path>,
+    ) -> Result<Self> {
         #[cfg(feature = "tls")]
         {
-            let tls = crate::nbd_tls::ClientTls::new(ca, server_name.unwrap_or(host))?;
+            let tls = crate::nbd_tls::ClientTls::new(
+                ca,
+                server_name.unwrap_or(host),
+                client_cert,
+                client_key,
+            )?;
             Self::connect_impl(host, port, export, read_only, Some(tls))
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (host, port, export, read_only, ca, server_name);
+            let _ = (
+                host,
+                port,
+                export,
+                read_only,
+                ca,
+                server_name,
+                client_cert,
+                client_key,
+            );
             Err(Error::unsupported(
                 "nbd: TLS support requires the 'tls' feature",
             ))
