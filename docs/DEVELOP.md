@@ -541,10 +541,15 @@ the x86_64 Windows binary and tests also link
 5. Exercise `buse --version`, `buse features --json`, and a CLI smoke test
    (`info --json mem:4K`, `nbd`, and platform attach where available) from the
    release build.
-6. Commit with a clean message, tag `vX.Y.Z`, and push `main` + tag.
-7. Watch CI and the Release workflow; fix failures with follow-up commits
+6. For crates.io, publish any changed vendored fork crates
+   (`vendor/atlas-luks`, `vendor/atlas-bitlocker`, `vendor/iscsi-target`)
+   first, then `cargo publish --locked -p buse-rs`; verify a packaged
+   all-features build (`cargo package` + `cargo check --all-features` from the
+   extracted crate).
+7. Commit with a clean message, tag `vX.Y.Z`, and push `main` + tag.
+8. Watch CI and the Release workflow; fix failures with follow-up commits
    squash/amend if needed, then ensure the tag points at the green commit.
-8. Verify the GitHub Release assets (including the FreeBSD, NetBSD, illumos and Solaris tarballs) and `checksums.txt`.
+9. Verify the GitHub Release assets (including the FreeBSD, NetBSD, illumos and Solaris tarballs) and `checksums.txt`, and the crates.io page/version.
 
 Note: rust9x Windows packages intentionally omit the `crypto` and `iscsi`
 features; keep the default core build free of external crate dependencies.

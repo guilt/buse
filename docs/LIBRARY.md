@@ -16,12 +16,16 @@ attach helpers. Optional capabilities are feature-gated:
 
 ```toml
 [dependencies]
-# Core only (no external crates)
-buse = "0.12"
+# Core only (no external crates). The crates.io package is buse-rs; its
+# library target is named buse, so Rust code still uses `use buse::...`.
+buse-rs = "0.13"
 
 # Or enable the standard feature set:
-# buse = { version = "0.12", features = ["crypto", "iscsi", "tls"] }
+# buse-rs = { version = "0.13", features = ["crypto", "iscsi", "tls"] }
 ```
+
+Install the CLI with `cargo install buse-rs --features crypto,iscsi,tls`; the
+installed executable is `buse`.
 
 | Feature | Adds |
 |---|---|

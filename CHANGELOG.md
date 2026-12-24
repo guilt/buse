@@ -6,6 +6,19 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+### Added
+- crates.io publication as `buse-rs`: the library target and CLI binary remain
+  `buse` (`cargo add buse-rs`; `use buse::...`; `cargo install buse-rs
+  --features crypto,iscsi,tls`). The crate package excludes the large test
+  fixtures and VM harnesses (97 files, ~343 KiB compressed) and its optional
+  `crypto`/`iscsi` features resolve buse-maintained fork crates published on
+  crates.io: `buse-atlas-luks`, `buse-atlas-bitlocker` and
+  `buse-iscsi-target`. The vendored copies remain the source of truth and
+  local path dependencies; packaged `--all-features` builds were verified from
+  the extracted crate.
+
 ## [0.12.0] - 2026-12-24
 
 ### Added
@@ -26,12 +39,6 @@ All notable changes to `buse` are documented here. The format follows
   base illumos/Solaris libraries. Validated the cross-built illumos binary in
   an OpenIndiana Hipster QEMU guest (attach/list/write/read/read-only/detach)
   and the Solaris 11.4 binary in a Solaris 11.4 CBE VM.
-- crates.io packaging: `buse` now carries an explicit package `exclude` list
-  for the large test fixtures and VM harnesses (crate ~340 KiB compressed),
-  and its optional `crypto`/`iscsi` features resolve buse-maintained fork
-  crates published on crates.io: `buse-atlas-luks`, `buse-atlas-bitlocker`
-  and `buse-iscsi-target`. The vendored copies remain the source of truth and
-  local path dependencies.
 - Documentation updates for illumos/Solaris: README platform/install tables,
   user-guide attach/detach/list/platform/ troubleshooting sections,
   developer capability/platform/release docs, library attach notes, and
@@ -553,7 +560,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/guilt/buse/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/guilt/buse/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/guilt/buse/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guilt/buse/compare/v0.9.0...v0.10.0

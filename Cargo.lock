@@ -153,49 +153,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buse"
-version = "0.12.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "argon2",
- "aria",
- "atlas-corestorage",
- "atlas-fs-core",
- "belt-block",
- "blake2",
- "buse-atlas-bitlocker",
- "buse-atlas-luks",
- "buse-iscsi-target",
- "camellia",
- "cast6",
- "chacha20",
- "chacha20poly1305",
- "cipher",
- "getrandom 0.2.17",
- "gift-cipher",
- "hkdf",
- "kuznyechik",
- "log",
- "ml-dsa",
- "ml-kem",
- "pbkdf2",
- "rc6",
- "rustls",
- "rustls-native-certs",
- "rustls-pemfile",
- "serpent",
- "sha2",
- "sm4",
- "streebog",
- "twofish",
- "whirlpool",
- "x25519-dalek",
- "xts-mode",
- "zeroize",
-]
-
-[[package]]
 name = "buse-atlas-bitlocker"
 version = "26.1.1-a"
 dependencies = [
@@ -242,6 +199,49 @@ dependencies = [
  "md5",
  "rand",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "buse-rs"
+version = "0.13.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "argon2",
+ "aria",
+ "atlas-corestorage",
+ "atlas-fs-core",
+ "belt-block",
+ "blake2",
+ "buse-atlas-bitlocker",
+ "buse-atlas-luks",
+ "buse-iscsi-target",
+ "camellia",
+ "cast6",
+ "chacha20",
+ "chacha20poly1305",
+ "cipher",
+ "getrandom 0.2.17",
+ "gift-cipher",
+ "hkdf",
+ "kuznyechik",
+ "log",
+ "ml-dsa",
+ "ml-kem",
+ "pbkdf2",
+ "rc6",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
+ "serpent",
+ "sha2",
+ "sm4",
+ "streebog",
+ "twofish",
+ "whirlpool",
+ "x25519-dalek",
+ "xts-mode",
+ "zeroize",
 ]
 
 [[package]]

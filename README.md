@@ -305,11 +305,12 @@ for the optional layers. See [Embedding buse in Rust](docs/LIBRARY.md),
 ## Install
 
 The library and CLI are published on crates.io as
-[`buse`](https://crates.io/crates/buse):
+[`buse-rs`](https://crates.io/crates/buse-rs) (the Rust library target and
+installed binary are both named `buse`):
 
 ```sh
-cargo add buse --features crypto,iscsi,tls
-cargo install buse --features crypto,iscsi,tls
+cargo add buse-rs --features crypto,iscsi,tls
+cargo install buse-rs --features crypto,iscsi,tls
 ```
 
 Prebuilt packages are on the
