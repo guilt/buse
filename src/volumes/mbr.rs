@@ -134,6 +134,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
             type_name: type_name(part_type).map(str::to_string),
             name: None,
             bootable: status & 0x80 != 0,
+            flags: u64::from(status),
         });
         if EXTENDED_TYPES.contains(&part_type) && extended.is_none() {
             extended = Some(start);
@@ -177,6 +178,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
                     type_name: type_name(part_type).map(str::to_string),
                     name: None,
                     bootable: status & 0x80 != 0,
+                    flags: u64::from(status),
                 });
                 next_index += 1;
             }

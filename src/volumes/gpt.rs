@@ -220,6 +220,7 @@ fn parse_header(dev: &dyn BlockDevice, header: &[u8], sector_size: u64) -> Resul
             type_id: type_guid,
             name,
             bootable: (le_u64(&entry[48..56]) & (1 << 2)) != 0, // legacy BIOS bootable
+            flags: le_u64(&entry[48..56]),
         });
     }
 

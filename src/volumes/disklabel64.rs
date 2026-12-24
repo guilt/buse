@@ -125,6 +125,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
             type_name: type_name(fstype).map(str::to_string),
             name: Some(char::from(b'a' + i as u8).to_string()),
             bootable: false,
+            flags: 0,
         });
     }
     Ok(Some(PartitionTable {

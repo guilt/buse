@@ -44,11 +44,17 @@ fn type_name(tag: u16) -> Option<&'static str> {
         9 => "alternates",
         10 => "cache",
         11 => "reserved",
-        12 => "reserved",
-        13 => "reserved",
-        14 => "reserved",
-        15 => "reserved",
-        16 => "reserved",
+        12 => "system",
+        14 => "vxvm public",
+        15 => "vxvm private",
+        24 => "BIOS boot",
+        0x0900 => "FreeBSD boot",
+        0x0901 => "FreeBSD swap",
+        0x0902 => "FreeBSD UFS",
+        0x0903 => "FreeBSD vinum",
+        0x0904 => "FreeBSD ZFS",
+        0x0905 => "FreeBSD nandfs",
+        0xffff => "unknown",
         _ => return None,
     })
 }
@@ -58,6 +64,7 @@ fn partition(
     start: u64,
     len: u64,
     tag: u16,
+    flags: u16,
     dev_size: u64,
 ) -> Result<Option<Partition>> {
     if len == 0 {
@@ -79,6 +86,7 @@ fn partition(
         type_name: type_name(tag).map(str::to_string),
         name: Some(format!("s{}", index - 1)),
         bootable: tag == 1,
+        flags: u64::from(flags),
     }))
 }
 
@@ -101,9 +109,13 @@ fn parse_vtoc8(dev_size: u64, label: &[u8; 512]) -> Result<Option<PartitionTable
         return Err(Error::invalid("Sun VTOC: invalid VTOC header"));
     };
 
-    let spc = u64::from(be_u16(&label[438..440])) * u64::from(be_u16(&label[440..442]));
+    let nhead = u64::from(be_u16(&label[436..438]));
+    let nsect = u64::from(be_u16(&label[438..440]));
+    let spc = nhead
+        .checked_mul(nsect)
+        .ok_or_else(|| Error::invalid("Sun VTOC: sectors per cylinder overflows"))?;
     if spc == 0 {
-        return Err(Error::invalid("Sun VTOC: zero sectors per cylinder"));
+        return Err(Error::invalid("Sun VTOC: zero heads or sectors per track"));
     }
     let volume = c_string(&label[132..140]);
     let mut partitions = Vec::new();
@@ -111,10 +123,13 @@ fn parse_vtoc8(dev_size: u64, label: &[u8; 512]) -> Result<Option<PartitionTable
         let base = 444 + i * 8;
         let start_cylinder = u64::from(be_u32(&label[base..base + 4]));
         let num_sectors = u64::from(be_u32(&label[base + 4..base + 8]));
-        let tag = if use_vtoc {
-            be_u16(&label[142 + i * 4..144 + i * 4])
+        let (tag, flags) = if use_vtoc {
+            (
+                be_u16(&label[142 + i * 4..144 + i * 4]),
+                be_u16(&label[144 + i * 4..146 + i * 4]),
+            )
         } else {
-            0
+            (0, 0)
         };
         let start = start_cylinder
             .checked_mul(spc)
@@ -123,7 +138,7 @@ fn parse_vtoc8(dev_size: u64, label: &[u8; 512]) -> Result<Option<PartitionTable
         let len = num_sectors
             .checked_mul(SECTOR_SIZE)
             .ok_or_else(|| Error::invalid("Sun VTOC: partition length overflows"))?;
-        if let Some(p) = partition(i + 1, start, len, tag, dev_size)? {
+        if let Some(p) = partition(i + 1, start, len, tag, flags, dev_size)? {
             partitions.push(p);
         }
     }
@@ -169,10 +184,13 @@ fn parse_vtoc16(dev_size: u64, label: &[u8; 512]) -> Result<Option<PartitionTabl
     let mut partitions = Vec::new();
     for i in 0..nparts {
         let base = 72 + i * 12;
-        let tag = if use_vtoc {
-            le_u16(&label[base..base + 2])
+        let (tag, flags) = if use_vtoc {
+            (
+                le_u16(&label[base..base + 2]),
+                le_u16(&label[base + 2..base + 4]),
+            )
         } else {
-            0
+            (0, 0)
         };
         let start_sector = u64::from(le_u32(&label[base + 4..base + 8]));
         let num_sectors = u64::from(le_u32(&label[base + 8..base + 12]));
@@ -182,7 +200,7 @@ fn parse_vtoc16(dev_size: u64, label: &[u8; 512]) -> Result<Option<PartitionTabl
         let len = num_sectors
             .checked_mul(sector_size)
             .ok_or_else(|| Error::invalid("Sun VTOC: partition length overflows"))?;
-        if let Some(p) = partition(i + 1, start, len, tag, dev_size)? {
+        if let Some(p) = partition(i + 1, start, len, tag, flags, dev_size)? {
             partitions.push(p);
         }
     }

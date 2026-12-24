@@ -528,14 +528,19 @@ fn write_vtoc(dev: &dyn BlockDevice) {
         put_u16_endian(&mut label, 142 + i * 4, *tag, true);
     }
     put_u32_endian(&mut label, 188, 0x600D_DEEE, true);
-    put_u16_endian(&mut label, 438, 8, true);
-    put_u16_endian(&mut label, 440, 32, true);
+    put_u16_endian(&mut label, 422, 10, true); // physical cylinders
+    put_u16_endian(&mut label, 432, 8, true); // data cylinders
+    put_u16_endian(&mut label, 434, 2, true); // alternate cylinders
+    put_u16_endian(&mut label, 436, 8, true); // heads
+    put_u16_endian(&mut label, 438, 32, true); // sectors per track
     let parts = [(1u32, 128u32), (2, 256), (0, 2048)];
     for (i, (cyl, sectors)) in parts.iter().enumerate() {
         let base = 444 + i * 8;
         put_u32_endian(&mut label, base, *cyl, true);
         put_u32_endian(&mut label, base + 4, *sectors, true);
     }
+    put_u16_endian(&mut label, 144, 0x10, true); // s0: read-only
+    put_u16_endian(&mut label, 148, 0x01, true); // s1: unmountable
     put_u16_endian(&mut label, 508, 0xDABE, true);
     let mut csum = 0u16;
     for chunk in label[0..510].as_chunks::<2>().0 {
@@ -560,8 +565,10 @@ fn vtoc_parse_and_slicing() {
     assert_eq!(p1.len, 128 * 512);
     assert_eq!(p1.type_id, "0x0002");
     assert_eq!(p1.type_name.as_deref(), Some("root"));
+    assert_eq!(p1.flags, 0x10);
     let p2 = table.find(2).unwrap();
     assert_eq!(p2.type_name.as_deref(), Some("swap"));
+    assert_eq!(p2.flags, 0x01);
     let p3 = table.find(3).unwrap();
     assert_eq!(p3.start, 0);
     assert_eq!(p3.len, 1024 * 1024);
@@ -579,6 +586,58 @@ fn vtoc_parse_and_slicing() {
     let mut label = [0u8; 512];
     dev.read_at(0, &mut label).unwrap();
     label[510] ^= 0xFF;
+    dev.write_at(0, &label).unwrap();
+    assert!(volumes::parse_vtoc(&*dev).is_err());
+}
+
+#[test]
+fn vtoc_extended_tags_and_geometry() {
+    let dev = mem(1024 * 1024);
+    write_vtoc(&*dev);
+    let mut label = [0u8; 512];
+    dev.read_at(0, &mut label).unwrap();
+    for (i, tag) in [0x0cu16, 0x0e, 0x0f, 0x18, 0x0904].iter().enumerate() {
+        put_u16_endian(&mut label, 142 + i * 4, *tag, true);
+    }
+    put_u16_endian(&mut label, 140, 5, true);
+    for i in 3..5u32 {
+        let base = 444 + i as usize * 8;
+        put_u32_endian(&mut label, base, 0, true);
+        put_u32_endian(&mut label, base + 4, 64, true);
+    }
+    let mut csum = 0u16;
+    for chunk in label[0..510].as_chunks::<2>().0 {
+        csum ^= be_bytes(*chunk);
+    }
+    fn be_bytes(chunk: [u8; 2]) -> u16 {
+        u16::from_be_bytes(chunk)
+    }
+    put_u16_endian(&mut label, 510, csum, true);
+    dev.write_at(0, &label).unwrap();
+    let table = volumes::parse_vtoc(&*dev).unwrap().unwrap();
+    let names: Vec<_> = table
+        .partitions
+        .iter()
+        .map(|p| p.type_name.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            Some("system"),
+            Some("vxvm public"),
+            Some("vxvm private"),
+            Some("BIOS boot"),
+            Some("FreeBSD ZFS"),
+        ]
+    );
+
+    // The correct geometry fields are heads (436) and sectors/track (438).
+    put_u16_endian(&mut label, 436, 0, true);
+    let mut csum = 0u16;
+    for chunk in label[0..510].as_chunks::<2>().0 {
+        csum ^= u16::from_be_bytes(*chunk);
+    }
+    put_u16_endian(&mut label, 510, csum, true);
     dev.write_at(0, &label).unwrap();
     assert!(volumes::parse_vtoc(&*dev).is_err());
 }
@@ -632,6 +691,7 @@ fn vtoc16_x86_parse_and_slicing() {
     assert_eq!(p2.start, 144 * 512);
     assert_eq!(p2.len, 64 * 512);
     assert_eq!(p2.type_name.as_deref(), Some("swap"));
+    assert_eq!(p2.flags, 1);
     let p3 = table.find(3).unwrap();
     assert_eq!(p3.start, 0);
     assert_eq!(p3.len, 1024 * 1024);

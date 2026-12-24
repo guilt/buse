@@ -243,7 +243,8 @@ buse parts <backend>
 ```
 
 Probes GPT, MBR, APM, BSD disklabel/disklabel64, or Sun VTOC and prints the
-scheme, sector size, partition index, type, name, start offset, and size.
+scheme, sector size, partition index, type, name, start offset, size, and
+scheme-specific raw flags (when nonzero).
 
 ### `ciphers`
 
@@ -406,10 +407,17 @@ format drivers (creating other container formats is out of scope; use
 - **DragonFly BSD disklabel64:** 64-bit byte-offset labels with CRC32
   validation, sector-size-agnostic `d_magic` at offset 512, and 1-based slots
   `a`..`p`.
-- **Sun VTOC:** Sun disk label with embedded VTOC, XOR checksum and common
-  slice tags, in both the SPARC VTOC_8 layout (sector 0, 8 slices, cylinder
-  offsets) and the x86/illumos VTOC_16 layout (sector 1, little-endian, 16
-  slices, sector offsets).
+- **Sun VTOC:** Sun disk label with embedded VTOC, XOR checksum and
+  sanity/version checks, in both the SPARC VTOC_8 layout (sector 0, 8 slices,
+  cylinder offsets using the `dkl_nhead`/`dkl_nsect` geometry, 16-bit
+  big-endian tags and permission flags) and the x86/illumos VTOC_16 layout
+  (sector 1, little-endian, 16 slices, sector offsets, 32-bit sector size and
+  tags/flags). Tag names cover the illumos `V_*` set including system,
+  VxVM public/private, BIOS boot and FreeBSD tags; partition permission flags
+  (`V_UNMNT` 0x01, `V_RONLY` 0x10) are exposed as raw partition flags and
+  shown by `buse parts` when nonzero. `v_bootinfo` and timestamps are ignored
+  (as in illumos `read_vtoc`); illumos `extvtoc` is a 64-bit in-memory API
+  view of the same on-disk label, not a separate disk format.
 - **LVM2:** physical volume label, PV header, metadata area (MDA), linear,
   striped, mirrored, RAID1/5/6 and thin/snapshot logical volumes
   (`stripe_count >= 1`, `stripe_size` chunk rotation across PVs, mirror images
@@ -418,8 +426,8 @@ format drivers (creating other container formats is out of scope; use
   dm-thin metadata is not implemented; select a thin LV, not the thin pool
   itself.
 
-Not implemented: Sun extended VTOC features, LVM thin metadata writes. LVM
-RAID5/RAID6 use the default LVM layouts (left-symmetric /
+Not implemented: LVM thin metadata writes/allocation and opening a thin-pool
+LV directly. LVM RAID5/RAID6 use the default LVM layouts (left-symmetric /
 rotating-zero-restart).
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and

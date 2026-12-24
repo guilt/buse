@@ -110,6 +110,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
         }
         let name = c_string(&entry[16..48]);
         let part_type = c_string(&entry[48..80]).unwrap_or_else(|| "Apple_Unknown".to_string());
+        let flags = u64::from(be_u32(&entry[88..92]));
         partitions.push(Partition {
             index: i,
             start,
@@ -118,6 +119,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
             type_id: part_type,
             name,
             bootable: false,
+            flags,
         });
     }
 

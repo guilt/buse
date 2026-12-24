@@ -85,6 +85,9 @@ pub struct Partition {
     /// Partition label/name when present.
     pub name: Option<String>,
     pub bootable: bool,
+    /// Scheme-specific raw flags/attributes (GPT attributes, MBR status byte,
+    /// APM status, Sun VTOC permission flags).
+    pub flags: u64,
 }
 
 /// Parsed partition table metadata.

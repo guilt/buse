@@ -7,6 +7,13 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Sun VTOC completeness: fix SPARC VTOC_8 sectors-per-cylinder to multiply
+  `dkl_nhead` (offset 436) by `dkl_nsect` (offset 438) instead of reading
+  `dkl_obs3`; parse and expose permission flags (`V_UNMNT`, `V_RONLY`) and
+  all illumos `V_*` extended tag names (system, VxVM public/private, BIOS
+  boot, FreeBSD tags, unknown); report raw partition flags in `buse parts`.
+  Corrected the SPARC canary fixture geometry/checksum and added flag/tag and
+  geometry negative tests.
 - Optional NBD TLS (`tls` feature): fixed-newstyle NBD servers can require
   `NBD_OPT_STARTTLS` and present a PEM certificate chain/key (`buse nbd
   --tls-cert --tls-key`, `NbdServer::with_tls`), rejecting plaintext export

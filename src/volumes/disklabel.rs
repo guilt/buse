@@ -143,6 +143,7 @@ pub(super) fn parse(dev: &dyn BlockDevice) -> Result<Option<PartitionTable>> {
                 type_name: type_name(fstype).map(str::to_string),
                 name: Some(letter),
                 bootable: false,
+                flags: 0,
             });
         }
         return Ok(Some(PartitionTable {

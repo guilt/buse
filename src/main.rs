@@ -445,8 +445,13 @@ fn cmd_parts(args: &[String]) -> buse::Result<()> {
         let type_label = p.type_name.as_deref().unwrap_or("-");
         let name_label = p.name.as_deref().unwrap_or("-");
         let boot = if p.bootable { " [boot]" } else { "" };
+        let flags = if p.flags != 0 {
+            format!(" flags=0x{:x}", p.flags)
+        } else {
+            String::new()
+        };
         println!(
-            "{}: type={} ({}) name={} start={} size={} ({}){}",
+            "{}: type={} ({}) name={} start={} size={} ({}){}{}",
             p.index,
             p.type_id,
             type_label,
@@ -454,7 +459,8 @@ fn cmd_parts(args: &[String]) -> buse::Result<()> {
             p.start,
             p.len,
             human_size(p.len),
-            boot
+            boot,
+            flags
         );
     }
     Ok(())

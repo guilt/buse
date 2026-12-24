@@ -98,7 +98,7 @@ flowchart TB
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
 | `buse list` | List attached volumes using OS tooling. |
-| `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions. |
+| `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
 | `buse ciphers` | List encryption ciphers, key sizes, modes, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
 

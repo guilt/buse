@@ -242,6 +242,7 @@ fn canary_openindiana_native_vtoc() {
     assert_eq!(s1.len, 16384 * 512);
     assert_eq!(s1.type_id, "0x0003");
     assert_eq!(s1.type_name.as_deref(), Some("swap"));
+    assert_eq!(s1.flags, 1);
     let s2 = table.find(3).unwrap();
     assert_eq!(s2.name.as_deref(), Some("s2"));
     assert_eq!(s2.start, 0);
@@ -655,7 +656,7 @@ fn cli_parts_canaries() {
             [
                 "scheme: vtoc",
                 "name=s0 start=1048576",
-                "name=s1 start=17825792",
+                "2: type=0x0003 (swap) name=s1 start=17825792 size=8388608 (8.00 MiB) flags=0x1",
             ],
         ),
     ] {
