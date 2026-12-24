@@ -142,7 +142,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     (default CHUNK 64K, default SECTOR 4K; max nesting depth 32;
      quote paths containing commas, parentheses or spaces)
 
-KEY SPECS (for enc@.../aead@.../luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
+KEY SPECS (for enc@.../aead@.../vault/luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
     hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
     file:<path>   utf8:<text> | text:<text>
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img);

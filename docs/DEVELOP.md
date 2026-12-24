@@ -110,7 +110,7 @@ flowchart TB
 | `src/ciphers.rs` | cipher registry metadata + RustCrypto XTS/stream builders behind `crypto` |
 | `src/error.rs` | `Error` / `Result` types |
 | `src/vhd.rs` | fixed VHD footer writer/parser |
-| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow/mirror quorum writes, multipath, cache, shared sector wrapper, `enc`, `aead` and `split` `BlockDevice` transforms |
+| `src/drivers/` | RAID-0/1/4/5/RAID-Z, escrow/mirror quorum writes, multipath, cache, shared sector wrapper, `enc`, `aead`, `split` and `vault` `BlockDevice` transforms |
 | `src/aead.rs` | AEAD cipher registry (`aes-256-gcm`, `chacha20-poly1305`), record constants and `AeadCipher` builders behind `crypto` |
 | `src/gf256.rs` | shared GF(2^8) arithmetic (RAID-6 parity and `split` Shamir interpolation) |
 | `src/crc32c.rs` | shared CRC32C update/checksum (VHDX logs, md journals, LVM thin metadata, split share records) |
