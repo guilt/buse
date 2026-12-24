@@ -528,13 +528,17 @@ Notes:
 - `buse info` opens read-only. `nbd`/`attach` open writable by default; writes
   re-encrypt through the volume layer. Some formats fall back to read-only when
   their metadata/state does not permit safe writes.
-- LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC, AES-CMAC,
-  AES-GCM, AES-CCM or ChaCha20-Poly1305   AES-GCM tags on read and regenerate tags on write; corrupt tags fail with an
-  authentication error. LUKS2 cipher agility includes XTS and CBC modes for
-  Serpent, Twofish, Camellia, ARIA, SM4, Kuznyechik and Cast6. LUKS2 metadata with backup segments from an initialized
-  online re-encryption (`online-reencrypt*` requirements) is accepted for the
-  active segment; in-progress hotzone/multi-key segments are rejected until
-  re-encryption completes or the format is resumed with cryptsetup.
+- LUKS2 authenticated segments (`dm-integrity`) verify per-sector HMAC,
+  AES-CMAC, AES-GCM, AES-CCM or ChaCha20-Poly1305 tags on read and regenerate
+  tags on write; corrupt tags fail with an authentication error. LUKS2 cipher
+  agility includes XTS and CBC modes for Serpent, Twofish, Camellia, ARIA,
+  SM4, Kuznyechik and Cast6. LUKS2 metadata from an online re-encryption
+  (`online-reencrypt*` requirements) accepts backup segments; active
+  in-progress hotzone/multi-key segments are concatenated with each segment's
+  own key, cipher, IV tweak and sector size. One passphrase must unlock the
+  keyslots for every active segment (for example `--keep-key` re-encryption or
+  keyslots sharing a passphrase); otherwise opening reports which additional
+  segment key is needed.
 - `corestorage` is accepted as an alias for `filevault`; `truecrypt` is an
   alias for `veracrypt`.
 - FileVault 2 is supported through its CoreStorage outer container (the HFS+

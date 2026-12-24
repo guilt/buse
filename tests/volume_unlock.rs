@@ -251,6 +251,85 @@ fn luks2_reencryption_init_metadata() {
 }
 
 #[test]
+fn luks2_reencryption_active_hotzone_segments() {
+    let pat = integrity_pattern();
+    let size = 2 * 1024 * 1024u64;
+    let name = "luks2-reencrypt-active.img";
+    let spec = fixture_spec("luks", "utf8:luks-TEST", name);
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), size);
+    let mut start = vec![0u8; pat.len()];
+    ro.read_at(0, &mut start).unwrap();
+    assert_eq!(start, pat);
+    let mut end = vec![0u8; pat.len()];
+    ro.read_at(size - 65536, &mut end).unwrap();
+    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+    assert_eq!(end, inverted);
+    // The new passphrase keyslot is still unbound from active segments.
+    assert!(
+        BackendSpec::parse(&fixture_spec("luks", "utf8:new-TEST", name))
+            .unwrap()
+            .open(true)
+            .is_err()
+    );
+
+    // A write crossing the boundary between the in-reencryption segment and
+    // the old-cipher segment persists in both physical segments.
+    let member = fixture(name);
+    let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+    let boundary = size / 2;
+    let patch = pattern(0x6a11, 300);
+    rw.write_at(boundary - 150, &patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(boundary - 150, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(boundary - 150, &mut again).unwrap();
+    assert_eq!(again, patch);
+}
+
+#[test]
+fn luks2_reencryption_multikey_active_segments() {
+    let pat = integrity_pattern();
+    let size = 2 * 1024 * 1024u64;
+    let name = "luks2-reencrypt-multikey.img";
+    let spec = fixture_spec("luks", "utf8:luks-TEST", name);
+    let parsed = BackendSpec::parse(&spec).unwrap();
+    let ro = parsed.open(true).unwrap();
+    assert_eq!(ro.size(), size);
+    let mut start = vec![0u8; pat.len()];
+    ro.read_at(0, &mut start).unwrap();
+    assert_eq!(start, pat);
+    let mut end = vec![0u8; pat.len()];
+    ro.read_at(size - 65536, &mut end).unwrap();
+    let inverted: Vec<u8> = pat.iter().map(|b| b ^ 0xff).collect();
+    assert_eq!(end, inverted);
+    assert!(
+        BackendSpec::parse(&fixture_spec("luks", "utf8:wrong", name))
+            .unwrap()
+            .open(true)
+            .is_err()
+    );
+
+    // The two active segments use different volume keys and ciphers; a write
+    // crossing the segment boundary updates both.
+    let member = fixture(name);
+    let rw = buse::volumes::open_luks(member.clone(), b"luks-TEST", false).unwrap();
+    let boundary = size / 2;
+    let patch = pattern(0x6b22, 300);
+    rw.write_at(boundary - 150, &patch).unwrap();
+    let mut got = vec![0u8; patch.len()];
+    rw.read_at(boundary - 150, &mut got).unwrap();
+    assert_eq!(got, patch);
+    let reopened = buse::volumes::open_luks(member, b"luks-TEST", true).unwrap();
+    let mut again = vec![0u8; patch.len()];
+    reopened.read_at(boundary - 150, &mut again).unwrap();
+    assert_eq!(again, patch);
+}
+
+#[test]
 fn bitlocker_unlock_read_write_and_wrong_key() {
     let spec = fixture_spec("bitlocker", "utf8:atlas-test", "bitlocker.img");
     let parsed = BackendSpec::parse(&spec).unwrap();

@@ -1787,6 +1787,132 @@ fn out_of_bounds(offset: u64, len: usize, size: u64) -> Error {
     }
 }
 
+/// Several decrypted LUKS2 segments presented as one contiguous virtual
+/// payload. LUKS2 online re-encryption uses multiple active segments (for
+/// example processed/new-cipher, in-reencryption and old-cipher ranges).
+pub struct Concatenated {
+    pieces: Vec<Decrypted>,
+    starts: Vec<u64>,
+    total: u64,
+    sector_size: u32,
+}
+
+impl Concatenated {
+    /// Concatenate `pieces` in virtual order. At least one piece is required.
+    pub fn new(pieces: Vec<Decrypted>) -> Result<Self> {
+        if pieces.is_empty() {
+            return Err(Error::unsupported("no decrypted LUKS2 segments"));
+        }
+        let sector_size = pieces
+            .iter()
+            .map(|piece| piece.sector_size)
+            .min()
+            .unwrap_or(512);
+        let mut starts = Vec::with_capacity(pieces.len());
+        let mut total = 0u64;
+        for piece in &pieces {
+            starts.push(total);
+            total = total
+                .checked_add(piece.len())
+                .ok_or_else(|| Error::unsupported("LUKS2 payload size overflows"))?;
+        }
+        Ok(Self {
+            pieces,
+            starts,
+            total,
+            sector_size,
+        })
+    }
+
+    fn piece_for(&self, offset: u64) -> Result<(usize, u64)> {
+        let index = match self.starts.binary_search(&offset) {
+            Ok(index) => index,
+            Err(0) => return Err(out_of_bounds(offset, 0, self.total)),
+            Err(index) => index - 1,
+        };
+        let start = *self
+            .starts
+            .get(index)
+            .ok_or_else(|| out_of_bounds(offset, 0, self.total))?;
+        Ok((index, offset - start))
+    }
+}
+
+impl BlockSource for Concatenated {
+    fn len(&self) -> u64 {
+        self.total
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.total)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut pos = offset;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let (index, local) = self.piece_for(pos)?;
+            let piece = self
+                .pieces
+                .get(index)
+                .ok_or_else(|| out_of_bounds(offset, buf.len(), self.total))?;
+            let remaining = usize::try_from(piece.len().saturating_sub(local))
+                .map_err(|_| out_of_bounds(offset, buf.len(), self.total))?;
+            let take = remaining.min(buf.len() - done);
+            if take == 0 {
+                return Err(out_of_bounds(offset, buf.len(), self.total));
+            }
+            piece.read_at(local, &mut buf[done..done + take])?;
+            pos = pos
+                .checked_add(take as u64)
+                .ok_or_else(|| out_of_bounds(offset, buf.len(), self.total))?;
+            done += take;
+        }
+        Ok(())
+    }
+}
+
+impl BlockTarget for Concatenated {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.total)?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut pos = offset;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let (index, local) = self.piece_for(pos)?;
+            let piece = self
+                .pieces
+                .get(index)
+                .ok_or_else(|| out_of_bounds(offset, buf.len(), self.total))?;
+            let remaining = usize::try_from(piece.len().saturating_sub(local))
+                .map_err(|_| out_of_bounds(offset, buf.len(), self.total))?;
+            let take = remaining.min(buf.len() - done);
+            if take == 0 {
+                return Err(out_of_bounds(offset, buf.len(), self.total));
+            }
+            piece.write_at(local, &buf[done..done + take])?;
+            pos = pos
+                .checked_add(take as u64)
+                .ok_or_else(|| out_of_bounds(offset, buf.len(), self.total))?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<()> {
+        if let Some(piece) = self.pieces.first() {
+            piece.flush()?;
+        }
+        Ok(())
+    }
+}
+
 impl BlockSource for Decrypted {
     fn len(&self) -> u64 {
         self.len

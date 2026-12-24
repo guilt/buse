@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::integrity::IntegrityLayout;
 use super::kdf::{self, Hash, ct_eq};
-use super::source::{Decrypted, IntegrityAuth, PayloadCipher, SectorCipher};
+use super::source::{Concatenated, Decrypted, IntegrityAuth, PayloadCipher, SectorCipher};
 use super::{bad_field, clip, corrupt, out_of_range};
 use atlas_fs_core::error::{CorruptKind, Error, Result};
 use atlas_fs_core::fs::{ContainerVolume, FileSystem, LockedVolume, VolumeState};
@@ -222,7 +222,11 @@ impl Luks {
     pub fn cipher(&self) -> &str {
         match &self.header {
             Header::V1(h) => &h.cipher,
-            Header::V2(h) => &h.segment.cipher,
+            Header::V2(h) => h
+                .segments
+                .first()
+                .map(|segment| segment.cipher.as_str())
+                .unwrap_or(""),
         }
     }
 
@@ -235,18 +239,22 @@ impl Luks {
             pbkdf2_left: self.limits.pbkdf2_total,
             argon2_left: self.limits.argon2_total,
         };
-        let decrypted = match &self.header {
-            Header::V1(h) => self.unlock_v1(h, &password, &mut budget)?,
+        let mut pieces = match &self.header {
+            Header::V1(h) => vec![self.unlock_v1(h, &password, &mut budget)?],
             Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
         };
-        Ok(Arc::new(decrypted))
+        if pieces.len() == 1 {
+            Ok(Arc::new(pieces.pop().expect("checked length")))
+        } else {
+            Ok(Arc::new(Concatenated::new(pieces)?))
+        }
     }
 
     /// Byte offset of the encrypted payload in the source.
     pub fn payload_offset(&self) -> u64 {
         match &self.header {
             Header::V1(h) => h.payload_start,
-            Header::V2(h) => h.segment.offset,
+            Header::V2(h) => h.segments.first().map(|segment| segment.offset).unwrap_or(0),
         }
     }
 
@@ -257,16 +265,21 @@ impl Luks {
     /// refused. A volume this reader cannot open at all (integrity,
     /// re-encryption, another cipher) already failed at the open.
     pub fn write_refusal(&self) -> Option<String> {
-        let (start, metadata_end) = match &self.header {
-            Header::V1(h) => (h.payload_start, h.metadata_end),
-            Header::V2(h) => (h.segment.offset, h.metadata_end),
+        let (starts, metadata_end): (Vec<u64>, u64) = match &self.header {
+            Header::V1(h) => (vec![h.payload_start], h.metadata_end),
+            Header::V2(h) => (
+                h.segments.iter().map(|segment| segment.offset).collect(),
+                h.metadata_end,
+            ),
         };
-        (start < metadata_end).then(|| {
-            format!(
-                "the encrypted data starts at byte {start}, inside the LUKS header and key slots \
-                 (they end at byte {metadata_end}); writing could destroy the volume's keys"
-            )
-        })
+        let start = starts
+            .into_iter()
+            .filter(|start| *start < metadata_end)
+            .min()?;
+        Some(format!(
+            "the encrypted data starts at byte {start}, inside the LUKS header and key slots \
+             (they end at byte {metadata_end}); writing could destroy the volume's keys"
+        ))
     }
 
     /// The decrypted payload as a target that encrypts what is written to
@@ -292,11 +305,19 @@ impl Luks {
             pbkdf2_left: self.limits.pbkdf2_total,
             argon2_left: self.limits.argon2_total,
         };
-        let decrypted = match &self.header {
-            Header::V1(h) => self.unlock_v1(h, &password, &mut budget)?,
+        let pieces = match &self.header {
+            Header::V1(h) => vec![self.unlock_v1(h, &password, &mut budget)?],
             Header::V2(h) => self.unlock_v2(h, &password, &mut budget)?,
         };
-        Ok(Arc::new(decrypted.with_target(Arc::clone(target))?))
+        let mut writable = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            writable.push(piece.with_target(Arc::clone(target))?);
+        }
+        if writable.len() == 1 {
+            Ok(Arc::new(writable.pop().expect("checked length")))
+        } else {
+            Ok(Arc::new(Concatenated::new(writable)?))
+        }
     }
 
     fn unlock_v1(&self, h: &V1, password: &[u8], budget: &mut Budget) -> Result<Decrypted> {
@@ -354,27 +375,68 @@ impl Luks {
         Ok(ct_eq(&check, &h.mk_digest).then_some(master))
     }
 
-    fn unlock_v2(&self, h: &V2, password: &[u8], budget: &mut Budget) -> Result<Decrypted> {
+    fn unlock_v2(&self, h: &V2, password: &[u8], budget: &mut Budget) -> Result<Vec<Decrypted>> {
         let mut outcome = Outcome::default();
+        let mut digest_keys: Vec<Option<Zeroizing<Vec<u8>>>> = vec![None; h.digests.len()];
+        let mut opened_any = false;
+        let covered = |keys: &[Option<Zeroizing<Vec<u8>>>]| -> bool {
+            h.segments.iter().all(|seg| {
+                h.digests.iter().enumerate().any(|(index, digest)| {
+                    keys[index].is_some()
+                        && digest.segments.iter().any(|id| id == &seg.id)
+                })
+            })
+        };
         for slot in &h.slots {
+            if covered(&digest_keys) {
+                break;
+            }
             let attempt = self.try_v2_slot(h, slot, password, budget);
             if let Some(key) = outcome.record(attempt)? {
-                let seg = &h.segment;
-                let auth = seg.integrity.as_ref().map(|i| i.auth);
-                let cipher = PayloadCipher::parse(&seg.cipher, auth, &key)?;
-                return Decrypted::new_with_payload(
-                    Arc::clone(&self.source),
-                    cipher,
-                    seg.integrity.as_ref().map(|i| i.layout.clone()),
-                    seg.offset,
-                    seg.len,
-                    seg.sector_size,
-                    seg.iv_tweak,
-                    seg.iv_step,
-                );
+                opened_any = true;
+                if let Some(slot_key) = digest_keys.get_mut(slot.digest) {
+                    *slot_key = Some(key);
+                }
             }
         }
-        Err(outcome.finish())
+        if !opened_any {
+            return Err(outcome.finish());
+        }
+        let fallback = (h.segments.len() == 1)
+            .then(|| digest_keys.iter().find_map(Option::as_ref))
+            .flatten();
+        let mut pieces = Vec::with_capacity(h.segments.len());
+        for seg in &h.segments {
+            let key = h
+                .digests
+                .iter()
+                .enumerate()
+                .find_map(|(index, digest)| {
+                    (digest.segments.iter().any(|id| id == &seg.id))
+                        .then(|| digest_keys[index].as_ref())
+                        .flatten()
+                })
+                .or(fallback);
+            let Some(key) = key else {
+                return Err(Error::unsupported(format!(
+                    "LUKS2 re-encryption segment {} needs a keyslot unlocked by a different password",
+                    clip(&seg.id)
+                )));
+            };
+            let auth = seg.integrity.as_ref().map(|i| i.auth);
+            let cipher = PayloadCipher::parse(&seg.cipher, auth, key)?;
+            pieces.push(Decrypted::new_with_payload(
+                Arc::clone(&self.source),
+                cipher,
+                seg.integrity.as_ref().map(|i| i.layout.clone()),
+                seg.offset,
+                seg.len,
+                seg.sector_size,
+                seg.iv_tweak,
+                seg.iv_step,
+            )?);
+        }
+        Ok(pieces)
     }
 
     fn try_v2_slot(
@@ -587,7 +649,7 @@ struct V2 {
     /// Usable keyslots, high priority first.
     slots: Vec<V2Slot>,
     digests: Vec<V2Digest>,
-    segment: V2Segment,
+    segments: Vec<V2Segment>,
     /// Where the two header copies and every keyslot area (of any type)
     /// end, as the JSON states them.
     metadata_end: u64,
@@ -634,6 +696,7 @@ struct V2Integrity {
 }
 
 struct V2Segment {
+    id: String,
     offset: u64,
     len: u64,
     sector_size: u32,
@@ -1105,14 +1168,13 @@ fn parse_v2(json: &[u8], source: &dyn BlockSource) -> Result<V2> {
         }
     }
     let segments = parse_segments(&root, source)?;
-    if segments.len() != 1 {
-        return Err(Error::unsupported(
-            "LUKS2 volume with multiple active data segments (re-encryption in progress)",
+    if segments.is_empty() {
+        return Err(corrupt(
+            JSON_STRUCTURE,
+            CorruptKind::Other("no active data segment"),
         ));
     }
-    let segment = segments.into_iter().next().expect("checked length");
-    let active_id = parse_active_segment_id(&root)?;
-    let active_id = active_id.expect("one active segment");
+    let active_ids = parse_active_segment_ids(&root)?;
 
     let mut digests = Vec::new();
     let mut digest_slots: Vec<Vec<String>> = Vec::new();
@@ -1187,7 +1249,7 @@ fn parse_v2(json: &[u8], source: &dyn BlockSource) -> Result<V2> {
         // unbound from the active data segment.
         if !digest_segments[digest]
             .iter()
-            .any(|s| s == &active_id)
+            .any(|s| active_ids.iter().any(|active| active == s))
         {
             continue;
         }
@@ -1268,21 +1330,27 @@ fn parse_v2(json: &[u8], source: &dyn BlockSource) -> Result<V2> {
     }
     slots.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     let slots: Vec<V2Slot> = slots.into_iter().map(|(_, s)| s).collect();
-    // The segment's cipher must take a key of the size the keyslots make.
-    let auth = segment.integrity.as_ref().map(|i| i.auth);
+    // Each keyslot's digest binds it to specific active segments; its cipher
+    // must take a key of the size that keyslot makes.
     for slot in &slots {
-        PayloadCipher::parse(&segment.cipher, auth, &vec![0u8; slot.key_size])?;
+        let bound = &digest_segments[slot.digest];
+        for segment in &segments {
+            if bound.iter().any(|id| id == &segment.id) {
+                let auth = segment.integrity.as_ref().map(|i| i.auth);
+                PayloadCipher::parse(&segment.cipher, auth, &vec![0u8; slot.key_size])?;
+            }
+        }
     }
     Ok(V2 {
         slots,
         digests,
-        segment,
+        segments,
         metadata_end: v2_metadata_end(&root)?,
     })
 }
 
-/// The numeric id of the sole active (non-backup) data segment.
-fn parse_active_segment_id(root: &Value) -> Result<Option<String>> {
+/// The numeric ids of the active (non-backup) data segments, in order.
+fn parse_active_segment_ids(root: &Value) -> Result<Vec<String>> {
     let segments = field(root, "segments")?
         .as_object()
         .ok_or_else(|| bad_field(JSON_STRUCTURE, "segments", 0))?;
@@ -1297,7 +1365,7 @@ fn parse_active_segment_id(root: &Value) -> Result<Option<String>> {
         ids.push(id.clone());
     }
     ids.sort_by_key(|id| (id.parse::<u64>().unwrap_or(u64::MAX), id.len()));
-    Ok(ids.into_iter().next())
+    Ok(ids)
 }
 
 fn segment_flags(seg: &Value) -> Result<Vec<String>> {
@@ -1344,7 +1412,7 @@ fn parse_segments(root: &Value, source: &dyn BlockSource) -> Result<Vec<V2Segmen
         return Err(bad_field(JSON_STRUCTURE, "segments", 0));
     }
     let mut out = Vec::new();
-    for (_, seg) in members(root, "segments")? {
+    for (segment_id, seg) in members(root, "segments")? {
         let flags = segment_flags(seg)?;
         if flags.iter().any(|f| f.starts_with("backup-")) {
             continue;
@@ -1355,11 +1423,6 @@ fn parse_segments(root: &Value, source: &dyn BlockSource) -> Result<Vec<V2Segmen
                 "LUKS2 segment type {}",
                 clip(kind)
             )));
-        }
-        if flags.iter().any(|f| f == "in-reencryption") {
-            return Err(Error::unsupported(
-                "LUKS2 volume is actively being re-encrypted",
-            ));
         }
         let offset = num(seg, "offset")?;
         let sector_size = u32::try_from(num(seg, "sector_size")?)
@@ -1454,6 +1517,7 @@ fn parse_segments(root: &Value, source: &dyn BlockSource) -> Result<Vec<V2Segmen
             return Err(bad_field(JSON_STRUCTURE, "segment size", 0));
         }
         out.push(V2Segment {
+            id: segment_id.to_owned(),
             offset,
             len,
             sector_size,

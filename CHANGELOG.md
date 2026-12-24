@@ -7,6 +7,13 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- LUKS2 active online-re-encryption: initialized and in-progress metadata with
+  `in-reencryption` hotzone/multi-key segments is opened by concatenating the
+  active segments in id order with each segment's own keyslot key, cipher,
+  IV tweak and sector size. Segment-spanning reads/writes work, and a
+  passphrase must unlock keyslots for all active segments. Native
+  `luks2-reencrypt-active.img` and `luks2-reencrypt-multikey.img` fixtures
+  included.
 - VeraCrypt partially encrypted hidden volumes: the encrypted prefix is
   transformed and the raw plaintext tail is read/written; native
   `veracrypt-hidden-partial.img` fixture included.
