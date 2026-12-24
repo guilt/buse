@@ -76,7 +76,9 @@ All notable changes to `buse` are documented here. The format follows
   initiator; Linux live attach uses the `ublk` CLI plus buse's NBD server;
   Windows uses the public `buse iscsi --quiet` helper plus built-in
   `MSiSCSI`. `libublksrv` direct linkage is not a feature gap—it would only
-  replace the external `ublk` tool and NBD hop.
+  replace the external `ublk` tool and NBD hop. Creating container formats
+  beyond raw/fixed VHD is explicitly out of scope (use `qemu-img` or rewrite
+  an existing backend).
 
 ## [0.10.0] - 2026-12-23
 

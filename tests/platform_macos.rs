@@ -13,8 +13,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
+/// DiskImages attach/detach is a global system operation; serialize tests so
+/// parallel tests do not race device readiness or disk-number reuse.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn buse_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_buse"))
@@ -110,12 +114,32 @@ fn pattern(seed: u64, len: usize) -> Vec<u8> {
     out
 }
 
+fn open_raw_wait(path: &str, writable: bool) -> File {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let opened = if writable {
+            OpenOptions::new().read(true).write(true).open(path)
+        } else {
+            File::open(path)
+        };
+        match opened {
+            Ok(file) => return file,
+            Err(e)
+                if std::time::Instant::now() < deadline
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("open {path}: {e}"),
+        }
+    }
+}
+
 fn write_raw(path: &str, offset: u64, data: &[u8]) {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap_or_else(|e| panic!("open {path} for write: {e}"));
+    let mut f = open_raw_wait(path, true);
     f.seek(SeekFrom::Start(offset)).unwrap();
     f.write_all(data).unwrap();
     // fsync is not supported on the raw character device (ENOTTY); writes to
@@ -123,7 +147,7 @@ fn write_raw(path: &str, offset: u64, data: &[u8]) {
 }
 
 fn read_raw(path: &str, offset: u64, len: usize) -> Vec<u8> {
-    let mut f = File::open(path).unwrap_or_else(|e| panic!("open {path} for read: {e}"));
+    let mut f = open_raw_wait(path, false);
     f.seek(SeekFrom::Start(offset)).unwrap();
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).unwrap();
@@ -151,6 +175,7 @@ fn wait_until_gone(dev: &str) {
 
 #[test]
 fn macos_attach_write_read_detach_roundtrip() {
+    let _serial = SERIAL.lock().unwrap();
     let dir = TempDir::new("rw");
     let image = dir.0.join("disk.raw");
     let image_s = image.to_str().unwrap();
@@ -205,6 +230,7 @@ fn macos_attach_write_read_detach_roundtrip() {
 
 #[test]
 fn macos_read_only_attach_rejects_writes() {
+    let _serial = SERIAL.lock().unwrap();
     let dir = TempDir::new("ro");
     let image = dir.0.join("disk.raw");
     let image_s = image.to_str().unwrap();
@@ -252,6 +278,7 @@ fn macos_read_only_attach_rejects_writes() {
 
 #[test]
 fn macos_attach_rejects_non_file_backends() {
+    let _serial = SERIAL.lock().unwrap();
     for spec in ["mem:4M", "raid5@4K:mem:64K,mem:64K,mem:64K"] {
         let out = run(&["attach", spec]);
         assert!(!out.status.success(), "attach {spec} should fail on macOS");
@@ -366,6 +393,7 @@ fn first_new_disk(before: &[String]) -> Option<String> {
 #[cfg(feature = "iscsi")]
 #[test]
 fn macos_iscsi_iscsikit_roundtrip() {
+    let _serial = SERIAL.lock().unwrap();
     use std::net::TcpListener;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -474,6 +502,7 @@ fn macos_iscsi_iscsikit_roundtrip() {
 
 #[test]
 fn macos_detach_rejects_bad_target() {
+    let _serial = SERIAL.lock().unwrap();
     let out = run(&["detach", "/dev/null"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("/dev/disk"));

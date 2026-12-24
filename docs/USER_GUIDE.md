@@ -382,7 +382,8 @@ buse nbd 'gpt@2:(qcow2:vm.qcow2)' --listen 127.0.0.1:10809 --export data
 
 CLI image creation supports raw sparse files and fixed VHD. Existing
 qcow2/VMDK/VHDX/dynamic VHD images can be opened and written through their
-format drivers.
+format drivers (creating other container formats is out of scope; use
+`qemu-img` if you need to generate one).
 
 ### Partition tables
 
