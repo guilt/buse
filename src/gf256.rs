@@ -56,7 +56,6 @@ pub(crate) fn inv(a: u8) -> Result<u8> {
 /// `xs`. `xs` must be non-empty, distinct and non-zero.
 ///
 /// For shares `f(x_i)`, `f(at) = XOR_i(weights[i] * f(x_i))`.
-#[cfg(feature = "crypto")]
 pub(crate) fn lagrange_weights(xs: &[u8], at: u8) -> Result<Vec<u8>> {
     if xs.is_empty() {
         return Err(Error::invalid(
@@ -88,7 +87,6 @@ pub(crate) fn lagrange_weights(xs: &[u8], at: u8) -> Result<Vec<u8>> {
 }
 
 /// Convenience wrapper for interpolating the secret at x = 0.
-#[cfg(feature = "crypto")]
 pub(crate) fn lagrange_weights_at_zero(xs: &[u8]) -> Result<Vec<u8>> {
     lagrange_weights(xs, 0)
 }
@@ -109,7 +107,6 @@ mod tests {
         assert_eq!(pow_two(8), 0x1d);
     }
 
-    #[cfg(feature = "crypto")]
     #[test]
     fn lagrange_reconstructs_low_degree_polynomials() {
         // Degree-0 polynomial: any single point gives the constant.

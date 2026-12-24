@@ -1,7 +1,8 @@
 //! Self-contained native encrypted volume (`vault@`).
 //!
-//! `vault@<cipher>:<pass|mlkem768>:"<key-spec>":(member)` wraps a backing
-//! device with a 4 KiB authenticated header followed by AEAD sector records.
+//! `vault@<cipher>:<pass|mlkem768|x25519-mlkem768>:"<key-spec>":(member)`
+//! wraps a backing device with an 8 KiB authenticated header followed by AEAD
+//! sector records.
 //!
 //! Header prefix (64 bytes): magic, version, data cipher id, slot count.
 //! Up to three 1280-byte key slots follow (unused bytes zero):
@@ -14,6 +15,10 @@
 //!   and ephemeral X25519 public key; HKDF-SHA256 combines both shared secrets.
 //!   Its key-spec seed is 96 bytes: 64-byte ML-KEM seed || 32-byte X25519 secret.
 //!
+//! After the slots is a 4288-byte signature region holding an optional
+//! ML-DSA-65 signature over the prefix and slot area (`buse vault sign` /
+//! `vault verify`; adding/removing slots clears the signature).
+//!
 //! The slot's wrapped data key authenticates the prefix, slot type and slot
 //! parameters as AAD, so a wrong key/passphrase or header tampering is
 //! rejected. The data area after the header is exactly the [`Aead`] record
@@ -25,15 +30,23 @@ use crate::aead;
 use crate::block::{check_bounds, BlockDevice};
 use crate::error::{Error, Result};
 use crate::volumes::SliceDevice;
+use ml_dsa::{Keypair, Signer, Verifier};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-const HEADER_SIZE: usize = 4096;
+const HEADER_SIZE: usize = 8192;
 const PREFIX_SIZE: usize = 64;
 const SLOT_SIZE: usize = 1280;
 const MAX_SLOTS: usize = 3;
+const SIGNATURE_OFFSET: usize = PREFIX_SIZE + MAX_SLOTS * SLOT_SIZE;
+const SIG_TYPE_OFFSET: usize = SIGNATURE_OFFSET;
+const SIG_LEN_OFFSET: usize = SIGNATURE_OFFSET + 1;
+const SIG_BYTES_OFFSET: usize = SIGNATURE_OFFSET + 8;
+const SIG_TYPE_MLDSA65: u8 = 1;
+const MLDSA65_SIGNATURE_MAX: usize = 4096;
 const MAGIC: &[u8; 8] = b"BUSEVLT1";
 const VERSION: u8 = 1;
+const SIGNATURE_DOMAIN: &[u8] = b"buse vault ml-dsa-65 signature v1\0";
 const SLOT_TYPE: usize = 0;
 const SLOT_NONCE: usize = 1;
 const SLOT_NONCE_LEN: usize = 12;
@@ -314,7 +327,7 @@ impl Vault {
             .filter(|&bytes| bytes >= aead::AEAD_RECORD_SIZE as u64)
             .ok_or_else(|| {
                 Error::invalid(format!(
-                    "vault: backing device size {} is too small for a 4 KiB header and one data record",
+                    "vault: backing device size {} is too small for an 8 KiB header and one data record",
                     member.size()
                 ))
             })?;
@@ -436,6 +449,7 @@ impl Vault {
         let start = PREFIX_SIZE + slot_index * SLOT_SIZE;
         header[start..start + SLOT_SIZE].copy_from_slice(&slot);
         header[10] = header[10].max((slot_index + 1) as u8);
+        header[SIGNATURE_OFFSET..].fill(0);
         self.member.write_at(0, &header)?;
         self.member.flush()?;
         Ok(slot_index)
@@ -467,8 +481,84 @@ impl Vault {
             .max()
             .unwrap_or(1);
         header[10] = max_active as u8;
+        header[SIGNATURE_OFFSET..].fill(0);
         self.member.write_at(0, &header)?;
         self.member.flush()
+    }
+
+    /// Sign the header prefix and key-slot area with ML-DSA-65 using a
+    /// 32-byte signing-key seed, storing the signature field in the header.
+    pub fn sign_header(&self, seed: &[u8]) -> Result<()> {
+        if self.data.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        let seed_bytes: [u8; 32] = seed
+            .try_into()
+            .map_err(|_| Error::invalid("vault: ML-DSA-65 signing key must be 32 bytes"))?;
+        let mut dsa_seed = ml_dsa::Seed::default();
+        dsa_seed.copy_from_slice(&seed_bytes);
+        let signing_key = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&dsa_seed);
+        let mut message = SIGNATURE_DOMAIN.to_vec();
+        let mut header = self.header()?;
+        message.extend_from_slice(&header[..SIGNATURE_OFFSET]);
+        let signature = signing_key.sign(&message);
+        let encoded = signature.encode();
+        let sig_bytes = encoded.as_slice();
+        if sig_bytes.len() > MLDSA65_SIGNATURE_MAX
+            || SIG_BYTES_OFFSET + sig_bytes.len() > HEADER_SIZE
+        {
+            return Err(Error::invalid(
+                "vault: ML-DSA-65 signature does not fit header",
+            ));
+        }
+        header[SIGNATURE_OFFSET..].fill(0);
+        header[SIG_TYPE_OFFSET] = SIG_TYPE_MLDSA65;
+        header[SIG_LEN_OFFSET..SIG_LEN_OFFSET + 4]
+            .copy_from_slice(&(sig_bytes.len() as u32).to_le_bytes());
+        header[SIG_BYTES_OFFSET..SIG_BYTES_OFFSET + sig_bytes.len()].copy_from_slice(sig_bytes);
+        self.member.write_at(0, &header)?;
+        self.member.flush()
+    }
+
+    /// Verify the header's ML-DSA-65 signature. `key_material` is a 32-byte
+    /// signing seed (its public key is derived) or a 1952-byte encoded
+    /// ML-DSA-65 verifying key.
+    pub fn verify_signature(&self, key_material: &[u8]) -> Result<()> {
+        let header = self.header()?;
+        if header[SIG_TYPE_OFFSET] != SIG_TYPE_MLDSA65 {
+            return Err(Error::invalid(
+                "vault: no ML-DSA-65 header signature present",
+            ));
+        }
+        let sig_len = u32::from_le_bytes(
+            header[SIG_LEN_OFFSET..SIG_LEN_OFFSET + 4]
+                .try_into()
+                .expect("fixed slice"),
+        ) as usize;
+        if sig_len == 0 || SIG_BYTES_OFFSET + sig_len > HEADER_SIZE {
+            return Err(Error::invalid("vault: malformed signature length"));
+        }
+        let signature = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(
+            &header[SIG_BYTES_OFFSET..SIG_BYTES_OFFSET + sig_len],
+        )
+        .map_err(|_| Error::invalid("vault: malformed ML-DSA-65 signature"))?;
+        let verifying_key = if key_material.len() == 32 {
+            let mut dsa_seed = ml_dsa::Seed::default();
+            dsa_seed.copy_from_slice(key_material);
+            ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&dsa_seed).verifying_key()
+        } else {
+            use ml_dsa::KeyInit;
+            ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::new_from_slice(key_material)
+                .map_err(|_| Error::invalid("vault: invalid ML-DSA-65 verifying key"))?
+        };
+        let mut message = SIGNATURE_DOMAIN.to_vec();
+        message.extend_from_slice(&header[..SIGNATURE_OFFSET]);
+        if verifying_key.verify(&message, &signature).is_err() {
+            return Err(Error::invalid(
+                "vault: ML-DSA-65 header signature verification failed",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -512,5 +602,13 @@ impl BlockDevice for Vault {
 
     fn remove_key_slot(&self) -> Result<()> {
         self.remove_current_slot()
+    }
+
+    fn sign_header(&self, key_material: &[u8]) -> Result<()> {
+        self.sign_header(key_material)
+    }
+
+    fn verify_signature(&self, key_material: &[u8]) -> Result<()> {
+        self.verify_signature(key_material)
     }
 }

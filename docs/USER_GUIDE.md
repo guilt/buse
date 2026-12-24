@@ -260,6 +260,35 @@ a freshly created raw file immediately readable even for partial-sector
 writes. For `split@` it writes share headers (fresh writable `split@` opens do
 this automatically; `buse init` is useful for explicit setup and scripts).
 
+### `shares` threshold key sharing
+
+```text
+buse shares split <key-spec> --threshold <t> <out1> <out2> ...
+```
+
+Splits the resolved key bytes into share files using Shamir secret sharing
+over GF(2^8). Each share file has a CRC32C-protected header
+(magic/version/threshold/index/total/secret length) plus the share payload.
+Reconstruct the key anywhere a key spec is accepted with:
+
+```text
+shares@<t>:<share1>,<share2>,...
+```
+
+At least `t` share paths are required; duplicate paths or mismatched share
+files are rejected. When more than `t` valid shares are supplied, extra shares
+are checked against the reconstructed polynomial and inconsistent/corrupt
+extras fail with an error. Reordering/share-file indices are tracked in the
+files, so any `t` shares work. The share files themselves are not encrypted or
+authenticated individually; store them in distinct trust domains, and remember
+that a corrupt share among the chosen `t` produces a wrong reconstructed key
+(detected by the downstream AEAD/passphrase check).
+
+```sh
+buse shares split 'hex:<64-hex-key>' --threshold 2 s1.key s2.key s3.key
+buse info 'enc@aes-256-gcm:"shares@2:s1.key,s3.key":(file:disk.img)'
+```
+
 ### `vault` and native key slots
 
 The `crypto` feature adds a self-contained native authenticated volume:
@@ -278,11 +307,12 @@ vault@<cipher>:<pass|mlkem768|x25519-mlkem768>:"<key-spec>":(member)
   96 bytes: a 64-byte ML-KEM-768 seed followed by a 32-byte X25519 static
   secret. The slot stores an ML-KEM ciphertext and an ephemeral X25519 public
   key; HKDF-SHA256 combines both shared secrets for the wrapping key.
-- The first 4 KiB of the backing device hold the magic/version/cipher/slot
-  header and up to three 1280-byte key slots; the header and slot parameters
-  are authenticated by the wrapped-key AEAD (AAD). The rest of the backing
-  device is the ordinary 540-byte-per-sector AEAD record stream, exposing
-  `floor((physical_size - 4096) / 540) * 512` logical bytes.
+- The first 8 KiB of the backing device hold the magic/version/cipher/slot
+  header, up to three 1280-byte key slots, and a 4288-byte ML-DSA-65 signature
+  region; the header and slot parameters are authenticated by the wrapped-key
+  AEAD (AAD). The rest of the backing device is the ordinary 540-byte-per-sector
+  AEAD record stream, exposing `floor((physical_size - 8192) / 540) * 512`
+  logical bytes.
 - A fresh all-zero backing store is formatted with a single slot by a writable
   open or `buse init`; read-only opens require an existing header. After
   formatting, run `buse init` once to write authenticated zero data records.
@@ -305,17 +335,27 @@ buse init 'vault@aes-256-gcm:x25519-mlkem768:file:hybrid.seed:(file:hybrid.img)'
 buse vault add-slot 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)' \
   mlkem768 file:mlkem.seed
 buse vault remove-slot 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)'
+
+# ML-DSA-65 post-quantum signature over the header/key-slot area
+buse vault sign 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)' file:ml-dsa.seed
+buse vault verify 'vault@aes-256-gcm:pass:"utf8:my passphrase":(file:vault.img)' file:ml-dsa.seed
 ```
 
 `vault add-slot` writes the same data key into a free slot (up to three);
 `vault remove-slot` clears the slot matched by the backend's key spec and
 refuses to remove the last remaining slot. Rotate by adding the new slot,
-verifying it opens, then removing the old slot with the old spec. The mutable
-slot count is excluded from slot AAD; other prefix bytes and all slot
-parameters are authenticated. Not yet included: PQC signature slots, threshold
-key sharing, and external/offline recovery headers. Use `buse init` on a
-backing file sized manually (`4 KiB + records * 540` bytes), or let trailing
-bytes be ignored as with `aead@`.
+verifying it opens, then removing the old slot with the old spec. Adding or
+removing slots clears any existing header signature. The mutable slot count is
+excluded from slot AAD; other prefix bytes and all slot parameters are
+authenticated.
+
+`vault sign` attaches an ML-DSA-65 signature (32-byte signing seed) over the
+prefix and key-slot area in the header's signature region; `vault verify`
+accepts either the 32-byte seed (deriving its public key) or a 1952-byte
+encoded ML-DSA-65 verifying key. Any change to the signed prefix/slot area
+invalidates the signature. Use `buse init` on a backing file sized manually
+(`8 KiB + records * 540` bytes), or let trailing bytes be ignored as with
+`aead@`.
 
 ### `ciphers`
 
@@ -380,7 +420,7 @@ Rules:
 | `enc@CIPHER:"KEY-SPEC":(m)` | Sector encryption | Requires `crypto` feature; raw XTS/stream ciphers are deterministic and unauthenticated; `aes-256-gcm`/`chacha20-poly1305` automatically use the AEAD record layout (see [Encryption](#6-encryption-and-key-specs)) |
 | `aead@CIPHER:"KEY-SPEC":(m)` | Explicit authenticated per-sector encryption | Requires `crypto` feature; alias of `enc@` with `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; run `buse init` once on blank backing (see [Encryption](#6-encryption-and-key-specs)) |
 | `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members, headers carry share index/threshold; per-512-byte chunk generation + two slots; any `T` readable shares reconstruct; writes update every member; unmatched generations detected on read and `repair()` fills missing/stale slots; `T` must be 1..=members |
-| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 4 KiB header + up to 3 key slots (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed, `x25519-mlkem768` = 96-byte hybrid seed), `aes-256-gcm` or `chacha20-poly1305` data records; `buse vault add-slot/remove-slot` manages slots; run `buse init` on a new backing |
+| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 8 KiB header + up to 3 key slots (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed, `x25519-mlkem768` = 96-byte hybrid seed), ML-DSA-65 signature region, `aes-256-gcm` or `chacha20-poly1305` data records; `buse vault add-slot/remove-slot/sign/verify` manage slots/signature; run `buse init` on a new backing |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
@@ -653,6 +693,7 @@ buse nbd 'enc@aes-256-xts:env:BUSE_KEY:(file:disk.img)' --export enc
 | `env:<VAR>` | Read variable; value may be a key spec, auto-detected hex/base64, or raw UTF-8 |
 | `file:<path>` | Raw key bytes from file (trailing CR/LF stripped) |
 | `utf8:<text>` / `text:<text>` | Raw UTF-8 bytes (quote if containing `:` or `,`) |
+| `shares@<t>:<path>,<path>,...` | Threshold reconstruction from `buse shares split` files (quote the spec in driver specs) |
 | bare hex/base64 | Auto-detected when no `scheme:` prefix is present |
 
 Notes:

@@ -30,6 +30,7 @@ crypto = [
     "dep:aes-gcm",
     "dep:cipher",
     "dep:ml-kem",
+    "dep:ml-dsa",
     "dep:x25519-dalek",
     "dep:hkdf",
     "dep:xts-mode",
@@ -64,6 +65,7 @@ aes = { version = "0.9", optional = true, default-features = false }
 aes-gcm = { version = "0.11", optional = true, default-features = false, features = ["aes", "alloc", "zeroize"] }
 cipher = { version = "0.5", optional = true }
 ml-kem = { version = "0.3", optional = true, default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+ml-dsa = { version = "0.1", optional = true, default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "3", optional = true, default-features = false, features = ["static_secrets", "zeroize"] }
 hkdf = { version = "0.13", optional = true, default-features = false }
 xts-mode = { version = "0.6", optional = true }

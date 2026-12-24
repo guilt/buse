@@ -8,14 +8,19 @@
 //!   parsed as a key spec, or auto-detected as hex/base64, or used as raw UTF-8)
 //! * `file:<path>` — read raw key bytes from a file (trailing CR/LF stripped)
 //! * `utf8:<text>` / `text:<text>` — raw UTF-8 bytes (e.g. a passphrase)
+//! * `shares@<t>:<path>,<path>,...` — reconstruct a key from at least `t`
+//!   threshold share files created by `buse shares split`
 //! * bare hex/base64 — auto-detected when there is no `scheme:` prefix
 //!
 //! Passing keys via `env:`/`file:` is safer than putting them on the command
 //! line, where they are visible in the process list and shell history.
 
+use crate::crc32c;
 use crate::error::{Error, Result};
+use crate::gf256;
+use std::collections::HashSet;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const MAX_KEY_RECURSION: usize = 8;
 
@@ -29,6 +34,23 @@ pub enum KeySpec {
     File(PathBuf),
     Utf8(String),
     Auto(String),
+    Shares {
+        threshold: usize,
+        paths: Vec<PathBuf>,
+    },
+}
+
+const SHARE_MAGIC: &[u8; 8] = b"BUSESHR1";
+const SHARE_VERSION: u8 = 1;
+const SHARE_HEADER_SIZE: usize = 40;
+const SHARE_CRC_OFFSET: usize = 36;
+
+#[derive(Clone)]
+struct ShareFile {
+    threshold: usize,
+    index: u8,
+    total: u8,
+    payload: Vec<u8>,
 }
 
 impl KeySpec {
@@ -39,6 +61,44 @@ impl KeySpec {
             return Err(Error::invalid("empty key specification"));
         }
         if let Some((scheme, payload)) = spec.split_once(':') {
+            if let Some(t) = scheme.to_ascii_lowercase().strip_prefix("shares@") {
+                let threshold: usize = t
+                    .parse()
+                    .map_err(|_| Error::invalid(format!("shares@: invalid threshold '{t}'")))?;
+                if threshold == 0 || threshold > 255 {
+                    return Err(Error::invalid(
+                        "shares@: threshold must be between 1 and 255",
+                    ));
+                }
+                let mut paths = Vec::new();
+                let mut seen = HashSet::new();
+                for raw in payload.split(',') {
+                    let path = raw.trim();
+                    if path.is_empty() {
+                        return Err(Error::invalid("shares@: empty share path"));
+                    }
+                    let path = PathBuf::from(path);
+                    if !seen.insert(path.clone()) {
+                        return Err(Error::invalid(format!(
+                            "shares@: duplicate share path {}",
+                            path.display()
+                        )));
+                    }
+                    paths.push(path);
+                }
+                if paths.len() < threshold {
+                    return Err(Error::invalid(format!(
+                        "shares@: {} share paths provided, but threshold is {threshold}",
+                        paths.len()
+                    )));
+                }
+                if paths.len() > 255 {
+                    return Err(Error::invalid(
+                        "shares@: at most 255 share paths are supported",
+                    ));
+                }
+                return Ok(KeySpec::Shares { threshold, paths });
+            }
             match scheme.to_ascii_lowercase().as_str() {
                 "hex" => {
                     let payload = payload.trim();
@@ -73,7 +133,7 @@ impl KeySpec {
                     Ok(KeySpec::Utf8(payload.to_string()))
                 }
                 other => Err(Error::invalid(format!(
-                    "unknown key scheme '{other}' (use hex:, base64:, env:, file:, or utf8:)"
+                    "unknown key scheme '{other}' (use hex:, base64:, env:, file:, utf8:, or shares@<t>:)"
                 ))),
             }
         } else {
@@ -98,6 +158,7 @@ impl KeySpec {
             KeySpec::Base64(s) => decode_base64(s),
             KeySpec::Utf8(s) => Ok(s.as_bytes().to_vec()),
             KeySpec::Auto(s) => auto_decode(s),
+            KeySpec::Shares { threshold, paths } => resolve_shares(*threshold, paths),
             KeySpec::Env(name) => {
                 let value = std::env::var(name).map_err(|_| {
                     Error::invalid(format!("key environment variable '{name}' is not set"))
@@ -163,8 +224,212 @@ impl fmt::Display for KeySpec {
             KeySpec::File(path) => write!(f, "file:{}", path.display()),
             KeySpec::Utf8(s) => write!(f, "utf8:{s}"),
             KeySpec::Auto(s) => write!(f, "{s}"),
+            KeySpec::Shares { threshold, paths } => {
+                write!(f, "shares@{threshold}:")?;
+                for (index, path) in paths.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{}", path.display())?;
+                }
+                Ok(())
+            }
         }
     }
+}
+
+fn share_checksum(prefix: &[u8], payload: &[u8]) -> u32 {
+    let crc = crc32c::update(0xFFFF_FFFF, prefix);
+    !crc32c::update(crc, payload)
+}
+
+#[cfg(feature = "crypto")]
+fn encode_share(threshold: usize, index: usize, total: usize, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; SHARE_HEADER_SIZE + payload.len()];
+    out[..8].copy_from_slice(SHARE_MAGIC);
+    out[8] = SHARE_VERSION;
+    out[9] = threshold as u8;
+    out[10] = index as u8;
+    out[11] = total as u8;
+    out[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    out[SHARE_HEADER_SIZE..].copy_from_slice(payload);
+    let crc = share_checksum(&out[..SHARE_CRC_OFFSET], payload);
+    out[SHARE_CRC_OFFSET..SHARE_HEADER_SIZE].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn read_share(path: &Path) -> Result<ShareFile> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        Error::invalid(format!(
+            "shares@: cannot read share file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if bytes.len() < SHARE_HEADER_SIZE {
+        return Err(Error::invalid(format!(
+            "shares@: share file {} is truncated",
+            path.display()
+        )));
+    }
+    if &bytes[..8] != SHARE_MAGIC {
+        return Err(Error::invalid(format!(
+            "shares@: {} is not a buse share file",
+            path.display()
+        )));
+    }
+    if bytes[8] != SHARE_VERSION {
+        return Err(Error::unsupported(format!(
+            "shares@: unsupported share version {} in {}",
+            bytes[8],
+            path.display()
+        )));
+    }
+    let payload = &bytes[SHARE_HEADER_SIZE..];
+    let expected = u64::from_le_bytes(bytes[12..20].try_into().expect("fixed slice"));
+    if payload.len() as u64 != expected {
+        return Err(Error::invalid(format!(
+            "shares@: share file {} payload length mismatch",
+            path.display()
+        )));
+    }
+    let stored = u32::from_le_bytes(bytes[36..40].try_into().expect("fixed slice"));
+    if share_checksum(&bytes[..SHARE_CRC_OFFSET], payload) != stored {
+        return Err(Error::invalid(format!(
+            "shares@: share file {} checksum mismatch",
+            path.display()
+        )));
+    }
+    let threshold = usize::from(bytes[9]);
+    let index = bytes[10];
+    let total = bytes[11];
+    if threshold == 0
+        || threshold > 255
+        || total == 0
+        || threshold > usize::from(total)
+        || index == 0
+        || index > total
+    {
+        return Err(Error::invalid(format!(
+            "shares@: share file {} has invalid threshold/index/total",
+            path.display()
+        )));
+    }
+    Ok(ShareFile {
+        threshold,
+        index,
+        total,
+        payload: payload.to_vec(),
+    })
+}
+
+fn resolve_shares(threshold: usize, paths: &[PathBuf]) -> Result<Vec<u8>> {
+    if paths.len() < threshold {
+        return Err(Error::invalid(format!(
+            "shares@: {} paths provided for threshold {threshold}",
+            paths.len()
+        )));
+    }
+    let mut shares = Vec::with_capacity(paths.len());
+    let mut seen_indices = HashSet::new();
+    let total = read_share(&paths[0])?.total;
+    let payload_len = read_share(&paths[0])?.payload.len();
+    for path in paths {
+        let share = read_share(path)?;
+        if share.threshold != threshold {
+            return Err(Error::invalid(format!(
+                "shares@: {} has threshold {}, expected {threshold}",
+                path.display(),
+                share.threshold
+            )));
+        }
+        if share.total != total {
+            return Err(Error::invalid(
+                "shares@: share files disagree on total share count",
+            ));
+        }
+        if share.payload.len() != payload_len {
+            return Err(Error::invalid(
+                "shares@: share files disagree on secret length",
+            ));
+        }
+        if !seen_indices.insert(share.index) {
+            return Err(Error::invalid(format!(
+                "shares@: duplicate share index {}",
+                share.index
+            )));
+        }
+        shares.push(share);
+    }
+    shares.sort_by_key(|share| share.index);
+    let chosen = &shares[..threshold];
+    let xs: Vec<u8> = chosen.iter().map(|share| share.index).collect();
+    let weights = gf256::lagrange_weights_at_zero(&xs)?;
+    let mut secret = vec![0u8; payload_len];
+    for (byte, out) in secret.iter_mut().enumerate() {
+        let mut value = 0u8;
+        for (weight, share) in weights.iter().zip(chosen) {
+            value ^= gf256::mul(*weight, share.payload[byte]);
+        }
+        *out = value;
+    }
+    // Verify any extra shares against the reconstructed polynomial.
+    for extra in &shares[threshold..] {
+        let extra_weights = gf256::lagrange_weights(&xs, extra.index)?;
+        for byte in 0..payload_len {
+            let mut value = 0u8;
+            for (weight, share) in extra_weights.iter().zip(chosen) {
+                value ^= gf256::mul(*weight, share.payload[byte]);
+            }
+            if value != extra.payload[byte] {
+                return Err(Error::invalid(format!(
+                    "shares@: share index {} is inconsistent/corrupt",
+                    extra.index
+                )));
+            }
+        }
+    }
+    Ok(secret)
+}
+
+/// Split `secret` into `total` threshold share files (header + payload bytes).
+#[cfg(feature = "crypto")]
+pub fn split_secret(secret: &[u8], threshold: usize, total: usize) -> Result<Vec<Vec<u8>>> {
+    if secret.is_empty() {
+        return Err(Error::invalid("shares@: cannot split an empty secret"));
+    }
+    if !(2..=255).contains(&total) || threshold == 0 || threshold > total {
+        return Err(Error::invalid(format!(
+            "shares@: need 1 <= threshold <= total <= 255 and total >= 2 (got t={threshold}, n={total})"
+        )));
+    }
+    let coefficient_len = (threshold - 1) * secret.len();
+    let mut coefficients = vec![0u8; coefficient_len];
+    if coefficient_len != 0 {
+        getrandom::getrandom(&mut coefficients)
+            .map_err(|e| Error::invalid(format!("shares@: OS randomness unavailable: {e}")))?;
+    }
+    let mut files = Vec::with_capacity(total);
+    for index in 1..=total {
+        let x = index as u8;
+        let mut powers = vec![0u8; threshold];
+        powers[0] = 1;
+        for degree in 1..threshold {
+            powers[degree] = gf256::mul(powers[degree - 1], x);
+        }
+        let mut payload = vec![0u8; secret.len()];
+        for (byte, out) in payload.iter_mut().enumerate() {
+            let mut value = secret[byte];
+            for degree in 1..threshold {
+                value ^= gf256::mul(
+                    coefficients[(degree - 1) * secret.len() + byte],
+                    powers[degree],
+                );
+            }
+            *out = value;
+        }
+        files.push(encode_share(threshold, index, total, &payload));
+    }
+    Ok(files)
 }
 
 fn decode_hex(input: &str) -> Result<Vec<u8>> {

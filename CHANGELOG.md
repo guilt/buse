@@ -7,6 +7,16 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Threshold key sharing: new `shares@<t>:<path>,<path>,...` key-spec scheme
+  reconstructs a key from CRC32C-protected share files (magic/version/
+  threshold/index/total/secret length + Shamir payload), verifying extra
+  shares against the reconstructed polynomial. Added
+  `buse shares split <key-spec> --threshold <t> <out1>...` (software RNG under
+  the `crypto` feature) and composition with any keyed driver spec.
+- Vault ML-DSA-65 signature slot: vault header grew to 8 KiB and now includes
+  a 4288-byte signature region over the prefix/key-slot area. Added
+  `buse vault sign <backend> <seed-spec>` and `vault verify <backend>
+  <seed-or-verifying-key-spec>`; slot edits clear the signature.
 - Vault hybrid PQC key slots and slot management: `vault@` now accepts
   `x25519-mlkem768` (96-byte seed: 64-byte ML-KEM-768 seed + 32-byte X25519
   secret), combining both KEM secrets via HKDF-SHA256 and storing the
@@ -17,8 +27,8 @@ All notable changes to `buse` are documented here. The format follows
   add/remove. Tests cover hybrid wrong-key/tamper rejection and CLI/API slot
   lifecycle.
 - Native authenticated volume format `vault@<cipher>:<pass|mlkem768>:"KEY-SPEC":(member)`:
-  4 KiB authenticated header (magic/version/cipher/slot count) + up to three
-  1280-byte key slots, wrapping a random 32-byte data key over the AEAD sector
+  8 KiB authenticated header (magic/version/cipher/slot count) + up to three
+  1280-byte key slots + ML-DSA-65 signature region, wrapping a random 32-byte data key over the AEAD sector
   record stream. Passphrase slots derive an Argon2id KEK from a random salt;
   ML-KEM-768 slots use a 64-byte decapsulation-key seed and encapsulate a fresh
   shared secret (RustCrypto `ml-kem`). Wrong keys/header tampering are rejected

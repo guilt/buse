@@ -107,6 +107,15 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
         Manage `vault@` key slots: add a pass/mlkem768/x25519-mlkem768 slot
         using the backend's current key, or remove the slot matched by the
         backend's key spec (never the last slot).
+
+    vault sign <backend> <signing-key-spec>
+    vault verify <backend> <verify-key-spec>
+        Sign the vault header/key-slot area with ML-DSA-65 (32-byte signing
+        seed), or verify its signature (32-byte seed or verifying key).
+
+    shares split <key-spec> --threshold <t> <out1> <out2> ...
+        Split a key into threshold share files (requires the crypto feature);
+        reconstruct with key spec `shares@<t>:<share1>,<share2>,...`.
     md:<m>,<m>,...                      assemble Linux md RAID (0.90/1.x;
                                         linear/0/1/4/5/6/10 near/far/offset/far-sets;
                                         degraded assembly for 1/4/5/6/10;
@@ -494,6 +503,70 @@ fn cmd_ciphers() -> buse::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "crypto")]
+fn cmd_shares(args: &[String]) -> buse::Result<()> {
+    if args.first().map(String::as_str) != Some("split") {
+        return Err(buse::Error::invalid(
+            "shares requires: shares split <key-spec> --threshold <t> <out1> <out2> ...",
+        ));
+    }
+    let mut key_spec = None;
+    let mut threshold = None;
+    let mut outputs = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threshold" => {
+                let value = need_arg(args, &mut i, "--threshold")?;
+                threshold = Some(value.parse::<usize>().map_err(|_| {
+                    buse::Error::invalid(format!("shares: invalid threshold '{value}'"))
+                })?);
+            }
+            s if s.starts_with("--threshold=") => {
+                let value = &s["--threshold=".len()..];
+                threshold = Some(value.parse::<usize>().map_err(|_| {
+                    buse::Error::invalid(format!("shares: invalid threshold '{value}'"))
+                })?);
+            }
+            s if s.starts_with('-') => {
+                return Err(buse::Error::invalid(format!(
+                    "shares: unknown option '{s}'"
+                )));
+            }
+            s => {
+                if key_spec.is_none() {
+                    key_spec = Some(s.to_string());
+                } else {
+                    outputs.push(s.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let key_spec =
+        key_spec.ok_or_else(|| buse::Error::invalid("shares split requires <key-spec>"))?;
+    let threshold =
+        threshold.ok_or_else(|| buse::Error::invalid("shares split requires --threshold <t>"))?;
+    if outputs.is_empty() {
+        return Err(buse::Error::invalid(
+            "shares split requires at least two output share paths",
+        ));
+    }
+    let secret = buse::keys::KeySpec::parse(&key_spec)?.resolve()?;
+    let files = buse::keys::split_secret(&secret, threshold, outputs.len())?;
+    for (path, bytes) in outputs.iter().zip(files) {
+        std::fs::write(path, bytes)
+            .map_err(|e| buse::Error::invalid(format!("shares: cannot write {path}: {e}")))?;
+    }
+    println!(
+        "wrote {} shares (threshold {}) for {}",
+        outputs.len(),
+        threshold,
+        key_spec
+    );
+    Ok(())
+}
+
 fn cmd_vault(args: &[String]) -> buse::Result<()> {
     match args.first().map(String::as_str) {
         Some("add-slot") => {
@@ -519,8 +592,34 @@ fn cmd_vault(args: &[String]) -> buse::Result<()> {
             println!("vault: removed key slot");
             Ok(())
         }
+        Some("sign") => {
+            if args.len() != 3 {
+                return Err(buse::Error::invalid(
+                    "vault sign requires <backend> <signing-key-spec>",
+                ));
+            }
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            let key = buse::keys::KeySpec::parse(&args[2])?.resolve()?;
+            dev.sign_header(&key)?;
+            println!("vault: signed header with ML-DSA-65");
+            Ok(())
+        }
+        Some("verify") => {
+            if args.len() != 3 {
+                return Err(buse::Error::invalid(
+                    "vault verify requires <backend> <verify-key-spec>",
+                ));
+            }
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            let key = buse::keys::KeySpec::parse(&args[2])?.resolve()?;
+            dev.verify_signature(&key)?;
+            println!("vault: ML-DSA-65 signature valid");
+            Ok(())
+        }
         _ => Err(buse::Error::invalid(
-            "vault requires add-slot or remove-slot",
+            "vault requires add-slot, remove-slot, sign or verify",
         )),
     }
 }
@@ -603,6 +702,12 @@ fn run(args: &[String]) -> buse::Result<()> {
         "parts" => cmd_parts(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "vault" => cmd_vault(&args[1..]),
+        #[cfg(feature = "crypto")]
+        "shares" => cmd_shares(&args[1..]),
+        #[cfg(not(feature = "crypto"))]
+        "shares" => Err(buse::Error::unsupported(
+            "shares: requires the 'crypto' feature to generate random shares",
+        )),
         other => Err(buse::Error::invalid(format!(
             "unknown command '{other}' (try --help)"
         ))),

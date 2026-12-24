@@ -7,7 +7,7 @@ use buse::drivers::Vault;
 use buse::{BlockDevice, Error};
 use std::sync::Arc;
 
-const HEADER: u64 = 4096;
+const HEADER: u64 = 8192;
 
 fn mem(size: u64) -> Arc<MemoryBackend> {
     Arc::new(MemoryBackend::new(size, false).unwrap())
@@ -369,4 +369,108 @@ fn vault_multi_slot_add_remove_and_cli_management() {
     )
     .is_ok());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vault_mldsa65_signature_slot_and_cli() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("buse-vault-sig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("signed.img");
+    let size = HEADER + 2 * AEAD_RECORD_SIZE as u64;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let spec = format!(
+        "vault@aes-256-gcm:pass:\"utf8:sig-pass\":(file:{})",
+        path.display()
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["init", &spec]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let seed_hex = "aa".repeat(32);
+    let seed_arg = format!("hex:{seed_hex}");
+    // No signature yet.
+    assert!(!run(&["vault", "verify", &spec, &seed_arg]).status.success());
+    let out = run(&["vault", "sign", &spec, &seed_arg]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["vault", "verify", &spec, &seed_arg]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Wrong verifying seed fails.
+    let wrong_arg = format!("hex:{}", "bb".repeat(32));
+    assert!(!run(&["vault", "verify", &spec, &wrong_arg])
+        .status
+        .success());
+
+    // A 1952-byte encoded ML-DSA-65 verifying key also verifies.
+    use ml_dsa::Keypair;
+    let mut seed = [0u8; 32];
+    seed.fill(0xaa);
+    let vk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_dsa_seed(seed))
+        .verifying_key()
+        .encode();
+    let vk_hex = hex(vk.as_slice());
+    let out = run(&["vault", "verify", &spec, &format!("hex:{vk_hex}")]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Tampering the signature field fails verification while data opens.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let sig_byte = 3904usize + 8 + 10;
+    bytes[sig_byte] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(!run(&["vault", "verify", &spec, &seed_arg]).status.success());
+
+    // Adding a key slot clears the stale signature.
+    let out = run(&["init", &spec]); // re-signable/initialized state already; ensure init doesn't fail
+                                     // Note: init rewrites data records but leaves the header/signature; restore signature.
+    assert!(out.status.success());
+    let out = run(&["vault", "sign", &spec, &seed_arg]);
+    assert!(out.status.success());
+    let out = run(&["vault", "add-slot", &spec, "pass", "utf8:second"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!run(&["vault", "verify", &spec, &seed_arg]).status.success());
+
+    // Signing with the wrong key length fails cleanly.
+    assert!(!run(&["vault", "sign", &spec, "hex:00"]).status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn ml_dsa_seed(bytes: [u8; 32]) -> ml_dsa::Seed {
+    let mut seed = ml_dsa::Seed::default();
+    seed.copy_from_slice(&bytes);
+    seed
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }

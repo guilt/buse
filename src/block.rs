@@ -74,6 +74,22 @@ pub trait BlockDevice: Send + Sync {
             "key slots are not supported by this block device",
         ))
     }
+
+    /// Attach an ML-DSA-65 signature to a native `vault@` header.
+    /// Default: unsupported.
+    fn sign_header(&self, _key_material: &[u8]) -> Result<()> {
+        Err(Error::unsupported(
+            "header signing is not supported by this block device",
+        ))
+    }
+
+    /// Verify the ML-DSA-65 signature on a native `vault@` header.
+    /// Default: unsupported.
+    fn verify_signature(&self, _key_material: &[u8]) -> Result<()> {
+        Err(Error::unsupported(
+            "signature verification is not supported by this block device",
+        ))
+    }
 }
 
 /// Validate that `offset..offset+len` lies within `size`.
