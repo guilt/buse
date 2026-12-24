@@ -300,6 +300,33 @@ fn open_slot_key(
     Some(key)
 }
 
+/// Validate a raw vault header blob (magic, version, cipher id and slot count).
+pub fn validate_vault_header(header: &[u8]) -> Result<()> {
+    if header.len() != HEADER_SIZE {
+        return Err(Error::invalid(format!(
+            "vault: header must be exactly {HEADER_SIZE} bytes (got {})",
+            header.len()
+        )));
+    }
+    if &header[..8] != MAGIC {
+        return Err(Error::invalid("vault: bad header magic"));
+    }
+    if header[8] != VERSION {
+        return Err(Error::unsupported(format!(
+            "vault: unsupported header version {}",
+            header[8]
+        )));
+    }
+    cipher_name(header[9])?;
+    let slot_count = usize::from(header[10]);
+    if slot_count == 0 || slot_count > MAX_SLOTS {
+        return Err(Error::invalid(format!(
+            "vault: invalid header slot count {slot_count}"
+        )));
+    }
+    Ok(())
+}
+
 /// Native encrypted volume with an authenticated header and key slot.
 pub struct Vault {
     member: Arc<dyn BlockDevice>,
@@ -404,6 +431,11 @@ impl Vault {
             cipher_id: expected_cipher,
             slot_index,
         })
+    }
+
+    /// Return the raw 8 KiB header (including slots and signature region).
+    pub fn export_header(&self) -> Result<Vec<u8>> {
+        self.header()
     }
 
     fn header(&self) -> Result<Vec<u8>> {
@@ -610,5 +642,9 @@ impl BlockDevice for Vault {
 
     fn verify_signature(&self, key_material: &[u8]) -> Result<()> {
         self.verify_signature(key_material)
+    }
+
+    fn vault_header(&self) -> Result<Vec<u8>> {
+        self.export_header()
     }
 }

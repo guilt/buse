@@ -90,6 +90,14 @@ pub trait BlockDevice: Send + Sync {
             "signature verification is not supported by this block device",
         ))
     }
+
+    /// Export the raw header blob from a native `vault@` volume for offline
+    /// backup. Default: unsupported.
+    fn vault_header(&self) -> Result<Vec<u8>> {
+        Err(Error::unsupported(
+            "header export is not supported by this block device",
+        ))
+    }
 }
 
 /// Validate that `offset..offset+len` lies within `size`.

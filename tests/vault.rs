@@ -474,3 +474,65 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn vault_offline_header_backup_and_restore() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("buse-vault-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("recover.img");
+    let backup = dir.join("header.bak");
+    let size = HEADER + 2 * AEAD_RECORD_SIZE as u64;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let spec = format!(
+        "vault@aes-256-gcm:pass:\"utf8:recover-pass\":(file:{})",
+        path.display()
+    );
+    let backing = format!("file:{}", path.display());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init", &spec]).status.success());
+    let out = run(&["vault", "backup-header", &spec, backup.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::metadata(&backup).unwrap().len(), HEADER);
+
+    // Destroy the primary header magic; vault can no longer open.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..8].fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    assert!(!run(&["info", &spec]).status.success());
+
+    // Restore from the offline header backup using the raw backing backend.
+    let out = run(&[
+        "vault",
+        "restore-header",
+        &backing,
+        backup.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(run(&["info", &spec]).status.success());
+
+    // Invalid/truncated header files are rejected without touching the device.
+    let bad = dir.join("bad.bak");
+    std::fs::write(&bad, b"not a header").unwrap();
+    assert!(
+        !run(&["vault", "restore-header", &backing, bad.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

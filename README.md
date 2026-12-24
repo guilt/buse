@@ -102,6 +102,7 @@ flowchart TB
 | `buse init <backend>` | Initialize driver-owned metadata/authenticated records (e.g. AEAD zero sectors or split share headers). |
 | `buse vault add-slot <backend> <kind> <key-spec>` / `vault remove-slot <backend>` | Add/remove `vault@` key slots (`pass`, `mlkem768`, `x25519-mlkem768`; never removes the last slot). |
 | `buse vault sign <backend> <seed-spec>` / `vault verify <backend> <key-spec>` | Attach/verify an ML-DSA-65 signature over the `vault@` header and key-slot area. |
+| `buse vault backup-header <vault-backend> <out-file>` / `vault restore-header <backing-backend> <header-file>` | Export/restore the 8 KiB vault header offline for recovery without touching data records. |
 | `buse shares split <key-spec> --threshold <t> <out1> <out2> ...` | Split a key into threshold share files; reconstruct with key spec `shares@<t>:<share1>,<share2>,...`. |
 | `buse ciphers` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
 | `buse --version` / `buse --help` | Version and built-in usage. |
@@ -218,6 +219,8 @@ buse vault remove-slot 'vault@aes-256-gcm:pass:"utf8:old":(file:vault.img)'
 # ML-DSA-65 header signature and threshold key shares
 buse vault sign 'vault@aes-256-gcm:pass:"utf8:pw":(file:vault.img)' file:ml-dsa.seed
 buse vault verify 'vault@aes-256-gcm:pass:"utf8:pw":(file:vault.img)' file:ml-dsa.seed
+buse vault backup-header 'vault@aes-256-gcm:pass:"utf8:pw":(file:vault.img)' vault.hdr
+buse vault restore-header file:vault.img vault.hdr
 buse shares split 'hex:<key>' --threshold 2 share1.key share2.key share3.key
 buse info 'enc@aes-256-gcm:"shares@2:share1.key,share2.key":(file:disk.img)'
 ```

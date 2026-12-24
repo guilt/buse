@@ -117,6 +117,11 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
         Sign the vault header/key-slot area with ML-DSA-65 (32-byte signing
         seed), or verify its signature (32-byte seed or verifying key).
 
+    vault backup-header <vault-backend> <out-file>
+    vault restore-header <backing-backend> <header-file>
+        Export/restore the raw 8 KiB vault header for offline recovery (data
+        records are untouched; restore validates header magic/version/cipher).
+
     shares split <key-spec> --threshold <t> <out1> <out2> ...
         Split a key into threshold share files (requires the crypto feature);
         reconstruct with key spec `shares@<t>:<share1>,<share2>,...`.

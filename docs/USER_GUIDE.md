@@ -353,9 +353,12 @@ authenticated.
 prefix and key-slot area in the header's signature region; `vault verify`
 accepts either the 32-byte seed (deriving its public key) or a 1952-byte
 encoded ML-DSA-65 verifying key. Any change to the signed prefix/slot area
-invalidates the signature. Use `buse init` on a backing file sized manually
-(`8 KiB + records * 540` bytes), or let trailing bytes be ignored as with
-`aead@`.
+invalidates the signature. `vault backup-header <vault-backend> <out-file>`
+exports the raw 8 KiB header for offline storage; `vault restore-header
+<backing-backend> <header-file>` validates and writes it back to the raw
+backing device (e.g. `file:vault.img`) without touching data records. Use
+`buse init` on a backing file sized manually (`8 KiB + records * 540` bytes),
+or let trailing bytes be ignored as with `aead@`.
 
 ### `ciphers`
 

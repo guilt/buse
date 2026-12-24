@@ -52,4 +52,4 @@ pub use raidz::RaidZ;
 #[cfg(feature = "crypto")]
 pub use split::Split;
 #[cfg(feature = "crypto")]
-pub use vault::Vault;
+pub use vault::{validate_vault_header, Vault};

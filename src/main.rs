@@ -113,6 +113,11 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
         Sign the vault header/key-slot area with ML-DSA-65 (32-byte signing
         seed), or verify its signature (32-byte seed or verifying key).
 
+    vault backup-header <vault-backend> <out-file>
+    vault restore-header <backing-backend> <header-file>
+        Export/restore the raw 8 KiB vault header for offline recovery (data
+        records are untouched; restore validates header magic/version/cipher).
+
     shares split <key-spec> --threshold <t> <out1> <out2> ...
         Split a key into threshold share files (requires the crypto feature);
         reconstruct with key spec `shares@<t>:<share1>,<share2>,...`.
@@ -567,6 +572,14 @@ fn cmd_shares(args: &[String]) -> buse::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "crypto"))]
+fn cmd_vault(_args: &[String]) -> buse::Result<()> {
+    Err(buse::Error::unsupported(
+        "vault commands require the 'crypto' feature",
+    ))
+}
+
+#[cfg(feature = "crypto")]
 fn cmd_vault(args: &[String]) -> buse::Result<()> {
     match args.first().map(String::as_str) {
         Some("add-slot") => {
@@ -618,8 +631,45 @@ fn cmd_vault(args: &[String]) -> buse::Result<()> {
             println!("vault: ML-DSA-65 signature valid");
             Ok(())
         }
+        Some("backup-header") => {
+            if args.len() != 3 {
+                return Err(buse::Error::invalid(
+                    "vault backup-header requires <vault-backend> <out-file>",
+                ));
+            }
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            let header = dev.vault_header()?;
+            std::fs::write(&args[2], header).map_err(|e| {
+                buse::Error::invalid(format!("vault: cannot write {}: {e}", args[2]))
+            })?;
+            println!("vault: wrote header backup to {}", args[2]);
+            Ok(())
+        }
+        Some("restore-header") => {
+            if args.len() != 3 {
+                return Err(buse::Error::invalid(
+                    "vault restore-header requires <backing-backend> <header-file>",
+                ));
+            }
+            let header = std::fs::read(&args[2]).map_err(|e| {
+                buse::Error::invalid(format!("vault: cannot read {}: {e}", args[2]))
+            })?;
+            buse::drivers::validate_vault_header(&header)?;
+            let spec = BackendSpec::parse(&args[1])?;
+            let dev = spec.open(false)?;
+            if dev.size() < header.len() as u64 {
+                return Err(buse::Error::invalid(
+                    "vault: backing device is smaller than the header",
+                ));
+            }
+            dev.write_at(0, &header)?;
+            dev.flush()?;
+            println!("vault: restored header from {}", args[2]);
+            Ok(())
+        }
         _ => Err(buse::Error::invalid(
-            "vault requires add-slot, remove-slot, sign or verify",
+            "vault requires add-slot, remove-slot, sign, verify, backup-header or restore-header",
         )),
     }
 }

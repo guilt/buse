@@ -7,6 +7,11 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Offline `vault@` header backup/restore: `buse vault backup-header
+  <vault-backend> <out-file>` exports the raw 8 KiB header and `buse vault
+  restore-header <backing-backend> <header-file>` validates magic/version/
+  cipher/slot count before writing it back to a raw backing device without
+  touching data records. Covered by recovery and invalid-header tests.
 - Threshold key sharing: new `shares@<t>:<path>,<path>,...` key-spec scheme
   reconstructs a key from CRC32C-protected share files (magic/version/
   threshold/index/total/secret length + Shamir payload), verifying extra
