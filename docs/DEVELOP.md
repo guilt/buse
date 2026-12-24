@@ -2,8 +2,8 @@
 
 Contributor and maintainer guide: local workflow, architecture, supported
 capabilities and limits, testing, fuzzing, CI/CD, release process, and credits.
-For user-facing usage see the [README](../README.md) and
-[user guide](USER_GUIDE.md).
+For user-facing usage see the [README](../README.md), [user guide](USER_GUIDE.md)
+and [library API](LIBRARY.md).
 
 ## Quick commands
 
@@ -12,11 +12,18 @@ make build          # release binary with crypto + iscsi + tls features
 make test           # default feature tests
 make test-all       # tests with all features (crypto + iscsi + tls)
 make check          # fmt-check + clippy + test + test-all + docs-check
-make docs           # regenerate docs/CLI.md from the binary
+make docs           # regenerate docs/CLI.md from the standard-feature binary
 make docs-check     # verify docs/CLI.md is current
 make fuzz-smoke     # deterministic malformed-input smoke test
 make fuzz-build     # check standalone cargo-fuzz targets
+cargo run --example embed -- mem:64K          # library embedding example
+cargo run --example nbd_serve -- mem:64K      # in-process NBD server example
+cargo doc --no-deps --all-features --open     # library API docs
 ```
+
+The default test command also runs the `no_run` doctest in `src/lib.rs` and
+`tests/library.rs`; examples are built by `cargo test --all-targets` and
+clippy (`--all-targets`).
 
 Raw cargo equivalents:
 
@@ -58,6 +65,7 @@ flowchart TB
         MAIN["src/main.rs<br/>CLI"]
         LINUX["src/platform/linux.rs<br/>ublk frontend"]
         MACOS["src/platform/macos.rs<br/>DiskImages frontend"]
+        BSD["src/platform/bsd.rs<br/>mdconfig/vnconfig/vndconfig frontends"]
         WINDOWS["src/platform/windows.rs<br/>Virtual Disk API frontend"]
         NBD["src/nbd.rs<br/>fixed-newstyle NBD server"]
         NBDCLIENT["src/nbd_client.rs<br/>synchronous NBD client"]
@@ -84,6 +92,7 @@ flowchart TB
     LINUX --> NBD
     LINUX --> BACKENDS
     MACOS --> BACKENDS
+    BSD --> BACKENDS
     WINDOWS --> BACKENDS
     NBD --> TLS
     NBDCLIENT --> TLS
@@ -105,7 +114,7 @@ flowchart TB
 |---|---|
 | `src/lib.rs` | library crate root and public re-exports |
 | `src/block.rs` | `BlockDevice` trait (`read_at`/`write_at`/`flush`/`discard`/`resize`/`path`), bounds checks, sector size |
-| `src/backends.rs` | `FileBackend`, `MemoryBackend`, `BackendSpec` parser and nested topology grammar |
+| `src/backends.rs` | `FileBackend`, `MemoryBackend`, `BackendSpec` parser/open and nested topology grammar |
 | `src/keys.rs` | `KeySpec` schemes and lazy resolution (`hex:`, `base64:`, `env:`, `file:`, `utf8:`, `shares@`, auto), share-file format and threshold key splitting |
 | `src/ciphers.rs` | cipher registry metadata + RustCrypto XTS/stream builders behind `crypto` |
 | `src/error.rs` | `Error` / `Result` types |
@@ -120,16 +129,18 @@ flowchart TB
 | `src/nbd_client.rs` | synchronous fixed-newstyle NBD client (`nbd://` and TLS `nbds://` backends) |
 | `src/nbd_tls.rs` | optional rustls server/client certificates, keys, client CA verification and root handling (`tls` feature) |
 | `src/iscsi.rs` | portable iSCSI target adapter (`iscsi` feature) exposing a `BlockDevice` as a SCSI disk |
-| `src/platform/` | Linux ublk, macOS DiskImages, Windows VirtualDisk + iSCSI frontends |
+| `src/platform/` | Linux ublk, macOS DiskImages, BSD `mdconfig`/`vnconfig`/`vndconfig`, Windows VirtualDisk + iSCSI frontends |
 | `vendor/iscsi-target/` | vendored `iscsi-target` 1.0.0 with Windows initiator fixes (`BUSE-PATCHES.md`) |
-| `src/main.rs` | CLI command dispatch and built-in usage |
-| `tests/` | unit-style driver/parser tests and CLI integration tests |
+| `src/main.rs` | CLI command dispatch, shared option parser (`--flag value`/`--flag=value`, `--`), `--json`, `features` reporting, and built-in usage |
+| `tests/` | driver/parser/format/CLI/platform tests, including `library.rs` (`buse::open`) and platform-specific ignored suites |
+| `examples/` | runnable library examples: `embed.rs` (`buse::open`) and `nbd_serve.rs` (`NbdServer`) |
 | `fuzz/` | standalone cargo-fuzz project (does not affect root dependency graph) |
-| `docs/` | hand-written user guide and generated CLI reference |
-| `scripts/` | docs generator, Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script |
+| `docs/` | hand-written user guide, developer guide and library API guide (`LIBRARY.md`), plus generated CLI reference |
+| `scripts/` | docs generator (`--help`/`features`/`ciphers`), Linux platform QEMU test runner (ublk + open-iscsi), FreeBSD/OpenIndiana/DragonFly QEMU canary harnesses, Windows legacy smoke script |
 | `CHANGELOG.md` | release history |
 | `Makefile` | build/test/check/docs/fuzz convenience targets |
 | `.github/workflows/ci.yml`, `release.yml`, `fuzz.yml` | CI matrix, release packaging, scheduled fuzzing |
+| `Cross.toml` | cross-rs build tweaks for BSD release targets (maintained `:main` images for current glibc/sysroots, explicit aarch64 FreeBSD image, NetBSD `libexecinfo` sysroot fix) |
 | `appveyor.yml` | AppVeyor config for Windows Server 2012 R2 (NT 6.3) |
 | `.cargo/rust9x.toml` | rust9x `build-std` configuration |
 
@@ -140,8 +151,8 @@ is not implemented yet.
 
 | Area | Implemented and tested | Not implemented / explicitly rejected |
 |---|---|---|
-| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), optional TLS/mTLS NBD server/client with `NBD_OPT_STARTTLS` (`nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]` and `buse nbd --tls-cert/--tls-key [--tls-client-ca]`, `tls` feature: rustls, PEM chains/keys, client-cert verification, root verification, required-TLS policy), multipath failover driver, bounded LRU read-through/write-through cache driver, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd`, `init` driver initialization | Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
-| OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS non-file topologies use `buse iscsi`/`buse nbd` with an available initiator) |
+| Core | `BlockDevice`, `FileBackend`, `MemoryBackend`, `SliceDevice`, NBD client backend (`nbd://host[:port]/export`), optional TLS/mTLS NBD server/client with `NBD_OPT_STARTTLS` (`nbds://host[:port]/export[?ca=PEM&name=NAME&cert=PEM&key=PEM]` and `buse nbd --tls-cert/--tls-key [--tls-client-ca]`, `tls` feature: rustls, PEM chains/keys, client-cert verification, root verification, required-TLS policy), multipath failover driver, bounded LRU read-through/write-through cache driver, nested backend-spec grammar and canonical Display, `create` for raw/fixed VHD, `make-vhd`, `init` driver initialization, Rust library embedding (`buse::open`, re-exported drivers, `BlockDevice`), shared CLI option parser, single-line `--json` output for `info`/`parts`/`ciphers`/`list`/`features`, `features [--json]` and `--version` feature reporting | Creating other container formats is out of scope (use `qemu-img` or rewrite an existing backend) |
+| OS frontends | Linux `ublk` live block device via the `ublk` CLI + in-process NBD; macOS DiskImages on a raw/sparse file; native BSD vnode disks on raw/sparse files (FreeBSD `mdconfig`, DragonFly/OpenBSD `vnconfig`, NetBSD `vndconfig`; FreeBSD/NetBSD also read-only); portable NBD (`buse nbd`) and iSCSI (`buse iscsi`, `iscsi` feature) targets for any backend; Windows Virtual Disk API on VHD/VHDX files and, with the optional `iscsi` feature, any backend via a local iSCSI target and the built-in Windows Initiator | — (frontends use native existing mechanisms; macOS and BSD non-file topologies use `buse iscsi`/`buse nbd` with an available initiator; DragonFly/OpenBSD vnode tools have no read-only attach mode) |
 | Transforms | RAID-0/1/4/5/RAID-Z, escrow voting, configurable write quorum on `raid1`/`escrow` (safest defaults: all members for `raid1`, majority for `escrow`) with `repair()`/`repair_from()` and failed-member diagnostics, multipath path failover, bounded LRU read cache, `enc` sector transform (optional `crypto` feature: XTS/stream ciphers + key specs; AEAD cipher names automatically use the authenticated layout), `aead` explicit alias (`aes-256-gcm`, `chacha20-poly1305`, random nonce + tag + AAD sector binding, `buse init`), `split` Shamir threshold sharing with per-share headers, per-chunk generation + double-buffered slots and `repair()`, `shares@` threshold key-sharing key spec + `buse shares split`, `vault` native authenticated volume (8 KiB header + up to 3 key slots + ML-DSA-65 signature region: Argon2id passphrase, ML-KEM-768 PQC, or hybrid X25519+ML-KEM-768 with HKDF-SHA256; `buse vault add-slot`/`remove-slot`/`sign`/`verify` management, AEAD data records), nested `enc`/`aead` cascades | — |
 | Partition drivers | GPT (512/4096 sector auto-detect, CRC32, common type names/UTF-16 labels), MBR (primaries + extended/logical EBR chain), APM, BSD disklabel (classic 32-bit, LE/BE), DragonFly BSD disklabel64 (CRC32, 64-bit byte offsets), Sun VTOC (SPARC VTOC_8 and x86/illumos VTOC_16 layouts, XOR checksum, sanity/version, head×sector-track cylinder geometry, partition tags including system/VxVM/BIOS-boot/FreeBSD, and permission flags; `v_bootinfo` and timestamps are ignored as in illumos `read_vtoc`, and `extvtoc` is an in-memory view of the same label), Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 and thin/snapshot LVs across one or more PVs (dm-thin metadata B-trees, CRC32C and tag/data area layout; writable thin LVs with data-block allocation, mapping/device-details B-tree updates, data/metadata bitmap space maps, refcounts, balanced mapping-tree rebuilds, snapshot COW, and no mutation on read-only opens; validated with `thin_check` and real LVM activation), arbitrary `slice`, `buse parts` auto-probe | opening a thin-pool LV directly (control device with no data-address space; select a thin/snapshot LV) |
 | md / encrypted volumes | **md** 0.90 and 1.x metadata for linear (including expanded multi-member concatenation), RAID-0/1/4/5/6/10 (near/far/offset/far-sets) with parity updates, degraded assembly for RAID-1/4/5/6/10 (including mid-reshape), and active reshape (old/new geometry, level/chunk/layout changes, per-member `new_offset`, backwards flag, old-capacity sizing); clustered metadata accepted single-host; RAID-4/5/6 write-intent journal replay (4 KiB ring log metadata and payload pages validated with seeded CRC32C; sequential DATA/PARITY/FLUSH payloads, data-only parity recomputation, read-only opens expose the replayed pages only through an in-memory overlay without writing members or metadata, writable opens apply pending pages and parity, flush, write an empty journal checkpoint, advance the journal tail and rewrite/checksum all v1 superblocks); **LUKS1/LUKS2** (AES-XTS/CBC plus XTS/CBC Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, PBKDF2/Argon2; dm-integrity segments with HMAC-SHA1/SHA256/SHA512, AES-CMAC, AEAD AES-GCM/AES-CCM or ChaCha20-Poly1305 tags, tag verification and re-encryption; online-re-encryption metadata with active-segment/keyslot filtering, backup segments, and active hotzone/multi-key segments (concatenated per-segment keys, ciphers, IV tweaks and sector sizes, with multi-passphrase `luks:"k1"+"k2":` unlock when active segment keyslots use different passwords)), **BitLocker** (password/recovery password, clear key, startup key via 32-byte key or `.bek`, AES-CBC/XTS and Elephant-diffuser CBC), **CoreStorage/FileVault 2** (legacy outer CoreStorage container, passphrase/recovery key, AES-XTS), **VeraCrypt** standard, hidden, system-encrypted and hidden-system volumes (boot-loader header at 0x7c00 or hidden-system header at 64 KiB with the system flag; primary/`backup=` headers; PBKDF2 SHA-512/SHA-256/SHA-256-boot/BLAKE2s/BLAKE2s-boot/Whirlpool/Streebog or Argon2id, PIM 0–65535, keyfiles, XTS ciphers/cascades, partial encryption (including hidden volumes), and system/hidden-system volumes writable, `protect=` hidden-volume write protection) with options `pim=`, `kdf=`, `hidden=`, `backup=`, `protect=`, `keyfile=` and safe-write fallback (`crypto` feature for encrypted formats) | linear arrays carrying an active reshape flag (kernel linear has no generic reshape; growing linear arrays adds a contiguous role and is supported); LUKS2 non-`none` `journal_encryption`/`journal_integrity` metadata (cryptsetup requires and emits only `none`; it rejects journal-encrypted LUKS2 segments); BitLocker TPM-only/TPM-hybrid protectors requiring TPM hardware |
@@ -157,8 +168,9 @@ is not implemented yet.
 | Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | Tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach. Requires the external `ublk` CLI (`ublk_drv` plus the `ublk` tool). |
 | macOS host | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | Tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel`, and `xcode-27` CI images (`tests/platform_macos.rs`). Produces a local `/dev/diskN` device. `buse attach` takes a single raw/sparse file; other topologies use `buse iscsi` with an installed iSCSI initiator (e.g. a signed DriverKit dext) or `buse nbd` with an NBD client. Apple Virtualization.framework guests can consume NBD directly. macOS has no built-in host NBD/iSCSI client or modern `vnconfig`. |
 | macOS VM guest | **Apple Virtualization.framework NBD storage**: `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+) connects a `VZVirtioBlockDeviceConfiguration` to `nbd://HOST:PORT/EXPORT` | Uses Apple's built-in NBD client inside a VM; no buse-side code or kernel extension, and the app needs the `com.apple.security.network.client` entitlement. The NBD export appears as a virtio-blk disk in the guest, not as a host `/dev/diskN`; works with Linux/macOS guests under Virtualization.framework. |
+| FreeBSD / DragonFly / NetBSD / OpenBSD | **Native vnode disks**: `mdconfig -a -t vnode` (FreeBSD), `vnconfig` (DragonFly/OpenBSD), `vndconfig` (NetBSD) for a single raw/sparse image; **NBD/iSCSI targets** for composed topologies | FreeBSD/NetBSD support read-only attach; DragonFly/OpenBSD have no read-only vnode option (use `buse nbd --read-only`). Host `attach` prints `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc`; requires root. Native `mdconfig` attach/detach/read-only round-trips plus default-feature CLI and library tests pass on FreeBSD 15.2 (arm64 QEMU guest); FreeBSD (x86_64/aarch64) and NetBSD (x86_64) are compile-checked in CI, release packages are built with `cross` (`Cross.toml`), and `tests/platform_bsd.rs` holds root-only tests for all four BSDs. |
 | Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX. **iSCSI** (`iscsi` feature): detached `buse iscsi --quiet` helper + built-in `MSiSCSI` Initiator for any other backend | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). iSCSI attach needs an Administrator prompt and the `MSiSCSI` service; state lives in `%ProgramData%\buse\iscsi`. The helper is the public `buse iscsi --quiet` command; `MSiSCSI` is the only service dependency. VHD platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`; iSCSI tests pass on `windows-2022`/`windows-2025` and skip when `MSiSCSI` is unavailable (the `windows-11-arm` image). |
-| Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients, including Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment` (matching export name in the NBD URL). |
+| Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients, including QEMU guests (`-drive file=nbd://HOST:PORT/EXPORT`), Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment` (matching export name in the NBD URL), and BSD hosts with an NBD client installed. |
 
 ### Driver layouts and capacity
 
@@ -295,13 +307,20 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 
 ## Documentation
 
-- Hand-written: `README.md`, `docs/USER_GUIDE.md`, `docs/DEVELOP.md`, `CHANGELOG.md`.
-- Generated: `docs/CLI.md` from `buse --help` and `buse ciphers` via
-  `scripts/gen-docs.sh`. Do not hand-edit `docs/CLI.md`; run `make docs`.
+- Hand-written: `README.md`, `docs/USER_GUIDE.md`, `docs/DEVELOP.md`,
+  `docs/LIBRARY.md`, `CHANGELOG.md`.
+- Generated: `docs/CLI.md` from `buse --help`, `buse features` and `buse
+  ciphers` via `scripts/gen-docs.sh` (built with the standard
+  `crypto,iscsi,tls` features). Do not hand-edit `docs/CLI.md`; run `make
+  docs`. The header uses the first `buse --version` line.
 - `make docs-check` (also in CI lint) fails if generated docs are stale.
 - Use Mermaid diagrams (not ASCII art) for architecture/layer diagrams.
 - Keep the capability table above accurate whenever a limitation is removed or
   a new format/parser is added.
+- Keep docs free of obsolete claims: before a release grep for old version
+  numbers, stale feature requirements (e.g. "requires `x`" after a default
+  change), outdated header/layout sizes, and "not implemented" text that no
+  longer matches the capability table or `buse features`/`buse ciphers`.
 
 ## Tests
 
@@ -312,7 +331,8 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/split.rs` (`crypto`) | `split@` headers/order validation, any-`T`-of-`N` reconstruction, failed reads/writes, double-buffered generation survival, `repair()`, partial writes, validation/read-only, nested `enc@`/`aead@` composition and CLI init | `cargo test --features crypto --test split` |
 | `tests/vault.rs` (`crypto`) | `vault@` passphrase Argon2id, ML-KEM-768 and hybrid X25519+ML-KEM-768 key slots, ML-DSA-65 header signature sign/verify (seed and encoded verifying key), multi-slot add/remove and CLI `vault add-slot`/`remove-slot`/`sign`/`verify`, offline header backup/restore and validation, last-slot protection, header/slot/data tamper rejection, wrong keys, read-only/unformatted handling, spec parsing, CLI `init`/`info` | `cargo test --features crypto --test vault` |
 | `tests/shares.rs` (`crypto`) | `buse shares split` CLI, `shares@` key spec reconstruction from any threshold subset, extra-share consistency checks, CRC/magic/threshold/duplicate errors, composition with `enc@` | `cargo test --features crypto --test shares` |
-| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client; with `--features tls`: STARTTLS client/server/CLI round-trip, plaintext policy, hostname verification, mutual-TLS client certificates, CA/name/cert/key spec canonicalization | `cargo test --test integration`, or `cargo test --features iscsi --test integration`, or `cargo test --features tls --test integration` |
+| `tests/integration.rs` | NBD protocol, file/memory backends, VHD helpers, CLI create/make-vhd/info/version/help, shared option parser (unknown options, `--`, `--flag=value`), `--json` for `info`/`parts`/`ciphers`/`list`, `features` table and `--version` feature line; with `--features iscsi`: `buse iscsi` CLI read/write through the portable test client; with `--features tls`: STARTTLS client/server/CLI round-trip, plaintext policy, hostname verification, mutual-TLS client certificates, CA/name/cert/key spec canonicalization | `cargo test --test integration`, or `cargo test --features iscsi --test integration`, or `cargo test --features tls --test integration` |
+| `tests/library.rs` | public library surface: `buse::open` read-only/writable memory devices, `BlockDevice` extension methods (`initialize`/vault defaults), composed spec open, read-only propagation, canonical `BackendSpec` round-trip | `cargo test --test library` |
 | `tests/keys.rs` | key-spec schemes, enc grammar/Display/errors, cipher aliases | `cargo test --test keys` |
 | `tests/crypto.rs` (`crypto`) | all registered sector/AEAD ciphers listed, sector ciphers round-trip, RMW, read-only, env keys, nested `enc` cascades, CLI info/ciphers | `cargo test --features crypto --test crypto` |
 | `tests/volumes.rs` | GPT/MBR/APM/disklabel/disklabel64/VTOC parsing, LVM linear/striped/mirror LVs, malformed/unsupported metadata, slicing, grammar | `cargo test --test volumes` |
@@ -324,10 +344,20 @@ input as a regression seed to `tests/fuzz_smoke.rs` before fixing.
 | `tests/platform_macos.rs` | real `diskutil image attach`: write/read, detach, read-only, bad targets; with `--features iscsi`: `buse iscsi` + optional iSCSIKit read test (skipped unless the signed dext and `iscsikitd` are available) | `cargo test` on macOS (runs automatically, no root); `cargo test --features iscsi --test platform_macos` |
 | `tests/platform_linux.rs` (`#[ignore]`) | real ublk I/O, RAID-5 + escrow + RAID-Z, read-only, detach, ext4 mkfs/mount; with `--features iscsi`: real open-iscsi (`iscsiadm` + `iscsi_tcp`) discovery/login, `/dev/sdX` write/read | `scripts/vm-test-linux-platform.sh`, or on Linux as root: `sudo env PATH="$PATH" cargo test --test platform_linux --features iscsi -- --ignored --test-threads=1` |
 | `tests/platform_windows.rs` (`#[ignore]`) | real `virtdisk.dll` VHD attach/write/read/detach, read-only, `make-vhd`, bad backends; Vista unsupported error; with `--features iscsi`: `mem:` round-trip, read-only, and RAID1-over-two-VHDs persistence/mirroring | elevated PowerShell: `cargo test --test platform_windows --features iscsi -- --ignored --test-threads=1` |
+| `tests/platform_bsd.rs` (`#[ignore]`) | native vnode-disk attach/write/read/detach round-trip via the CLI, read-only behavior per BSD, composed-spec/missing-image rejection, detach target validation | on FreeBSD/DragonFly/NetBSD/OpenBSD as root: `cargo test --test platform_bsd -- --ignored --test-threads=1` |
 
 Platform tests require their native environment (Linux `ublk`/`open-iscsi` +
-root, Windows Administrator + `virtdisk.dll`/`MSiSCSI`). CI runs them on the
-corresponding runners.
+root, Windows Administrator + `virtdisk.dll`/`MSiSCSI`, BSD root). CI runs the
+Linux, macOS and Windows suites on hosted runners; BSD frontends are
+compile-checked for FreeBSD and NetBSD, with root-only tests available on a
+real BSD host. The NBD server/client path remains the portable fallback for
+every host.
+
+For a FreeBSD guest (for example the QEMU canary VM), install Rust with `pkg
+install -y rust`, copy the source, and run `cargo test --locked --test
+platform_bsd -- --ignored --test-threads=1 --nocapture` as root. This was used
+to validate native `mdconfig` attach/detach/read-only behavior plus the
+default-feature CLI and library suites on FreeBSD 15.2 (arm64).
 
 ### Linux platform tests in QEMU
 
@@ -420,7 +450,8 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   * Cross-target compile: `cargo check` for `x86_64-unknown-freebsd`,
     `aarch64-unknown-freebsd`, `x86_64-unknown-netbsd`,
     `x86_64-unknown-illumos`, and `x86_64-pc-solaris`, both default core and
-    `crypto,iscsi` features.
+    `crypto,iscsi` features (covering `src/platform/bsd.rs` on FreeBSD and
+    NetBSD).
   * Features: `tests/keys.rs` runs everywhere; a `crypto` job runs
     `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
     and Windows. The lint job runs clippy with all features plus separate test
@@ -430,12 +461,16 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
     built-in host iSCSI initiator); native initiator tests run on Linux
     (`open-iscsi`) and Windows (`MSiSCSI`).
 - [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds
-  release packages (with `--features crypto,iscsi,tls` for the standard
-  Linux/macOS/Windows targets) for Linux (amd64/arm64, plus experimental
-  386/armv7), macOS (Intel/Apple Silicon), Windows (amd64, plus experimental
-  386/arm64 and the rust9x-built Vista+ x64/x86 packages), writes
+  release packages with `--features crypto,iscsi,tls` for Linux
+  (amd64/arm64, plus experimental 386/armv7), macOS (Intel/Apple Silicon),
+  Windows (amd64, plus experimental 386/arm64 and the rust9x-built Vista+
+  x64/x86 packages), FreeBSD (amd64/arm64) and NetBSD (amd64), writes
   `checksums.txt`, and publishes them to a GitHub Release when a `v*.*.*` tag
-  is pushed.
+  is pushed. BSD packages are built on `ubuntu-latest` with `cross` using
+  `Cross.toml`, which pins all BSD targets to the maintained `:main` images
+  (avoiding cross 0.2.5's 2023 Ubuntu 20.04/glibc defaults), maps the
+  aarch64 FreeBSD image, and supplies NetBSD `libexecinfo`; release assets are `buse-freebsd-amd64.tar.gz`,
+  `buse-freebsd-arm64.tar.gz` and `buse-netbsd-amd64.tar.gz`.
 - [`appveyor.yml`](../appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
   the oldest free hosted Windows image available, via AppVeyor's open-source
   plan (`image: Visual Studio 2015`). It downloads the latest
@@ -479,14 +514,26 @@ the x86_64 Windows binary and tests also link
 
 ## Release checklist
 
-1. Update `Cargo.toml` / `Cargo.lock` version and `CHANGELOG.md`.
-2. Run `make check`, `cargo test --all-features` and, where available,
-   `cargo test --test formats` with `qemu-img` installed.
-3. Regenerate docs: `make docs`.
-4. Commit with a clean message, tag `vX.Y.Z`, and push `main` + tag.
-5. Watch CI and the Release workflow; fix failures with follow-up commits
+1. Bump the version in `Cargo.toml`, refresh `Cargo.lock` (`cargo update -p
+   buse` / first non-`--locked` build), and move `CHANGELOG.md` `[Unreleased]`
+   entries into `## [X.Y.Z] - YYYY-MM-DD` with updated compare links.
+2. Audit `README.md`, `docs/USER_GUIDE.md`, `docs/DEVELOP.md`,
+   `docs/LIBRARY.md`, `docs/CLI.md` and the capability table for obsolete
+   version numbers, feature claims, layout sizes, and "not implemented" text.
+3. Run `make check` (fmt-check, clippy `-D warnings`, default + all-feature
+   tests, docs-check), `cargo test --release --locked --all-features
+   --all-targets`, `cargo test --doc --locked --all-features`, and where
+   available `cargo test --test formats` with `qemu-img` installed. Build
+   examples with `cargo build --examples --all-features`.
+4. Regenerate docs: `make docs` (uses the standard `crypto,iscsi,tls` build);
+   commit `docs/CLI.md`.
+5. Exercise `buse --version`, `buse features --json`, and a CLI smoke test
+   (`info --json mem:4K`, `nbd`, and platform attach where available) from the
+   release build.
+6. Commit with a clean message, tag `vX.Y.Z`, and push `main` + tag.
+7. Watch CI and the Release workflow; fix failures with follow-up commits
    squash/amend if needed, then ensure the tag points at the green commit.
-6. Verify the GitHub Release assets and `checksums.txt`.
+8. Verify the GitHub Release assets (including the FreeBSD and NetBSD tarballs) and `checksums.txt`.
 
 Note: rust9x Windows packages intentionally omit the `crypto` and `iscsi`
 features; keep the default core build free of external crate dependencies.
@@ -510,6 +557,9 @@ specifications:
   implementation of the fixed-newstyle/simple-reply wire protocol.
 * **Apple DiskImages** — `diskutil image attach` and `hdiutil` provide the
   macOS `/dev/diskN` frontend.
+* **BSD vnode disk drivers** — FreeBSD `mdconfig(8)`/`md(4)`, DragonFly and
+  OpenBSD `vnconfig(8)`/`vn(4)`, and NetBSD `vndconfig(8)`/`vnd(4)` provide the
+  BSD `/dev/mdN`, `/dev/vnN` and `/dev/vnd*` frontends.
 * **Apple Virtualization.framework** —
   [`VZNetworkBlockDeviceStorageDeviceAttachment`](https://developer.apple.com/documentation/virtualization/vznetworkblockdevicestoragedeviceattachment)
   (macOS 14+) provides a guest-facing NBD client for `VZVirtioBlockDeviceConfiguration`,

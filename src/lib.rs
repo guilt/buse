@@ -5,8 +5,21 @@
 //!
 //! * Linux  — `ublk` (via `ublk add -t nbd ...`)
 //! * macOS  — DiskImages / `diskutil image attach` (raw/sparse image file)
+//! * FreeBSD / DragonFly / NetBSD / OpenBSD — vnode disks via `mdconfig` /
+//!   `vnconfig` / `vndconfig` (raw/sparse image file)
 //! * Windows — Virtual Disk API (`virtdisk.dll`: VHD/VHDX attach) and,
 //!   with the optional `iscsi` feature, a local iSCSI target for any backend
+//!
+//! Embedding it in a Rust program is a one-liner:
+//!
+//! ```no_run
+//! # fn main() -> buse::Result<()> {
+//! let dev = buse::open("file:disk.img", true)?; // read-only
+//! let mut sector = [0u8; 512];
+//! dev.read_at(0, &mut sector)?;
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod aead;
 pub mod backends;
@@ -37,3 +50,22 @@ pub use error::{Error, Result};
 pub use keys::KeySpec;
 pub use nbd::{NbdListener, NbdServer};
 pub use nbd_client::NbdClient;
+use std::sync::Arc;
+
+/// Parse a backend spec and open it as a block device.
+///
+/// This is the convenience entry point for embedding `buse`: it accepts the
+/// same spec grammar as the CLI (`file:`, `mem:`, `nbd://`, `raid1:`,
+/// `vault@...`, nested parenthesized topologies, ...). Pass `read_only = true`
+/// for inspection so no backing bytes or driver metadata are modified.
+///
+/// ```no_run
+/// # fn main() -> buse::Result<()> {
+/// let dev = buse::open("raid1:file:a.img,file:b.img", true)?;
+/// println!("{} bytes, read_only={}", dev.size(), dev.read_only());
+/// # Ok(())
+/// # }
+/// ```
+pub fn open(spec: &str, read_only: bool) -> Result<Arc<dyn BlockDevice>> {
+    BackendSpec::parse(spec)?.open(read_only)
+}

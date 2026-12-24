@@ -1,6 +1,13 @@
 use crate::backends::BackendSpec;
 use crate::error::Result;
 
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+pub mod bsd;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -12,10 +19,13 @@ pub mod windows_iscsi;
 
 /// Attach `spec` as an OS block volume.
 ///
-/// * Linux   — starts an in-process NBD server and creates a ublk device.
-/// * macOS   — attaches a raw image via DiskImages (`diskutil image attach`).
-/// * Windows — attaches a VHD/VHDX via the Virtual Disk API (`virtdisk.dll`),
-///   or any backend through a local iSCSI target when built with `--features iscsi`.
+/// * Linux     — starts an in-process NBD server and creates a ublk device.
+/// * macOS     — attaches a raw image via DiskImages (`diskutil image attach`).
+/// * BSDs      — attaches a raw image as a vnode disk (`mdconfig` on FreeBSD,
+///   `vnconfig` on DragonFly/OpenBSD, `vndconfig` on NetBSD).
+/// * Windows   — attaches a VHD/VHDX via the Virtual Disk API (`virtdisk.dll`),
+///   or any backend through a local iSCSI target when built with
+///   `--features iscsi`.
 pub fn attach(spec: &BackendSpec, read_only: bool, export: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -26,12 +36,30 @@ pub fn attach(spec: &BackendSpec, read_only: bool, export: &str) -> Result<()> {
     {
         linux::attach(spec, read_only, export)
     }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        let _ = export;
+        bsd::attach(spec, read_only)
+    }
     #[cfg(target_os = "windows")]
     {
         let _ = export;
         windows::attach(spec, read_only)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         let _ = (spec, read_only, export);
         Err(crate::Error::unsupported(
@@ -50,11 +78,28 @@ pub fn detach(target: &str) -> Result<()> {
     {
         linux::detach(target)
     }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        bsd::detach(target)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::detach(target)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         let _ = target;
         Err(crate::Error::unsupported(
@@ -73,11 +118,28 @@ pub fn list() -> Result<String> {
     {
         linux::list()
     }
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        bsd::list()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::list()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
     {
         Err(crate::Error::unsupported(
             "no platform list backend for this OS",

@@ -1,0 +1,29 @@
+# Cross-compilation environment tweaks for release builds.
+
+# Cross 0.2.5's default image tags date from 2023 (Ubuntu 20.04-era sysroots
+# and glibc), while the BSD images are maintained on `main` with current
+# Ubuntu 24.04 bases and FreeBSD 14 / NetBSD 10 sysroots. Pin all BSD targets
+# to the maintained images so release builds match current Rust toolchains and
+# avoid glibc mismatches.
+[target.x86_64-unknown-freebsd]
+image = "ghcr.io/cross-rs/x86_64-unknown-freebsd:main"
+
+# cross 0.2.5 does not yet list aarch64-unknown-freebsd in its built-in image
+# map, even though the target image is published. Point at it explicitly so
+# cross runs the build inside the image (which carries the FreeBSD GCC
+# toolchain and linker settings).
+[target.aarch64-unknown-freebsd]
+image = "ghcr.io/cross-rs/aarch64-unknown-freebsd:main"
+
+# The cross-rs x86_64-unknown-netbsd image does not copy libexecinfo.so from
+# its NetBSD sysroot, but Rust's NetBSD std links with -lexecinfo. Supply it
+# from the matching NetBSD 10.0 base set (see cross-rs/cross#1345).
+[target.x86_64-unknown-netbsd]
+image = "ghcr.io/cross-rs/x86_64-unknown-netbsd:main"
+pre-build = [
+    "mkdir -p /tmp/netbsd",
+    "curl -fsSLo /tmp/netbsd/base.tar.xz https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-10.0/amd64/binary/sets/base.tar.xz || curl -fsSLo /tmp/netbsd/base.tar.xz https://ftp.uni-erlangen.de/netbsd/NetBSD-10.0/amd64/binary/sets/base.tar.xz",
+    "tar -C /tmp/netbsd -xJf /tmp/netbsd/base.tar.xz ./usr/lib/libexecinfo.so ./usr/lib/libexecinfo.so.0 ./usr/lib/libexecinfo.so.0.0",
+    "cp -a /tmp/netbsd/usr/lib/libexecinfo.so* /usr/local/x86_64-unknown-netbsd/lib/",
+    "rm -rf /tmp/netbsd",
+]

@@ -6,7 +6,47 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-24
+
 ### Added
+- CLI ergonomics and machine-readable output: all commands share one option
+  parser (`--flag value`, `--flag=value`, `--` end-of-options, consistent
+  unknown-option/missing-value errors). `buse info`, `parts`, `ciphers`, `list`
+  and `features` accept `--json` and emit one compact JSON document line
+  (`list --json` wraps raw OS tool output as `{"output": "..."}`). Added
+  `buse features [--json]` and a `features: ...` line in `buse --version`.
+  Built-in help now includes BSD attach/detach targets and corrected vault
+  layout text.
+- Native BSD block frontend: FreeBSD uses `mdconfig -a -t vnode` and
+  `/dev/mdN`, DragonFly and OpenBSD use `vnconfig` (`/dev/vnN`, `/dev/vndNc`),
+  and NetBSD uses `vndconfig -c [-r]` (`/dev/vndNd`). `buse attach` takes a
+  single raw/sparse image file (read-only on FreeBSD and NetBSD; DragonFly and
+  OpenBSD reject `--read-only` and point at `buse nbd --read-only`), with
+  matching `detach` target parsing and `list` via the native tooling. Added
+  root-only `tests/platform_bsd.rs`; FreeBSD/NetBSD targets compile-check and
+  the FreeBSD 15.2 arm64 attach/detach/read-only tests plus default-feature
+  CLI/library suites pass in a QEMU guest.
+- BSD release packages: the release workflow now publishes
+  `buse-freebsd-amd64.tar.gz`, `buse-freebsd-arm64.tar.gz` and
+  `buse-netbsd-amd64.tar.gz` built with the standard `crypto,iscsi,tls`
+  features via `cross`. Added `Cross.toml` to pin all BSD targets to the
+  maintained `:main` images (avoiding cross 0.2.5's 2023 Ubuntu 20.04/glibc
+  defaults), map the published `aarch64-unknown-freebsd` image (not yet in
+  cross 0.2.5's built-in target map), and supply NetBSD `libexecinfo` from the
+  NetBSD 10.0 base set; `overwrite_files: true` lets the release workflow
+  refresh an existing release's assets.
+- Rust library embedding: `buse::open(spec, read_only)` parses any backend spec
+  and returns `Arc<dyn BlockDevice>`; added `docs/LIBRARY.md`,
+  `examples/embed.rs`, `examples/nbd_serve.rs`, rustdoc examples and
+  `tests/library.rs` covering read-only propagation, composed specs and the
+  default `BlockDevice` extension hooks.
+- Documentation audit and generation: `docs/CLI.md` now includes `buse
+  features` and is generated from the standard `crypto,iscsi,tls` build;
+  documented JSON shapes, feature reporting, library embedding, native BSD
+  attach and BSD NBD workflows; added `docs/LIBRARY.md` to README, user guide
+  and developer docs; corrected the vault header description in built-in help
+  and removed duplicate/stale developer-layout rows.
+
 - Offline `vault@` header backup/restore: `buse vault backup-header
   <vault-backend> <out-file>` exports the raw 8 KiB header and `buse vault
   restore-header <backing-backend> <header-file>` validates magic/version/
@@ -251,6 +291,14 @@ All notable changes to `buse` are documented here. The format follows
   beyond raw/fixed VHD is explicitly out of scope (use `qemu-img` or rewrite
   an existing backend).
 
+### Changed
+- `buse --version` now prints the version line followed by `features: ...`
+  (`none` for the bare core); generated docs keep the version line only.
+- `make docs` / `scripts/gen-docs.sh` build with `--features crypto,iscsi,tls`
+  so the CLI reference reflects standard packages.
+- Standard release builds (including the FreeBSD and NetBSD packages) and
+  `make build` use `--features crypto,iscsi,tls`.
+
 ## [0.10.0] - 2026-12-23
 
 ### Added
@@ -474,7 +522,8 @@ All notable changes to `buse` are documented here. The format follows
 - Initial project scaffolding, fixed-VHD helpers and release/CI packaging
   matrix including legacy rust9x Windows targets.
 
-[Unreleased]: https://github.com/guilt/buse/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/guilt/buse/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/guilt/buse/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/guilt/buse/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/guilt/buse/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/guilt/buse/compare/v0.7.0...v0.8.0

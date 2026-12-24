@@ -19,7 +19,7 @@ COMMANDS:
         Defaults to <raw>.vhd; use the same path for <raw> and <out.vhd>
         to append in place.
 
-    info <backend>
+    info <backend> [--json]
         Print size, block size and read-only state of a backend.
 
     nbd <backend> [--listen ADDR] [--unix PATH] [--export NAME] [--read-only]
@@ -34,26 +34,41 @@ COMMANDS:
 
     attach <backend> [--read-only] [--export NAME]
         Attach a backend as an OS block volume:
-          Linux   -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)
-          macOS   -> DiskImages raw image (/dev/diskN)
-          Windows -> VHD/VHDX via Virtual Disk API, or any backend via
-                     iSCSI (--features iscsi; Administrator + MSiSCSI)
+          Linux     -> ublk device /dev/ublkbN (foreground; Ctrl-C detaches)
+          macOS     -> DiskImages raw image (/dev/diskN)
+          FreeBSD   -> md(4) vnode disk via mdconfig (/dev/mdN)
+          DragonFly -> vnode disk via vnconfig (/dev/vnN)
+          NetBSD    -> vnode disk via vndconfig (/dev/vndNd)
+          OpenBSD   -> vnode disk via vnconfig (/dev/vndNc)
+          Windows   -> VHD/VHDX via Virtual Disk API, or any backend via
+                       iSCSI (--features iscsi; Administrator + MSiSCSI)
+        On macOS and the BSDs, attach takes a single raw/sparse image file;
+        serve other topologies with `buse nbd` (or `buse iscsi` with an
+        initiator). Linux supports any backend; Windows uses VHD/VHDX or iSCSI.
 
     detach <target>
         Detach a volume:
-          Linux   -> ublk id or /dev/ublkbN
-          macOS   -> /dev/diskN
-          Windows -> .vhd/.vhdx path, backend spec, iSCSI target IQN, or
-                     \\\\.\\PhysicalDriveN
+          Linux     -> ublk id or /dev/ublkbN
+          macOS     -> /dev/diskN
+          FreeBSD   -> mdn, /dev/mdN or a unit number
+          DragonFly -> vnN or /dev/vnN
+          NetBSD    -> vndN or /dev/vndNd
+          OpenBSD   -> vndN or /dev/vndNc
+          Windows   -> .vhd/.vhdx path, backend spec, iSCSI target IQN, or
+                       \\\\.\\PhysicalDriveN
 
-    list
-        List attached volumes using the OS tooling (alias: ls).
+    list [--json]
+        List attached volumes using the OS tooling (alias: ls); --json wraps
+        the raw tool output as {\"output\": \"...\"}.
 
-    ciphers
+    ciphers [--json]
         List supported encryption ciphers, key lengths, modes, audit/hardware
         status, availability and aliases.
 
-    parts <backend>
+    features [--json]
+        Report compiled optional features (crypto, iscsi, tls).
+
+    parts <backend> [--json]
         Probe a backend for GPT, MBR, APM, BSD disklabel/disklabel64 or Sun
         VTOC and print scheme, sector size, optional disk id and partitions
         (index, type, name, start offset, size, boot, raw flags).
@@ -96,8 +111,9 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         any t of N shares reconstruct; writes
                                         update all members; 2..255 members)
     vault@CIPHER:<pass|mlkem768|x25519-mlkem768>:\"<key-spec>\":(<image>)
-                                        native authenticated volume with 4 KiB
-                                        header + key slots (crypto feature; pass =
+                                        native authenticated volume with 8 KiB
+                                        header + up to 3 key slots + ML-DSA-65
+                                        signature (crypto feature; pass =
                                         Argon2id, mlkem768 = ML-KEM-768 PQC,
                                         x25519-mlkem768 = hybrid PQ slot; run
                                         `buse init` once before reading)
@@ -162,6 +178,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
 KEY SPECS (for enc@.../aead@.../vault/luks/bitlocker/filevault/veracrypt/qcow2@key; prefer env:/file: over inline keys):
     hex:<hex>   base64:<b64> | b64:<b64>   env:<VAR>
     file:<path>   utf8:<text> | text:<text>
+    shares@<t>:<path>,<path>,...   threshold share files from `buse shares split`
     (plain hex/base64 also accepted; e.g. enc@aes-256-xts:env:BUSE_KEY:(file:disk.img);
      LUKS accepts several quoted passphrases joined by '+', e.g.
      luks:\"utf8:old\"+\"utf8:new\":(file:disk.img))
@@ -185,43 +202,196 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn need_arg(args: &[String], i: &mut usize, flag: &str) -> buse::Result<String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| buse::Error::invalid(format!("missing value for {flag}")))
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-fn cmd_create(args: &[String]) -> buse::Result<()> {
-    let mut path: Option<String> = None;
-    let mut size: Option<u64> = None;
-    let mut vhd_flag = false;
+fn json_optional_string(value: Option<&str>) -> String {
+    value.map(json_string).unwrap_or_else(|| "null".to_string())
+}
+
+fn feature_table() -> [(&'static str, bool, &'static str); 3] {
+    [
+        (
+            "crypto",
+            cfg!(feature = "crypto"),
+            "encryption layer (enc/aead/split/vault, key specs)",
+        ),
+        (
+            "iscsi",
+            cfg!(feature = "iscsi"),
+            "iSCSI target (`buse iscsi`)",
+        ),
+        (
+            "tls",
+            cfg!(feature = "tls"),
+            "NBD TLS/mTLS (`buse nbd --tls-*`, `nbds://`)",
+        ),
+    ]
+}
+
+fn features_label() -> String {
+    let enabled: Vec<&str> = feature_table()
+        .into_iter()
+        .filter(|(_, enabled, _)| *enabled)
+        .map(|(name, _, _)| name)
+        .collect();
+    if enabled.is_empty() {
+        "none".to_string()
+    } else {
+        enabled.join(",")
+    }
+}
+
+/// Description of one long option accepted by a CLI command.
+#[derive(Clone, Copy)]
+struct OptDef {
+    key: &'static str,
+    names: &'static [&'static str],
+    takes_value: bool,
+}
+
+const OPT_JSON: OptDef = OptDef {
+    key: "json",
+    names: &["--json"],
+    takes_value: false,
+};
+
+const OPT_READ_ONLY: OptDef = OptDef {
+    key: "read_only",
+    names: &["--read-only", "--readonly"],
+    takes_value: false,
+};
+
+const OPT_EXPORT: OptDef = OptDef {
+    key: "export",
+    names: &["--export"],
+    takes_value: true,
+};
+
+/// Normalized result of parsing a command's arguments.
+#[derive(Debug, Default)]
+struct ParsedArgs {
+    flags: Vec<&'static str>,
+    values: Vec<(&'static str, String)>,
+    positionals: Vec<String>,
+}
+
+impl ParsedArgs {
+    fn flag(&self, key: &str) -> bool {
+        self.flags.contains(&key)
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn single_positional(&self, required: &str, multiple: &str) -> buse::Result<String> {
+        match self.positionals.as_slice() {
+            [] => Err(buse::Error::invalid(required)),
+            [only] => Ok(only.clone()),
+            _ => Err(buse::Error::invalid(multiple)),
+        }
+    }
+
+    fn no_positionals(&self, message: &str) -> buse::Result<()> {
+        if self.positionals.is_empty() {
+            Ok(())
+        } else {
+            Err(buse::Error::invalid(message))
+        }
+    }
+}
+
+/// Parse options (`--flag`, `--key value`, `--key=value`, `-q`) and
+/// positionals for a command. `--` ends option parsing.
+fn parse_args(args: &[String], opts: &[OptDef]) -> buse::Result<ParsedArgs> {
+    let mut parsed = ParsedArgs::default();
     let mut i = 0;
+    let mut positional_only = false;
     while i < args.len() {
-        match args[i].as_str() {
-            "--size" => {
-                let v = need_arg(args, &mut i, "--size")?;
-                size = Some(parse_size(&v)?);
-            }
-            "--vhd" => vhd_flag = true,
-            s if s.starts_with("--size=") => {
-                size = Some(parse_size(&s["--size=".len()..])?);
-            }
-            s if s.starts_with('-') => {
-                return Err(buse::Error::invalid(format!("unknown option: {s}")));
-            }
-            s => {
-                if path.is_some() {
-                    return Err(buse::Error::invalid("create takes one path"));
+        let arg = &args[i];
+        if positional_only || arg == "-" || !arg.starts_with('-') {
+            parsed.positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        let def = opts
+            .iter()
+            .find(|opt| opt.names.contains(&name))
+            .ok_or_else(|| buse::Error::invalid(format!("unknown option: {arg}")))?;
+        if def.takes_value {
+            let value = match inline {
+                Some(value) => value.to_string(),
+                None => {
+                    i += 1;
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| buse::Error::invalid(format!("missing value for {name}")))?
                 }
-                path = Some(s.to_string());
-            }
+            };
+            parsed.values.push((def.key, value));
+        } else if inline.is_some() {
+            return Err(buse::Error::invalid(format!(
+                "option {name} does not take a value"
+            )));
+        } else {
+            parsed.flags.push(def.key);
         }
         i += 1;
     }
-    let path = path.ok_or_else(|| buse::Error::invalid("create requires <path>"))?;
-    let size = size.ok_or_else(|| buse::Error::invalid("create requires --size"))?;
-    if vhd_flag {
+    Ok(parsed)
+}
+
+fn cmd_create(args: &[String]) -> buse::Result<()> {
+    let parsed = parse_args(
+        args,
+        &[
+            OptDef {
+                key: "size",
+                names: &["--size"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "vhd",
+                names: &["--vhd"],
+                takes_value: false,
+            },
+        ],
+    )?;
+    let path = parsed.single_positional("create requires <path>", "create takes one path")?;
+    let size_str = parsed
+        .value("size")
+        .ok_or_else(|| buse::Error::invalid("create requires --size"))?;
+    let size = parse_size(size_str)?;
+    if parsed.flag("vhd") {
         let disk_size = vhd::create_empty_fixed_vhd(&path, size)?;
         println!(
             "created fixed VHD {path} (disk {} bytes, {})",
@@ -241,15 +411,19 @@ fn cmd_create(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_make_vhd(args: &[String]) -> buse::Result<()> {
-    if args.is_empty() || args.len() > 2 {
+    let parsed = parse_args(args, &[])?;
+    let raw = parsed
+        .positionals
+        .first()
+        .ok_or_else(|| buse::Error::invalid("make-vhd requires <raw> [out.vhd]"))?;
+    if parsed.positionals.len() > 2 {
         return Err(buse::Error::invalid("make-vhd requires <raw> [out.vhd]"));
     }
-    let raw = &args[0];
-    let out = if args.len() == 2 {
-        args[1].clone()
-    } else {
-        format!("{raw}.vhd")
-    };
+    let out = parsed
+        .positionals
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| format!("{raw}.vhd"));
     let disk_size = vhd::create_fixed_vhd_from_raw(raw, &out)?;
     println!(
         "created fixed VHD {out} from {raw} (disk {} bytes, {})",
@@ -260,11 +434,21 @@ fn cmd_make_vhd(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_info(args: &[String]) -> buse::Result<()> {
-    let spec_str = args
-        .first()
-        .ok_or_else(|| buse::Error::invalid("info requires <backend>"))?;
-    let spec = BackendSpec::parse(spec_str)?;
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    let spec_str = parsed.single_positional("info requires <backend>", "info takes one backend")?;
+    let spec = BackendSpec::parse(&spec_str)?;
     let dev = spec.open(true)?;
+    if parsed.flag("json") {
+        println!(
+            "{{\"backend\":{},\"size\":{},\"human_size\":{},\"block_size\":{},\"read_only\":{}}}",
+            json_string(&spec_str),
+            dev.size(),
+            json_string(&human_size(dev.size())),
+            dev.block_size(),
+            dev.read_only()
+        );
+        return Ok(());
+    }
     println!("backend: {spec_str}");
     println!("size: {} bytes ({})", dev.size(), human_size(dev.size()));
     println!("block_size: {}", dev.block_size());
@@ -273,54 +457,56 @@ fn cmd_info(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_nbd(args: &[String]) -> buse::Result<()> {
-    let mut spec_str: Option<String> = None;
-    let mut listen = "127.0.0.1:10809".to_string();
-    let mut unix_path: Option<String> = None;
-    let mut export = "buse".to_string();
-    let mut read_only = false;
-    let mut tls_cert: Option<String> = None;
-    let mut tls_key: Option<String> = None;
-    let mut tls_client_ca: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--listen" => listen = need_arg(args, &mut i, "--listen")?,
-            "--unix" => unix_path = Some(need_arg(args, &mut i, "--unix")?),
-            "--export" => export = need_arg(args, &mut i, "--export")?,
-            "--tls-cert" => tls_cert = Some(need_arg(args, &mut i, "--tls-cert")?),
-            "--tls-key" => tls_key = Some(need_arg(args, &mut i, "--tls-key")?),
-            "--tls-client-ca" => tls_client_ca = Some(need_arg(args, &mut i, "--tls-client-ca")?),
-            "--read-only" | "--readonly" => read_only = true,
-            s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
-            s if s.starts_with("--unix=") => unix_path = Some(s["--unix=".len()..].to_string()),
-            s if s.starts_with("--export=") => export = s["--export=".len()..].to_string(),
-            s if s.starts_with("--tls-cert=") => {
-                tls_cert = Some(s["--tls-cert=".len()..].to_string())
-            }
-            s if s.starts_with("--tls-key=") => tls_key = Some(s["--tls-key=".len()..].to_string()),
-            s if s.starts_with("--tls-client-ca=") => {
-                tls_client_ca = Some(s["--tls-client-ca=".len()..].to_string())
-            }
-            s if s.starts_with('-') => {
-                return Err(buse::Error::invalid(format!("unknown option: {s}")));
-            }
-            s => {
-                if spec_str.is_some() {
-                    return Err(buse::Error::invalid("nbd takes one backend"));
-                }
-                spec_str = Some(s.to_string());
-            }
-        }
-        i += 1;
-    }
-    let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("nbd requires <backend>"))?;
+    let parsed = parse_args(
+        args,
+        &[
+            OptDef {
+                key: "listen",
+                names: &["--listen"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "unix",
+                names: &["--unix"],
+                takes_value: true,
+            },
+            OPT_EXPORT,
+            OPT_READ_ONLY,
+            OptDef {
+                key: "tls_cert",
+                names: &["--tls-cert"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "tls_key",
+                names: &["--tls-key"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "tls_client_ca",
+                names: &["--tls-client-ca"],
+                takes_value: true,
+            },
+        ],
+    )?;
+    let spec_str = parsed.single_positional("nbd requires <backend>", "nbd takes one backend")?;
+    let listen = parsed
+        .value("listen")
+        .unwrap_or("127.0.0.1:10809")
+        .to_string();
+    let unix_path = parsed.value("unix").map(str::to_string);
+    let export = parsed.value("export").unwrap_or("buse").to_string();
+    let read_only = parsed.flag("read_only");
+    let mut tls_cert = parsed.value("tls_cert").map(str::to_string);
+    let mut tls_key = parsed.value("tls_key").map(str::to_string);
+    let tls_client_ca = parsed.value("tls_client_ca").map(str::to_string);
     let spec = BackendSpec::parse(&spec_str)?;
     let dev = spec.open(read_only)?;
     #[cfg(feature = "tls")]
     let mut server = NbdServer::new(dev, export.clone(), read_only);
     #[cfg(not(feature = "tls"))]
     let server = NbdServer::new(dev, export.clone(), read_only);
-    match (tls_cert, tls_key) {
+    match (tls_cert.take(), tls_key.take()) {
         (Some(cert), Some(key)) => {
             #[cfg(feature = "tls")]
             {
@@ -372,103 +558,157 @@ fn cmd_nbd(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_attach(args: &[String]) -> buse::Result<()> {
-    let mut spec_str: Option<String> = None;
-    let mut read_only = false;
-    let mut export = "buse".to_string();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--read-only" | "--readonly" => read_only = true,
-            "--export" => export = need_arg(args, &mut i, "--export")?,
-            s if s.starts_with("--export=") => export = s["--export=".len()..].to_string(),
-            s if s.starts_with('-') => {
-                return Err(buse::Error::invalid(format!("unknown option: {s}")));
-            }
-            s => {
-                if spec_str.is_some() {
-                    return Err(buse::Error::invalid("attach takes one backend"));
-                }
-                spec_str = Some(s.to_string());
-            }
-        }
-        i += 1;
-    }
-    let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("attach requires <backend>"))?;
+    let parsed = parse_args(args, &[OPT_READ_ONLY, OPT_EXPORT])?;
+    let spec_str =
+        parsed.single_positional("attach requires <backend>", "attach takes one backend")?;
+    let export = parsed.value("export").unwrap_or("buse");
     let spec = BackendSpec::parse(&spec_str)?;
-    platform::attach(&spec, read_only, &export)
+    platform::attach(&spec, parsed.flag("read_only"), export)
 }
 
 fn cmd_detach(args: &[String]) -> buse::Result<()> {
-    let target = args
-        .first()
-        .ok_or_else(|| buse::Error::invalid("detach requires <target>"))?;
-    platform::detach(target)
+    let parsed = parse_args(args, &[])?;
+    let target = parsed.single_positional("detach requires <target>", "detach takes one target")?;
+    platform::detach(&target)
 }
 
 #[cfg(feature = "iscsi")]
 fn cmd_iscsi(args: &[String]) -> buse::Result<()> {
-    let mut spec_str: Option<String> = None;
-    let mut listen = String::from("127.0.0.1:3260");
-    let mut target_name = String::from("iqn.2026-12.buse:disk");
-    let mut log_file: Option<String> = None;
-    let mut read_only = false;
-    let mut quiet = false;
-    let set_spec = |value: String, spec_str: &mut Option<String>| -> buse::Result<()> {
-        if spec_str.replace(value).is_some() {
-            return Err(buse::Error::invalid("iscsi: takes exactly one backend"));
-        }
-        Ok(())
-    };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--spec" => {
-                let value = need_arg(args, &mut i, "--spec")?;
-                set_spec(value, &mut spec_str)?;
-            }
-            "--listen" => listen = need_arg(args, &mut i, "--listen")?,
-            "--bind" => listen = need_arg(args, &mut i, "--bind")?,
-            "--target" => target_name = need_arg(args, &mut i, "--target")?,
-            "--log-file" => log_file = Some(need_arg(args, &mut i, "--log-file")?),
-            "--read-only" | "--readonly" => read_only = true,
-            "--quiet" | "-q" => quiet = true,
-            s if s.starts_with("--spec=") => {
-                set_spec(s["--spec=".len()..].to_string(), &mut spec_str)?;
-            }
-            s if s.starts_with("--listen=") => listen = s["--listen=".len()..].to_string(),
-            s if s.starts_with("--bind=") => listen = s["--bind=".len()..].to_string(),
-            s if s.starts_with("--target=") => target_name = s["--target=".len()..].to_string(),
-            s if s.starts_with("--log-file=") => {
-                log_file = Some(s["--log-file=".len()..].to_string());
-            }
-            s if s.starts_with('-') => {
-                return Err(buse::Error::invalid(format!("iscsi: unknown option '{s}'")));
-            }
-            s => set_spec(s.to_string(), &mut spec_str)?,
-        }
-        i += 1;
+    let parsed = parse_args(
+        args,
+        &[
+            OptDef {
+                key: "spec",
+                names: &["--spec"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "listen",
+                names: &["--listen", "--bind"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "target",
+                names: &["--target"],
+                takes_value: true,
+            },
+            OptDef {
+                key: "log_file",
+                names: &["--log-file"],
+                takes_value: true,
+            },
+            OPT_READ_ONLY,
+            OptDef {
+                key: "quiet",
+                names: &["--quiet", "-q"],
+                takes_value: false,
+            },
+        ],
+    )?;
+    let mut specs = parsed.positionals.clone();
+    if let Some(spec) = parsed.value("spec") {
+        specs.push(spec.to_string());
     }
-    let spec_str = spec_str.ok_or_else(|| buse::Error::invalid("iscsi: missing <backend>"))?;
+    let spec_str = match specs.as_slice() {
+        [] => return Err(buse::Error::invalid("iscsi: missing <backend>")),
+        [only] => only.clone(),
+        _ => return Err(buse::Error::invalid("iscsi: takes exactly one backend")),
+    };
+    let listen = parsed.value("listen").unwrap_or("127.0.0.1:3260");
+    let target_name = parsed.value("target").unwrap_or("iqn.2026-12.buse:disk");
+    let log_file = parsed.value("log_file");
+    let read_only = parsed.flag("read_only");
+    let quiet = parsed.flag("quiet");
     let spec = buse::backends::BackendSpec::parse(&spec_str)?;
     let dev = spec.open(read_only)?;
     if !quiet {
         println!("serving {spec_str} as iSCSI target '{target_name}' on {listen}");
     }
-    buse::iscsi::serve_with_log(
-        dev,
-        &listen,
-        &target_name,
-        log_file.as_deref().map(std::path::Path::new),
-    )
+    buse::iscsi::serve_with_log(dev, listen, target_name, log_file.map(std::path::Path::new))
 }
 
-fn cmd_list() -> buse::Result<()> {
-    print!("{}", platform::list()?);
+fn cmd_list(args: &[String]) -> buse::Result<()> {
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    parsed.no_positionals("list takes no arguments")?;
+    let output = platform::list()?;
+    if parsed.flag("json") {
+        println!("{{\"output\":{}}}", json_string(&output));
+    } else {
+        print!("{output}");
+    }
     Ok(())
 }
 
-fn cmd_ciphers() -> buse::Result<()> {
+fn cmd_features(args: &[String]) -> buse::Result<()> {
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    parsed.no_positionals("features takes no arguments")?;
+    let rows = feature_table();
+    if parsed.flag("json") {
+        let mut out = String::from("{");
+        for (i, (name, enabled, _)) in rows.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("\"{name}\":{enabled}"));
+        }
+        out.push('}');
+        println!("{out}");
+        return Ok(());
+    }
+    println!("{:<8} {:<8} PURPOSE", "FEATURE", "ENABLED");
+    for (name, enabled, purpose) in rows {
+        println!(
+            "{name:<8} {:<8} {purpose}",
+            if enabled { "yes" } else { "no" }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ciphers(args: &[String]) -> buse::Result<()> {
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    parsed.no_positionals("ciphers takes no arguments")?;
     let available = cfg!(feature = "crypto");
+    if parsed.flag("json") {
+        let mut rows: Vec<String> = Vec::new();
+        for c in CIPHERS {
+            rows.push(format!(
+                "{{\"name\":{},\"key_len\":{},\"mode\":{},\"audit\":{},\"hardware\":{},\"available\":{},\"aliases\":[{}]}}",
+                json_string(c.name),
+                c.key_len,
+                json_string(c.mode.as_str()),
+                json_string(c.audit.as_str()),
+                json_string(c.hardware.as_str()),
+                available,
+                c.aliases
+                    .iter()
+                    .map(|a| json_string(a))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        for c in AEAD_CIPHERS {
+            rows.push(format!(
+                "{{\"name\":{},\"key_len\":{},\"mode\":\"aead\",\"audit\":{},\"hardware\":{},\"available\":{},\"aliases\":[{}]}}",
+                json_string(c.name),
+                c.key_len,
+                json_string(c.audit.as_str()),
+                json_string(c.hardware.as_str()),
+                available,
+                c.aliases
+                    .iter()
+                    .map(|a| json_string(a))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        println!(
+            "{{\"available\":{},\"ciphers\":[{}]}}",
+            available,
+            rows.join(",")
+        );
+        return Ok(());
+    }
     println!(
         "{:<20} {:>4} {:<14} {:<9} {:<12} {:<10} ALIASES",
         "CIPHER", "KEY", "MODE", "AUDIT", "HARDWARE", "AVAILABLE"
@@ -515,48 +755,31 @@ fn cmd_shares(args: &[String]) -> buse::Result<()> {
             "shares requires: shares split <key-spec> --threshold <t> <out1> <out2> ...",
         ));
     }
-    let mut key_spec = None;
-    let mut threshold = None;
-    let mut outputs = Vec::new();
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--threshold" => {
-                let value = need_arg(args, &mut i, "--threshold")?;
-                threshold = Some(value.parse::<usize>().map_err(|_| {
-                    buse::Error::invalid(format!("shares: invalid threshold '{value}'"))
-                })?);
-            }
-            s if s.starts_with("--threshold=") => {
-                let value = &s["--threshold=".len()..];
-                threshold = Some(value.parse::<usize>().map_err(|_| {
-                    buse::Error::invalid(format!("shares: invalid threshold '{value}'"))
-                })?);
-            }
-            s if s.starts_with('-') => {
-                return Err(buse::Error::invalid(format!(
-                    "shares: unknown option '{s}'"
-                )));
-            }
-            s => {
-                if key_spec.is_none() {
-                    key_spec = Some(s.to_string());
-                } else {
-                    outputs.push(s.to_string());
-                }
-            }
-        }
-        i += 1;
+    let mut parsed = parse_args(
+        &args[1..],
+        &[OptDef {
+            key: "threshold",
+            names: &["--threshold"],
+            takes_value: true,
+        }],
+    )?;
+    let mut positionals = std::mem::take(&mut parsed.positionals);
+    if positionals.is_empty() {
+        return Err(buse::Error::invalid("shares split requires <key-spec>"));
     }
-    let key_spec =
-        key_spec.ok_or_else(|| buse::Error::invalid("shares split requires <key-spec>"))?;
-    let threshold =
-        threshold.ok_or_else(|| buse::Error::invalid("shares split requires --threshold <t>"))?;
-    if outputs.is_empty() {
+    let key_spec = positionals.remove(0);
+    if positionals.is_empty() {
         return Err(buse::Error::invalid(
             "shares split requires at least two output share paths",
         ));
     }
+    let threshold_str = parsed
+        .value("threshold")
+        .ok_or_else(|| buse::Error::invalid("shares split requires --threshold <t>"))?;
+    let threshold = threshold_str.parse::<usize>().map_err(|_| {
+        buse::Error::invalid(format!("shares: invalid threshold '{threshold_str}'"))
+    })?;
+    let outputs = positionals;
     let secret = buse::keys::KeySpec::parse(&key_spec)?.resolve()?;
     let files = buse::keys::split_secret(&secret, threshold, outputs.len())?;
     for (path, bytes) in outputs.iter().zip(files) {
@@ -570,6 +793,13 @@ fn cmd_shares(args: &[String]) -> buse::Result<()> {
         key_spec
     );
     Ok(())
+}
+
+#[cfg(not(feature = "crypto"))]
+fn cmd_shares(_args: &[String]) -> buse::Result<()> {
+    Err(buse::Error::unsupported(
+        "shares: requires the 'crypto' feature to generate random shares",
+    ))
 }
 
 #[cfg(not(feature = "crypto"))]
@@ -675,10 +905,9 @@ fn cmd_vault(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_init(args: &[String]) -> buse::Result<()> {
-    let spec_str = args
-        .first()
-        .ok_or_else(|| buse::Error::invalid("init requires <backend>"))?;
-    let spec = BackendSpec::parse(spec_str)?;
+    let parsed = parse_args(args, &[])?;
+    let spec_str = parsed.single_positional("init requires <backend>", "init takes one backend")?;
+    let spec = BackendSpec::parse(&spec_str)?;
     let dev = spec.open(false)?;
     dev.initialize()?;
     println!("initialized {spec_str}");
@@ -686,12 +915,45 @@ fn cmd_init(args: &[String]) -> buse::Result<()> {
 }
 
 fn cmd_parts(args: &[String]) -> buse::Result<()> {
-    let spec_str = args
-        .first()
-        .ok_or_else(|| buse::Error::invalid("parts requires <backend>"))?;
-    let spec = BackendSpec::parse(spec_str)?;
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    let spec_str =
+        parsed.single_positional("parts requires <backend>", "parts takes one backend")?;
+    let spec = BackendSpec::parse(&spec_str)?;
     let dev = spec.open(true)?;
     let table = buse::volumes::probe(&*dev)?;
+    if parsed.flag("json") {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"backend\":{},", json_string(&spec_str)));
+        out.push_str(&format!(
+            "\"scheme\":{},",
+            json_string(table.scheme.as_str())
+        ));
+        out.push_str(&format!("\"sector_size\":{},", table.sector_size));
+        out.push_str(&format!(
+            "\"disk_id\":{},",
+            json_optional_string(table.disk_id.as_deref())
+        ));
+        out.push_str("\"partitions\":[");
+        for (i, p) in table.partitions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"index\":{},\"type_id\":{},\"type_name\":{},\"name\":{},\"start\":{},\"size\":{},\"bootable\":{},\"flags\":{}}}",
+                p.index,
+                json_string(&p.type_id),
+                json_optional_string(p.type_name.as_deref()),
+                json_optional_string(p.name.as_deref()),
+                p.start,
+                p.len,
+                p.bootable,
+                p.flags
+            ));
+        }
+        out.push_str("]}");
+        println!("{out}");
+        return Ok(());
+    }
     println!("scheme: {}", table.scheme.as_str());
     println!("sector_size: {}", table.sector_size);
     if let Some(id) = &table.disk_id {
@@ -732,6 +994,7 @@ fn run(args: &[String]) -> buse::Result<()> {
     }
     if args[0] == "-V" || args[0] == "--version" {
         println!("buse {}", env!("CARGO_PKG_VERSION"));
+        println!("features: {}", features_label());
         return Ok(());
     }
     match args[0].as_str() {
@@ -747,17 +1010,13 @@ fn run(args: &[String]) -> buse::Result<()> {
         )),
         "attach" => cmd_attach(&args[1..]),
         "detach" => cmd_detach(&args[1..]),
-        "list" | "ls" => cmd_list(),
-        "ciphers" => cmd_ciphers(),
+        "list" | "ls" => cmd_list(&args[1..]),
+        "ciphers" => cmd_ciphers(&args[1..]),
+        "features" => cmd_features(&args[1..]),
         "parts" => cmd_parts(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "vault" => cmd_vault(&args[1..]),
-        #[cfg(feature = "crypto")]
         "shares" => cmd_shares(&args[1..]),
-        #[cfg(not(feature = "crypto"))]
-        "shares" => Err(buse::Error::unsupported(
-            "shares: requires the 'crypto' feature to generate random shares",
-        )),
         other => Err(buse::Error::invalid(format!(
             "unknown command '{other}' (try --help)"
         ))),
@@ -772,5 +1031,61 @@ fn main() -> ExitCode {
             eprintln!("buse: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_string_escapes_special_characters() {
+        assert_eq!(
+            json_string("a\"b\\c\n\r\t\u{1}"),
+            "\"a\\\"b\\\\c\\n\\r\\t\\u0001\""
+        );
+        assert_eq!(json_optional_string(None), "null");
+        assert_eq!(json_optional_string(Some("x")), "\"x\"");
+    }
+
+    #[test]
+    fn option_parser_handles_equals_and_terminator() {
+        let args = vec![
+            "--json".to_string(),
+            "--export=data".to_string(),
+            "--".to_string(),
+            "--not-an-option".to_string(),
+        ];
+        let parsed = parse_args(&args, &[OPT_JSON, OPT_EXPORT]).unwrap();
+        assert!(parsed.flag("json"));
+        assert_eq!(parsed.value("export"), Some("data"));
+        assert_eq!(parsed.positionals, vec!["--not-an-option".to_string()]);
+
+        let err = parse_args(&["--json=1".to_string()], &[OPT_JSON]).unwrap_err();
+        assert!(err.to_string().contains("does not take a value"));
+        let err = parse_args(&["--export".to_string()], &[OPT_EXPORT]).unwrap_err();
+        assert!(err.to_string().contains("missing value"));
+        let err = parse_args(&["--bogus".to_string()], &[OPT_JSON]).unwrap_err();
+        assert!(err.to_string().contains("unknown option: --bogus"));
+    }
+
+    #[test]
+    fn features_label_lists_only_enabled_features() {
+        let mut expected = Vec::new();
+        if cfg!(feature = "crypto") {
+            expected.push("crypto");
+        }
+        if cfg!(feature = "iscsi") {
+            expected.push("iscsi");
+        }
+        if cfg!(feature = "tls") {
+            expected.push("tls");
+        }
+        let expected = if expected.is_empty() {
+            "none".to_string()
+        } else {
+            expected.join(",")
+        };
+        assert_eq!(features_label(), expected);
     }
 }

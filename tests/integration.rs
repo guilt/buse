@@ -439,7 +439,8 @@ fn cli_help_version_create_make_vhd_and_info() {
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
     for needle in [
-        "create", "info", "nbd", "iscsi", "attach", "ciphers", "parts", "gpt@N",
+        "create", "info", "nbd", "iscsi", "attach", "ciphers", "parts", "gpt@N", "features",
+        "--json", "FreeBSD", "vault@", "8 KiB",
     ] {
         assert!(help.contains(needle), "help missing {needle}: {help}");
     }
@@ -946,4 +947,181 @@ fn cli_nbd_tls_serves_backend() {
     let mut buf = [0u8; 7];
     client.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf, b"cli tls");
+}
+
+#[test]
+fn cli_features_version_and_shared_parser() {
+    let bin = env!("CARGO_BIN_EXE_buse");
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let version = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        version.contains(&format!("buse {}", env!("CARGO_PKG_VERSION"))),
+        "{version}"
+    );
+    let mut enabled = Vec::new();
+    if cfg!(feature = "crypto") {
+        enabled.push("crypto");
+    }
+    if cfg!(feature = "iscsi") {
+        enabled.push("iscsi");
+    }
+    if cfg!(feature = "tls") {
+        enabled.push("tls");
+    }
+    let expected_features = if enabled.is_empty() {
+        "none".to_string()
+    } else {
+        enabled.join(",")
+    };
+    assert!(
+        version.contains(&format!("features: {expected_features}")),
+        "{version}"
+    );
+
+    let out = std::process::Command::new(bin)
+        .args(["features", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!(
+            "{{\"crypto\":{},\"iscsi\":{},\"tls\":{}}}",
+            cfg!(feature = "crypto"),
+            cfg!(feature = "iscsi"),
+            cfg!(feature = "tls")
+        )
+    );
+
+    let out = std::process::Command::new(bin)
+        .arg("features")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let table = String::from_utf8_lossy(&out.stdout);
+    for name in ["crypto", "iscsi", "tls", "PURPOSE"] {
+        assert!(table.contains(name), "{table}");
+    }
+
+    // Options can appear before or after the backend and `--` ends options.
+    let out = std::process::Command::new(bin)
+        .args(["info", "--json", "--", "mem:4K"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "{\"backend\":\"mem:4K\",\"size\":4096,\"human_size\":\"4.00 KiB\",\"block_size\":512,\"read_only\":true}"
+    );
+
+    let out = std::process::Command::new(bin)
+        .args(["info", "--bogus", "mem:4K"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option: --bogus"));
+
+    let out = std::process::Command::new(bin)
+        .args(["info", "mem:4K", "--json=1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not take a value"));
+
+    let out = std::process::Command::new(bin)
+        .args(["info", "mem:4K", "mem:8K"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("info takes one backend"));
+
+    let out = std::process::Command::new(bin)
+        .args(["create", "unused.img"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("create requires --size"));
+}
+
+#[test]
+fn cli_parts_and_ciphers_json() {
+    let bin = env!("CARGO_BIN_EXE_buse");
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/partitions/disklabel-le.img");
+    let out = std::process::Command::new(bin)
+        .args(["parts", "--json", &format!("file:{}", fixture.display())])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "\"scheme\":\"disklabel\"",
+        "\"sector_size\":512",
+        "\"disk_id\":\"canary-le\"",
+        "\"partitions\":[",
+        "\"index\":1",
+        "\"type_name\":\"4.3BSD\"",
+        "\"name\":\"a\"",
+        "\"start\":4096",
+        "\"size\":16384",
+        "\"bootable\":false",
+        "\"flags\":",
+    ] {
+        assert!(json.contains(needle), "missing {needle} in {json}");
+    }
+
+    let out = std::process::Command::new(bin)
+        .args(["ciphers", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json = String::from_utf8_lossy(&out.stdout);
+    let available = cfg!(feature = "crypto");
+    assert!(
+        json.contains(&format!("\"available\":{available},\"ciphers\":[")),
+        "{json}"
+    );
+    for needle in [
+        "\"name\":\"aes-256-xts\"",
+        "\"name\":\"aes-256-gcm\"",
+        "\"mode\":\"aead\"",
+        "\"aliases\":[\"aes256-xts\"]",
+        "\"aliases\":[\"chacha20poly1305\"]",
+    ] {
+        assert!(json.contains(needle), "missing {needle} in {json}");
+    }
+}
+
+#[test]
+fn cli_list_json_when_available() {
+    let bin = env!("CARGO_BIN_EXE_buse");
+    let plain = std::process::Command::new(bin)
+        .arg("list")
+        .output()
+        .unwrap();
+    if !plain.status.success() {
+        // Platforms without the OS listing tool (e.g. Linux without ublk).
+        return;
+    }
+    let out = std::process::Command::new(bin)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.starts_with("{\"output\":\""), "{json}");
+    assert!(json.trim_end().ends_with("\"}"), "{json}");
 }

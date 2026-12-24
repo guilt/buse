@@ -4,7 +4,8 @@ Task-oriented guide to using `buse`: create backends, inspect and slice them,
 serve them over NBD, attach them as OS block devices, compose RAID or
 encrypted layers, and find quick fixes when something does not work.
 
-- [CLI reference](CLI.md) — generated `--help` and cipher registry output
+- [CLI reference](CLI.md) — generated `--help`, `features` and cipher registry output
+- [Library API](LIBRARY.md) — embedding buse in Rust (`buse::open`, drivers, NBD server/client)
 - [Developing](DEVELOP.md) — architecture, tests, CI, release process
 - [Project overview](../README.md)
 
@@ -24,7 +25,9 @@ encrypted layers, and find quick fixes when something does not work.
 ### Install
 
 Download a package from [Releases](https://github.com/guilt/buse/releases), or
-build locally:
+build locally. Prebuilt packages cover Linux (amd64/arm64), macOS
+(Intel/Apple Silicon), Windows 10+ (amd64), FreeBSD (amd64/arm64) and NetBSD
+(amd64); DragonFly BSD and OpenBSD build from source:
 
 ```sh
 make build                 # release binary with crypto + iscsi + tls features
@@ -63,6 +66,11 @@ buse attach disk.raw
 buse create disk.raw --size 64M
 buse attach disk.raw
 buse detach disk.raw
+
+# FreeBSD / DragonFly / NetBSD / OpenBSD (root): prints /dev/mdN, /dev/vnN,
+# /dev/vndNd or /dev/vndNc
+sudo buse attach disk.raw
+sudo buse detach md0
 ```
 
 A RAM disk works without creating any files:
@@ -70,6 +78,13 @@ A RAM disk works without creating any files:
 ```sh
 buse info mem:64M
 buse nbd mem:64M --listen 127.0.0.1:10809 --export ram
+```
+
+Machine-readable output and feature checks:
+
+```sh
+buse info --json mem:64M
+buse features --json
 ```
 
 ## 2. How buse works
@@ -142,11 +157,12 @@ VHD footer in place.
 ### `info`
 
 ```text
-buse info <backend>
+buse info <backend> [--json]
 ```
 
 Prints backend size, block size, and read-only state. It opens the backend
-read-only, so `read_only: true` is expected.
+read-only, so `read_only: true` is expected. With `--json`, emits a single-line
+JSON object (see [JSON output](#json-output)).
 
 ### `nbd`
 
@@ -203,11 +219,20 @@ Attaches a backend as an OS block device:
   (`/dev/ublkbN`). Runs in the foreground; Ctrl-C detaches.
 - **macOS:** attaches a raw/sparse image file with DiskImages and prints
   `/dev/diskN`.
+- **FreeBSD / DragonFly / NetBSD / OpenBSD:** attaches a raw/sparse image file
+  as a native vnode disk through `mdconfig` (FreeBSD), `vnconfig` (DragonFly
+  and OpenBSD) or `vndconfig` (NetBSD), and prints `/dev/mdN`, `/dev/vnN`,
+  `/dev/vndNd` or `/dev/vndNc`. Requires root. FreeBSD and NetBSD support
+  `--read-only`; see [BSDs](#bsds).
 - **Windows:** attaches a `.vhd`/`.vhdx` file with the Virtual Disk API, or
   any other backend (RAID, md, encrypted volumes, raw images, `mem:`,
   composed drivers) through the built-in iSCSI Initiator (`iscsi` feature);
   prints `\\.\PhysicalDriveN`. Requires Administrator, plus `MSiSCSI` for
   the iSCSI path.
+
+macOS and BSD `attach` accept a single file-backed raw/sparse image only;
+serve composed backends with `buse nbd` (or `buse iscsi` where an initiator is
+available).
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -226,26 +251,34 @@ Detaches an attached volume. Targets depend on the platform:
 |---|---|
 | Linux | `ublk` device id or `/dev/ublkbN` |
 | macOS | `/dev/diskN` |
+| FreeBSD | `mdN`, `/dev/mdN` or a unit number |
+| DragonFly | `vnN` or `/dev/vnN` |
+| NetBSD | `vndN` or `/dev/vndNd` (raw whole-disk partition) |
+| OpenBSD | `vndN` or `/dev/vndNc` |
 | Windows | `.vhd`/`.vhdx` path, backend spec (e.g. `mem:64M` or a RAID spec), iSCSI target IQN, or `\\.\PhysicalDriveN` |
+
 
 ### `list`
 
 ```text
-buse list
+buse list [--json]
 ```
 
-Lists attached volumes using OS tooling (`lsblk`/`ublk`, `diskutil`, or
-PowerShell `Get-Disk`/`wmic`). `buse ls` is an alias.
+Lists attached volumes using OS tooling (`lsblk`/`ublk`, `diskutil`,
+`mdconfig -l -v`, `vnconfig -l`, `vndconfig -l`, or PowerShell
+`Get-Disk`/`wmic`). `buse ls` is an alias. With `--json`, the raw tool output is
+wrapped as `{"output":"..."}` with JSON string escaping.
 
 ### `parts`
 
 ```text
-buse parts <backend>
+buse parts <backend> [--json]
 ```
 
 Probes GPT, MBR, APM, BSD disklabel/disklabel64, or Sun VTOC and prints the
 scheme, sector size, optional disk id, and each partition's index, type, name,
 start offset, size, boot flag, and scheme-specific raw flags (when nonzero).
+With `--json`, emits one JSON object with the same fields.
 
 ### `init`
 
@@ -360,17 +393,55 @@ backing device (e.g. `file:vault.img`) without touching data records. Use
 `buse init` on a backing file sized manually (`8 KiB + records * 540` bytes),
 or let trailing bytes be ignored as with `aead@`.
 
+### `features`
+
+```text
+buse features [--json]
+```
+
+Reports whether the optional compile-time features are enabled:
+
+| Feature | Adds |
+|---|---|
+| `crypto` | `enc@`/`aead@`/`split@`/`vault@` drivers, key specs, volume unlockers |
+| `iscsi` | `buse iscsi` target and Windows iSCSI attach support |
+| `tls` | NBD STARTTLS/mTLS server and `nbds://` client support |
+
+`--version` prints the version on the first line and `features: ...` on the
+second (`features: none` for the bare core). Standard release packages include
+all three features; `buse features --json` emits
+`{"crypto":true,"iscsi":true,"tls":true}`-style booleans.
+
 ### `ciphers`
 
 ```text
-buse ciphers
+buse ciphers [--json]
 ```
 
 Lists registered sector (`enc@`) and authenticated (`aead@`) ciphers with key
 length in bytes, mode, audit status, hardware support, availability in the
 current build, and aliases. Selecting an unaudited sector cipher prints a
 runtime warning on stderr; prefer `aes-256-gcm`, `chacha20-poly1305`,
-`aes-256-xts` or `chacha20`.
+`aes-256-xts` or `chacha20`. `--json` emits
+`{"available":true,"ciphers":[...]}` where each row has `name`, `key_len`,
+`mode`, `audit`, `hardware`, `available`, and `aliases` fields.
+
+### JSON output
+
+`info`, `parts`, `ciphers`, `list` and `features` accept `--json` (before or
+after positional arguments) and print one compact JSON document line:
+
+| Command | Shape |
+|---|---|
+| `info` | `{"backend":"mem:4K","size":4096,"human_size":"4.00 KiB","block_size":512,"read_only":true}` |
+| `parts` | `{"backend":"file:disk.img","scheme":"gpt","sector_size":512,"disk_id":"...","partitions":[{"index":1,"type_id":"...","type_name":"...","name":"...","start":...,"size":...,"bootable":false,"flags":0}]}` (`disk_id`, `type_name`, `name` are `null` when absent) |
+| `ciphers` | `{"available":true,"ciphers":[{"name":"aes-256-xts","key_len":64,"mode":"xts","audit":"audited","hardware":"runtime","available":true,"aliases":["aes256-xts"]}]}` |
+| `list` | `{"output":"..."}` — raw OS tool output as a JSON string |
+| `features` | `{"crypto":true,"iscsi":false,"tls":false}` |
+
+Errors are still printed to stderr with a non-zero exit status; stdout contains
+only the JSON document on success. Options accept both `--flag value` and
+`--flag=value`, and `--` ends option parsing.
 
 ### `--version` / `--help`
 
@@ -378,6 +449,9 @@ runtime warning on stderr; prefer `aes-256-gcm`, `chacha20-poly1305`,
 buse --version
 buse --help
 ```
+
+`--version` prints `buse <version>` followed by a `features: ...` line;
+`--help` prints the built-in usage summary.
 
 ## 4. Backend spec reference
 
@@ -423,7 +497,7 @@ Rules:
 | `enc@CIPHER:"KEY-SPEC":(m)` | Sector encryption | Requires `crypto` feature; raw XTS/stream ciphers are deterministic and unauthenticated; `aes-256-gcm`/`chacha20-poly1305` automatically use the AEAD record layout (see [Encryption](#6-encryption-and-key-specs)) |
 | `aead@CIPHER:"KEY-SPEC":(m)` | Explicit authenticated per-sector encryption | Requires `crypto` feature; alias of `enc@` with `aes-256-gcm` or `chacha20-poly1305`; 540-byte record per 512-byte logical sector; run `buse init` once on blank backing (see [Encryption](#6-encryption-and-key-specs)) |
 | `split@T:m,m,...` | Threshold secret sharing | Requires `crypto` feature; 2–255 members, headers carry share index/threshold; per-512-byte chunk generation + two slots; any `T` readable shares reconstruct; writes update every member; unmatched generations detected on read and `repair()` fills missing/stale slots; `T` must be 1..=members |
-| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 8 KiB header + up to 3 key slots (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed, `x25519-mlkem768` = 96-byte hybrid seed), ML-DSA-65 signature region, `aes-256-gcm` or `chacha20-poly1305` data records; `buse vault add-slot/remove-slot/sign/verify` manage slots/signature; run `buse init` on a new backing |
+| `vault@CIPHER:<pass\|mlkem768\|x25519-mlkem768>:"KEY-SPEC":(image)` | Native authenticated volume | `crypto` feature; 8 KiB header + up to 3 key slots (`pass` = Argon2id, `mlkem768` = 64-byte PQC decapsulation seed, `x25519-mlkem768` = 96-byte hybrid seed), ML-DSA-65 signature region, `aes-256-gcm` or `chacha20-poly1305` data records; `buse vault add-slot/remove-slot/sign/verify/backup-header/restore-header` manage slots/signature/header recovery; run `buse init` on a new backing |
 | `gpt@N:(disk)` | GPT partition `N` | 1-based; verifies header and entry-array CRCs |
 | `mbr@N:(disk)` | MBR partition `N` | Primaries 1–4, extended/logical 5+ |
 | `apm@N:(disk)` | Apple Partition Map entry `N` | 1-based |
@@ -858,6 +932,60 @@ inside the guest VM, not as a host `/dev/diskN`, but it gives the VM live
 access to any buse topology without a kernel extension or third-party NBD
 client.
 
+### BSDs
+
+FreeBSD, DragonFly BSD, NetBSD and OpenBSD have a native vnode-disk driver, so
+a raw/sparse image file can be attached directly without any extra package.
+Release packages include FreeBSD (amd64/arm64) and NetBSD (amd64) builds with
+the standard `crypto`, `iscsi` and `tls` features; DragonFly BSD and OpenBSD
+build buse from source (`cargo build --release --locked` or
+`--features crypto,iscsi,tls`). `attach`/`detach`/`list` need root
+(`sudo`/`doas`).
+
+| OS | `buse attach` runs | Device | Read-only | `buse detach` target |
+|---|---|---|---|---|
+| FreeBSD | `mdconfig -a -t vnode -f IMAGE [-o readonly]` | `/dev/mdN` | yes | `mdN`, `/dev/mdN`, or unit number |
+| DragonFly BSD | `vnconfig -c vn IMAGE` | `/dev/vnN` | no | `vnN` or `/dev/vnN` |
+| NetBSD | `vndconfig -c [-r] vndN IMAGE` | `/dev/vndNd` | yes | `vndN` or `/dev/vndNd` |
+| OpenBSD | `vnconfig IMAGE` | `/dev/vndNc` | no | `vndN` or `/dev/vndNc` |
+
+```sh
+# FreeBSD (root): attach, format/mount, then detach
+sudo buse attach disk.raw          # -> /dev/md0
+sudo newfs /dev/md0
+sudo mount /dev/md0 /mnt
+sudo buse detach md0
+
+# FreeBSD read-only attach
+sudo buse attach --read-only disk.raw
+sudo mdconfig -l -v
+
+# NetBSD / OpenBSD / DragonFly (root)
+sudo buse attach disk.raw          # -> /dev/vnd0d, /dev/vnd0c, or /dev/vn0
+sudo buse detach vnd0              # or vnd0 / vn0
+```
+
+Host `attach` takes a single raw/sparse image file; it cannot consume `mem:`,
+RAID/md, encrypted volumes, VHD/VHDX/qcow2/VMDK or other composed topologies.
+For those, serve the backend with `buse nbd`:
+
+```sh
+# Server (any OS, including BSD): serve any composed backend over NBD
+buse nbd 'raid1:file:a.img,file:b.img' --listen 127.0.0.1:10809 --export array
+```
+
+Then connect with an NBD client:
+- **Host:** install an NBD client from your ports/pkgsrc tree (for example
+  FreeBSD's `filesystems/nbd-client-kmod` GEOM client), or use `buse iscsi`
+  with an installed iSCSI initiator (FreeBSD's base `iscsictl` can log in to
+  `buse iscsi` targets).
+- **VM guest:** QEMU's built-in NBD client works on every host:
+  `-drive file=nbd://127.0.0.1:10809/array,format=raw,if=virtio`
+  (the URL path is the export name), as does Apple Virtualization.framework's
+  `VZNetworkBlockDeviceStorageDeviceAttachment` on macOS 14+.
+- **Read-only:** `buse nbd <backend> --read-only` works on every BSD even
+  where the native vnode tool has no read-only option.
+
 ### Windows
 
 Run from an Administrator prompt. Standard release packages include the
@@ -908,11 +1036,13 @@ buse nbd 'raid5@4K:mem:64K,mem:64K,mem:64K' --listen 127.0.0.1:10809 --export ar
 buse nbd disk.raw --unix /tmp/buse.sock --export raw
 ```
 
-Consumers include Linux `ublk`/`nbd-client`, third-party NBD clients, and
+Consumers include Linux `ublk`/`nbd-client`, third-party NBD clients, QEMU's
+built-in NBD client (`-drive file=nbd://127.0.0.1:10809/array,format=raw`), and
 Apple Virtualization.framework guest storage via
 `VZNetworkBlockDeviceStorageDeviceAttachment` (`nbd://127.0.0.1:10809/array`
 with matching export name, macOS 14+). Apple's attachment is a guest-VM block
-device only; it does not create a host `/dev/diskN`.
+device only; it does not create a host `/dev/diskN`. On BSD hosts see
+[BSDs](#bsds) for native file-image attach and NBD client options.
 
 With the `tls` feature (included in standard release packages), serve NBD over
 TLS using `buse nbd <backend> --tls-cert server.pem --tls-key server.key`
@@ -951,7 +1081,9 @@ buse iscsi 'raid1:(file:a.img),(file:b.img)' \
 
 It exposes a single 512-byte-block LUN (LUN 0) with no CHAP/ACL configuration,
 intended for loopback or trusted networks. Windows `buse attach` uses the same
-command (with `--quiet`) as its detached helper.
+command (with `--quiet`) as its detached helper; FreeBSD's base `iscsictl`
+initiator can also log in to it (`iscsictl -A -p 127.0.0.1:3260 -t
+iqn.2026-12.buse:disk`).
 
 ## 8. Troubleshooting
 
@@ -969,11 +1101,16 @@ command (with `--quiet`) as its detached helper.
 | `attach` rejects a driver spec or `mem:` backend on macOS | Host attach supports only raw/sparse image files via DiskImages. Serve the topology with `buse iscsi` and connect with an installed iSCSI initiator, or with `buse nbd` and an NBD client / Apple Virtualization.framework guest (`VZNetworkBlockDeviceStorageDeviceAttachment`, macOS 14+). |
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
+| BSD `attach` rejects a driver or `mem:` backend | Host attach supports a single raw/sparse image file through `mdconfig`/`vnconfig`/`vndconfig`; serve the topology with `buse nbd <backend>` (and connect with a host NBD client or QEMU) or `buse iscsi`. |
+| BSD `attach`/`detach` fails with permission or missing tool | Run with root (`sudo`/`doas`); use a FreeBSD (amd64/arm64) or NetBSD (amd64) release package, or build from source on DragonFly BSD/OpenBSD. |
+| `attach --read-only` fails on DragonFly or OpenBSD | Those vnode tools have no read-only mode; serve the image with `buse nbd <backend> --read-only` instead. |
+| Need to know which optional features this binary has | Run `buse features` (or `buse features --json`); `buse --version` also prints a `features:` line. |
 | Windows `attach` says it requires Windows 7+ | Use a VHD on Windows 7/8, or the rust9x package for Vista+ CLI/VHD creation. |
 
 ## More documentation
 
-- [CLI reference](CLI.md) — generated `buse --help` and `buse ciphers` output
+- [CLI reference](CLI.md) — generated `buse --help`, `buse features`, and `buse ciphers` output
+- [Library API](LIBRARY.md) — embedding buse in Rust and serving devices programmatically
 - [Project overview](../README.md) — overview, quick start, install, and command summary
 - [Developing](DEVELOP.md) — architecture, detailed limits, tests, fuzzing, CI, and release process
 - [Changelog](../CHANGELOG.md) — release history

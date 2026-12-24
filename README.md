@@ -6,11 +6,12 @@
 
 **buse** is a cross-platform userspace block device framework — think "FUSE for
 block devices". It turns files, memory, disk images, RAID sets, and encrypted
-volumes into real OS block devices on Linux, macOS, and Windows, or serves any
-of them over NBD.
+volumes into real OS block devices on Linux, macOS, Windows, and BSDs, or
+serves any of them over NBD.
 
 [User guide](docs/USER_GUIDE.md) ·
 [CLI reference](docs/CLI.md) ·
+[Library API](docs/LIBRARY.md) ·
 [Developing](docs/DEVELOP.md) ·
 [Changelog](CHANGELOG.md)
 
@@ -56,6 +57,17 @@ No image file is required for inspection or NBD — try a RAM disk:
 buse info mem:64M
 ```
 
+Scripts can read single-line JSON and check which optional features were
+compiled in:
+
+```sh
+buse info --json mem:64M
+buse parts --json disk.raw
+buse ciphers --json
+buse list --json
+buse features --json
+```
+
 ## How it works
 
 Every layer is a `BlockDevice`, so layers compose and you only add the ones you
@@ -84,6 +96,7 @@ flowchart TB
 | Linux | `ublk` via `buse`'s in-process NBD server | Any backend works live, including `mem:` and RAID. Runs in the foreground; Ctrl-C or `buse detach` detaches. |
 | macOS | DiskImages (`diskutil image attach`, `hdiutil` fallback); `buse iscsi`/`buse nbd` targets for other topologies | Host `attach` supports a single raw/sparse image file and prints a `/dev/diskN` device. For other topologies use `buse iscsi` with an installed iSCSI initiator or `buse nbd` with an NBD client; VMs can use Apple Virtualization.framework's `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+). |
 | Windows | Virtual Disk API (`virtdisk.dll`) for VHD/VHDX; local iSCSI target + built-in Initiator for any other backend | Run from an Administrator prompt. VHD needs Windows 7+; VHDX needs Windows 8+. Any backend works with the `iscsi` feature (included in standard release packages) and the `MSiSCSI` service. |
+| FreeBSD / DragonFly / NetBSD / OpenBSD | Native vnode disks via `mdconfig` (FreeBSD), `vnconfig` (DragonFly, OpenBSD) or `vndconfig` (NetBSD) | Host `attach` takes a single raw/sparse image file and prints the `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc` device. FreeBSD (`mdconfig -o readonly`) and NetBSD (`vndconfig -r`) support `--read-only`; DragonFly and OpenBSD point at `buse nbd --read-only`. Composed topologies use `buse nbd` (or `buse iscsi` with a host initiator). Release packages include FreeBSD amd64/arm64 and NetBSD amd64; DragonFly and OpenBSD build from source. |
 | Any | NBD server | Serve any backend over TCP or a Unix socket for VMs (including Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment`) and other NBD clients. |
 
 ## Commands and options
@@ -92,20 +105,21 @@ flowchart TB
 |---|---|
 | `buse create <path> --size <size> [--vhd]` | Create a raw sparse image (default) or a fixed VHD. |
 | `buse make-vhd <raw> [out.vhd]` | Wrap a raw image in a fixed VHD for Windows attach. |
-| `buse info <backend>` | Show size, block size, and read-only state. |
+| `buse info <backend> [--json]` | Show size, block size, and read-only state. |
 | `buse nbd <backend> [options]` | Serve a backend over NBD (TLS/STARTTLS with the `tls` feature, included in standard packages). |
 | `buse iscsi <backend> [options]` | Serve a backend over iSCSI (`iscsi` feature). |
 | `buse attach <backend> [options]` | Attach a backend as an OS block volume. |
 | `buse detach <target>` | Detach a volume. |
-| `buse list` | List attached volumes using OS tooling (`ls` alias). |
-| `buse parts <backend>` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
+| `buse list [--json]` | List attached volumes using OS tooling (`ls` alias); `--json` wraps the raw tool output as `{"output": "..."}`. |
+| `buse parts <backend> [--json]` | Probe GPT/MBR/APM/BSD disklabel/disklabel64/Sun VTOC and list partitions (including raw flags). |
 | `buse init <backend>` | Initialize driver-owned metadata/authenticated records (e.g. AEAD zero sectors or split share headers). |
 | `buse vault add-slot <backend> <kind> <key-spec>` / `vault remove-slot <backend>` | Add/remove `vault@` key slots (`pass`, `mlkem768`, `x25519-mlkem768`; never removes the last slot). |
 | `buse vault sign <backend> <seed-spec>` / `vault verify <backend> <key-spec>` | Attach/verify an ML-DSA-65 signature over the `vault@` header and key-slot area. |
 | `buse vault backup-header <vault-backend> <out-file>` / `vault restore-header <backing-backend> <header-file>` | Export/restore the 8 KiB vault header offline for recovery without touching data records. |
 | `buse shares split <key-spec> --threshold <t> <out1> <out2> ...` | Split a key into threshold share files; reconstruct with key spec `shares@<t>:<share1>,<share2>,...`. |
-| `buse ciphers` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
-| `buse --version` / `buse --help` | Version and built-in usage. |
+| `buse ciphers [--json]` | List encryption ciphers, key sizes, modes, audit/hardware status, availability, and aliases. |
+| `buse features [--json]` | Report compiled optional features (`crypto`, `iscsi`, `tls`). |
+| `buse --version` / `buse --help` | Version, compiled features (`--version`), and built-in usage. |
 
 Common options:
 
@@ -122,6 +136,8 @@ Common options:
 | `--read-only`, `--readonly` | `nbd`, `iscsi`, `attach` | Open the backend and export/attach it read-only. |
 | `--tls-cert PEM`, `--tls-key PEM` | `nbd` | Require NBD TLS (`NBD_OPT_STARTTLS`) using the PEM certificate chain and key; requires the `tls` feature. |
 | `--tls-client-ca PEM` | `nbd` | Require mutual TLS: verify client certificates against the PEM CA bundle (with `--tls-cert`/`--tls-key`). |
+| `--json` | `info`, `parts`, `ciphers`, `list`, `features` | Emit one line of JSON instead of the text table/fields. |
+| `--` | all | End option parsing; remaining arguments are positional. |
 
 Run `buse --help` or see the generated [CLI reference](docs/CLI.md) for every
 command and option.
@@ -268,6 +284,23 @@ Linux md arrays can be assembled directly from their members:
 buse info 'md:file:disk1.img,file:disk2.img,file:disk3.img'
 ```
 
+## Rust library
+
+`buse` is also a library. Open the same backend specs from Rust with
+`buse::open`, compose drivers over `Arc<dyn BlockDevice>`, or serve a device
+in-process with `NbdServer`:
+
+```rust
+use buse::BlockDevice;
+
+let dev = buse::open("raid1:file:a.img,file:b.img", true)?; // read-only
+println!("{} bytes, block size {}", dev.size(), dev.block_size());
+```
+
+The default crate is dependency-free; enable `crypto`, `iscsi` and/or `tls`
+for the optional layers. See [Embedding buse in Rust](docs/LIBRARY.md),
+`examples/embed.rs` and `examples/nbd_serve.rs` for the full guide.
+
 ## Install
 
 Prebuilt packages are on the
@@ -278,7 +311,9 @@ Prebuilt packages are on the
 | Linux x64 / arm64 | `buse-linux-amd64.tar.gz`, `buse-linux-arm64.tar.gz` (static musl) |
 | macOS Intel / Apple Silicon | `buse-darwin-amd64.tar.gz`, `buse-darwin-arm64.tar.gz` |
 | Windows 10+ x64 | `buse-windows-amd64.zip` |
-| Other / legacy | Experimental 386/armv7/Windows Arm64 builds and Windows Vista+ packages |
+| FreeBSD amd64 / arm64 | `buse-freebsd-amd64.tar.gz`, `buse-freebsd-arm64.tar.gz` |
+| NetBSD amd64 | `buse-netbsd-amd64.tar.gz` |
+| Other / legacy | Experimental 386/armv7/Windows Arm64 builds, Windows Vista+ packages, and source builds for DragonFly BSD/OpenBSD |
 | Checksums | `checksums.txt` |
 
 Each archive contains the `buse` binary (or `buse.exe`), `README.md`, and
@@ -299,6 +334,11 @@ cargo build --release --features crypto,iscsi      # without TLS NBD
 ./target/release/buse --help
 ```
 
+Release packages are provided for Linux, macOS, Windows, FreeBSD (amd64/arm64)
+and NetBSD (amd64). DragonFly BSD and OpenBSD build from source with the same
+Cargo commands (standard features fit too: `cargo build --release --locked
+--features crypto,iscsi,tls`).
+
 Convenience targets: `make build`, `make test`, `make check`, `make docs`, and
 `make fuzz-smoke`. See [docs/DEVELOP.md](docs/DEVELOP.md) for the full workflow.
 
@@ -307,7 +347,8 @@ Convenience targets: `make build`, `make test`, `make check`, `make docs`, and
 | Document | Contents |
 |---|---|
 | [User guide](docs/USER_GUIDE.md) | Quick start, command/option reference, backend grammar, recipes, platform setup, troubleshooting |
-| [CLI reference](docs/CLI.md) | Generated `buse --help` and `buse ciphers` output |
+| [CLI reference](docs/CLI.md) | Generated `buse --help`, `buse features` and `buse ciphers` output |
+| [Library API](docs/LIBRARY.md) | Embedding buse in Rust: `buse::open`, `BlockDevice`, composing layers, NBD server/client, feature flags |
 | [Developing](docs/DEVELOP.md) | Architecture, repository layout, supported capabilities and limits, tests, fuzzing, CI, release process, credits |
 | [Changelog](CHANGELOG.md) | Release history |
 
