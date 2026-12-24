@@ -7,6 +7,11 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- VMDK read-only SESPARSE extents: 64-bit grain directories and grain
+  tables, 4 KiB grains, zero/unmapped/allocated grain states, parent fallback
+  for unallocated grains, strict header/geometry validation and no metadata or
+  journal writes (the containing disk opens read-only). Native fixture
+  included.
 - VHDX active log replay: validates `loge` entries (CRC32C, data sectors,
   zero ranges, log GUID), applies fixed data/zero descriptors, extends the
   file when needed, and clears the log GUID in both headers on writable
