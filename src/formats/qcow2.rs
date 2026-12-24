@@ -58,7 +58,7 @@ struct Qcow2CryptoAes {
 
 #[cfg(feature = "crypto")]
 enum Qcow2Crypto {
-    Aes(Qcow2CryptoAes),
+    Aes(Box<Qcow2CryptoAes>),
     Luks(Box<atlas_luks::source::Decrypted>),
 }
 
@@ -244,7 +244,7 @@ impl Qcow2Backend {
                         "qcow2: AES-encrypted image requires a key (use qcow2@key:\"<key-spec>\":<image>)",
                     )
                 })?;
-                Some(Qcow2Crypto::Aes(Qcow2CryptoAes::new(key)?))
+                Some(Qcow2Crypto::Aes(Box::new(Qcow2CryptoAes::new(key)?)))
             }
             2 => {
                 if key.is_none() {
