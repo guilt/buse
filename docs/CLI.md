@@ -7,7 +7,8 @@ Version: `buse 0.13.0`
 Run `make docs` after CLI or cipher-registry changes.
 
 `info`, `parts`, `ciphers`, `list` and `features` accept `--json`
-for single-line machine-readable output.
+for single-line machine-readable output; `vault` subcommands also
+accept `--json` for a compact success line.
 
 ## `buse --help`
 
@@ -130,21 +131,22 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         x25519-mlkem768 = hybrid PQ slot; run
                                         `buse init` once before reading)
 
-    vault add-slot <backend> <kind> <key-spec>
-    vault remove-slot <backend>
+    vault add-slot <backend> <kind> <key-spec> [--json]
+    vault remove-slot <backend> [--json]
         Manage `vault@` key slots: add a pass/mlkem768/x25519-mlkem768 slot
         using the backend's current key, or remove the slot matched by the
         backend's key spec (never the last slot).
 
-    vault sign <backend> <signing-key-spec>
-    vault verify <backend> <verify-key-spec>
+    vault sign <backend> <signing-key-spec> [--json]
+    vault verify <backend> <verify-key-spec> [--json]
         Sign the vault header/key-slot area with ML-DSA-65 (32-byte signing
         seed), or verify its signature (32-byte seed or verifying key).
 
-    vault backup-header <vault-backend> <out-file>
-    vault restore-header <backing-backend> <header-file>
+    vault backup-header <vault-backend> <out-file> [--json]
+    vault restore-header <backing-backend> <header-file> [--json]
         Export/restore the raw 8 KiB vault header for offline recovery (data
         records are untouched; restore validates header magic/version/cipher).
+        Vault management subcommands accept --json for a compact status line.
 
     shares split <key-spec> --threshold <t> <out1> <out2> ...
         Split a key into threshold share files (requires the crypto feature);

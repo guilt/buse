@@ -23,7 +23,8 @@ trap 'rm -f "$TMP"' EXIT
     printf 'Version: `%s`\n\n' "$("$BIN" --version | sed -n '1p')"
     printf 'Run `make docs` after CLI or cipher-registry changes.\n\n'
     printf '`info`, `parts`, `ciphers`, `list` and `features` accept `--json`\n'
-    printf 'for single-line machine-readable output.\n\n'
+    printf 'for single-line machine-readable output; `vault` subcommands also\n'
+    printf 'accept `--json` for a compact success line.\n\n'
     printf '## `buse --help`\n\n```text\n'
     "$BIN" --help | sed 's/[[:space:]]*$//'
     printf '```\n\n'

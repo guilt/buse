@@ -536,3 +536,111 @@ fn vault_offline_header_backup_and_restore() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vault_cli_accepts_json_and_uses_shared_parser() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("buse-vault-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vault.img");
+    let backup = dir.join("header.bak");
+    let size = HEADER + 2 * AEAD_RECORD_SIZE as u64;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let seed = "7b".repeat(64);
+    let spec = format!(
+        "vault@aes-256-gcm:mlkem768:\"hex:{seed}\":(file:{})",
+        path.display()
+    );
+    let pass_spec = format!(
+        "vault@aes-256-gcm:pass:\"utf8:second\":(file:{})",
+        path.display()
+    );
+    let backing = format!("file:{}", path.display());
+    let sign_seed = format!("hex:{}", "aa".repeat(32));
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["init", &spec]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["vault", "add-slot", "--json", &spec, "pass", "utf8:second"],
+            "{\"ok\":true,\"action\":\"add-slot\",\"kind\":\"pass\"}",
+        ),
+        (
+            vec!["vault", "--json", "remove-slot", &pass_spec],
+            "{\"ok\":true,\"action\":\"remove-slot\"}",
+        ),
+        (
+            vec!["vault", "sign", &spec, &sign_seed, "--json"],
+            "{\"ok\":true,\"action\":\"sign\"}",
+        ),
+        (
+            vec!["vault", "verify", "--json", &spec, &sign_seed],
+            "{\"ok\":true,\"action\":\"verify\"}",
+        ),
+        (
+            vec![
+                "vault",
+                "backup-header",
+                &spec,
+                backup.to_str().unwrap(),
+                "--json",
+            ],
+            "{\"ok\":true,\"action\":\"backup-header\"}",
+        ),
+        (
+            vec![
+                "vault",
+                "restore-header",
+                "--json",
+                &backing,
+                backup.to_str().unwrap(),
+            ],
+            "{\"ok\":true,\"action\":\"restore-header\"}",
+        ),
+    ];
+    for (args, expected) in cases {
+        let out = run(&args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+
+    let out = run(&["vault", "--bogus"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown option: --bogus"), "{stderr}");
+
+    let out = run(&["vault", "add-slot", "--json"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing value for <backend>"), "{stderr}");
+
+    let out = run(&["vault", "add-slot", "--json=1"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("does not take a value"), "{stderr}");
+
+    // `--` ends option parsing: `--json` is treated as a positional value.
+    let out = run(&["vault", "add-slot", "--", "--json"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("unknown option"), "{stderr}");
+    assert!(stderr.contains("missing value for <kind>"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

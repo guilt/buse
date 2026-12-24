@@ -158,6 +158,83 @@ fn shares_cli_split_resolve_and_extra_share_verification() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn shares_cli_uses_shared_parser() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_buse"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["shares", "--bogus"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown option: --bogus"), "{stderr}");
+
+    let out = run(&["shares", "split", "hex:00", "--threshold"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing value for --threshold"), "{stderr}");
+
+    let out = run(&["shares", "split", "hex:00", "out1", "out2"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing value for --threshold"), "{stderr}");
+
+    let out = run(&["shares", "split", "--threshold", "2"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("shares split: missing value for <key-spec>"),
+        "{stderr}"
+    );
+
+    let out = run(&["shares", "split", "hex:00", "--threshold", "2"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("shares split: missing value for <out1> <out2> ..."),
+        "{stderr}"
+    );
+
+    // `--` ends option parsing; the following positional is a key spec, not
+    // an unknown option.
+    let out = run(&["shares", "split", "--threshold", "2", "--", "--bogus"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("unknown option"), "{stderr}");
+    assert!(
+        stderr.contains("shares split: missing value for <out1> <out2> ..."),
+        "{stderr}"
+    );
+
+    // Options may precede the subcommand, and `--` separates the key spec
+    // from everything else.
+    let dir = tmp_dir("parser");
+    let secret = "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f";
+    let key_spec = format!("hex:{secret}");
+    let p1 = dir.join("share1.key");
+    let p2 = dir.join("share2.key");
+    let out = run(&[
+        "shares",
+        "--threshold",
+        "2",
+        "split",
+        "--",
+        &key_spec,
+        p1.to_str().unwrap(),
+        p2.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(p1.exists() && p2.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn secret_hex_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2)
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())

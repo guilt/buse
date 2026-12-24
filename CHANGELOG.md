@@ -6,6 +6,16 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `buse vault add-slot`, `remove-slot`, `sign`, `verify`, `backup-header` and
+  `restore-header` accept `--json` and emit one compact success line (plain
+  text output is unchanged without the flag).
+
+### Changed
+- `buse vault` and `buse shares` now use the shared option parser, with
+  consistent `--` handling, unknown-option errors, missing-value errors and
+  updated validation wording.
+
 ## [0.13.0] - 2026-12-24
 
 ### Added

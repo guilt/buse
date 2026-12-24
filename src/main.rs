@@ -123,21 +123,22 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
                                         x25519-mlkem768 = hybrid PQ slot; run
                                         `buse init` once before reading)
 
-    vault add-slot <backend> <kind> <key-spec>
-    vault remove-slot <backend>
+    vault add-slot <backend> <kind> <key-spec> [--json]
+    vault remove-slot <backend> [--json]
         Manage `vault@` key slots: add a pass/mlkem768/x25519-mlkem768 slot
         using the backend's current key, or remove the slot matched by the
         backend's key spec (never the last slot).
 
-    vault sign <backend> <signing-key-spec>
-    vault verify <backend> <verify-key-spec>
+    vault sign <backend> <signing-key-spec> [--json]
+    vault verify <backend> <verify-key-spec> [--json]
         Sign the vault header/key-slot area with ML-DSA-65 (32-byte signing
         seed), or verify its signature (32-byte seed or verifying key).
 
-    vault backup-header <vault-backend> <out-file>
-    vault restore-header <backing-backend> <header-file>
+    vault backup-header <vault-backend> <out-file> [--json]
+    vault restore-header <backing-backend> <header-file> [--json]
         Export/restore the raw 8 KiB vault header for offline recovery (data
         records are untouched; restore validates header magic/version/cipher).
+        Vault management subcommands accept --json for a compact status line.
 
     shares split <key-spec> --threshold <t> <out1> <out2> ...
         Split a key into threshold share files (requires the crypto feature);
@@ -755,37 +756,41 @@ fn cmd_ciphers(args: &[String]) -> buse::Result<()> {
 
 #[cfg(feature = "crypto")]
 fn cmd_shares(args: &[String]) -> buse::Result<()> {
-    if args.first().map(String::as_str) != Some("split") {
-        return Err(buse::Error::invalid(
-            "shares requires: shares split <key-spec> --threshold <t> <out1> <out2> ...",
-        ));
-    }
-    let mut parsed = parse_args(
-        &args[1..],
+    let parsed = parse_args(
+        args,
         &[OptDef {
             key: "threshold",
             names: &["--threshold"],
             takes_value: true,
         }],
     )?;
-    let mut positionals = std::mem::take(&mut parsed.positionals);
-    if positionals.is_empty() {
-        return Err(buse::Error::invalid("shares split requires <key-spec>"));
-    }
-    let key_spec = positionals.remove(0);
-    if positionals.is_empty() {
+    let Some((subcommand, rest)) = parsed.positionals.split_first() else {
         return Err(buse::Error::invalid(
-            "shares split requires at least two output share paths",
+            "shares: missing subcommand (expected split)",
+        ));
+    };
+    if subcommand != "split" {
+        return Err(buse::Error::invalid(format!(
+            "shares: unknown subcommand '{subcommand}' (expected split)"
+        )));
+    }
+    let mut rest = rest.iter().map(String::as_str);
+    let key_spec = rest
+        .next()
+        .ok_or_else(|| buse::Error::invalid("shares split: missing value for <key-spec>"))?;
+    let outputs: Vec<&str> = rest.collect();
+    if outputs.len() < 2 {
+        return Err(buse::Error::invalid(
+            "shares split: missing value for <out1> <out2> ...",
         ));
     }
     let threshold_str = parsed
         .value("threshold")
-        .ok_or_else(|| buse::Error::invalid("shares split requires --threshold <t>"))?;
+        .ok_or_else(|| buse::Error::invalid("missing value for --threshold"))?;
     let threshold = threshold_str.parse::<usize>().map_err(|_| {
         buse::Error::invalid(format!("shares: invalid threshold '{threshold_str}'"))
     })?;
-    let outputs = positionals;
-    let secret = buse::keys::KeySpec::parse(&key_spec)?.resolve()?;
+    let secret = buse::keys::KeySpec::parse(key_spec)?.resolve()?;
     let files = buse::keys::split_secret(&secret, threshold, outputs.len())?;
     for (path, bytes) in outputs.iter().zip(files) {
         std::fs::write(path, bytes)
@@ -815,83 +820,116 @@ fn cmd_vault(_args: &[String]) -> buse::Result<()> {
 }
 
 #[cfg(feature = "crypto")]
+fn vault_args<'a, const N: usize>(
+    action: &str,
+    supplied: &'a [String],
+    labels: [&str; N],
+) -> buse::Result<[&'a str; N]> {
+    let mut supplied = supplied.iter().map(String::as_str);
+    let mut values = [""; N];
+    for (slot, label) in values.iter_mut().zip(labels) {
+        *slot = supplied.next().ok_or_else(|| {
+            buse::Error::invalid(format!("vault {action}: missing value for <{label}>"))
+        })?;
+    }
+    if let Some(extra) = supplied.next() {
+        return Err(buse::Error::invalid(format!(
+            "vault {action}: unexpected argument '{extra}'"
+        )));
+    }
+    Ok(values)
+}
+
+#[cfg(feature = "crypto")]
 fn cmd_vault(args: &[String]) -> buse::Result<()> {
-    match args.first().map(String::as_str) {
-        Some("add-slot") => {
-            if args.len() != 4 {
-                return Err(buse::Error::invalid(
-                    "vault add-slot requires <backend> <kind> <key-spec>",
-                ));
-            }
-            let spec = BackendSpec::parse(&args[1])?;
+    let parsed = parse_args(args, &[OPT_JSON])?;
+    let json = parsed.flag("json");
+    let Some((action, rest)) = parsed.positionals.split_first() else {
+        return Err(buse::Error::invalid(
+            "vault: missing subcommand (expected add-slot, remove-slot, sign, verify, backup-header or restore-header)",
+        ));
+    };
+    match action.as_str() {
+        "add-slot" => {
+            let [backend, kind, key_spec] =
+                vault_args("add-slot", rest, ["backend", "kind", "key-spec"])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
-            let key = buse::keys::KeySpec::parse(&args[3])?.resolve()?;
-            dev.add_key_slot(&args[2], &key)?;
-            println!("vault: added {} key slot", args[2]);
+            let key = buse::keys::KeySpec::parse(key_spec)?.resolve()?;
+            dev.add_key_slot(kind, &key)?;
+            if json {
+                println!(
+                    "{{\"ok\":true,\"action\":\"add-slot\",\"kind\":{}}}",
+                    json_string(kind)
+                );
+            } else {
+                println!("vault: added {kind} key slot");
+            }
             Ok(())
         }
-        Some("remove-slot") => {
-            if args.len() != 2 {
-                return Err(buse::Error::invalid("vault remove-slot requires <backend>"));
-            }
-            let spec = BackendSpec::parse(&args[1])?;
+        "remove-slot" => {
+            let [backend] = vault_args("remove-slot", rest, ["backend"])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
             dev.remove_key_slot()?;
-            println!("vault: removed key slot");
+            if json {
+                println!("{{\"ok\":true,\"action\":\"remove-slot\"}}");
+            } else {
+                println!("vault: removed key slot");
+            }
             Ok(())
         }
-        Some("sign") => {
-            if args.len() != 3 {
-                return Err(buse::Error::invalid(
-                    "vault sign requires <backend> <signing-key-spec>",
-                ));
-            }
-            let spec = BackendSpec::parse(&args[1])?;
+        "sign" => {
+            let [backend, signing_key] =
+                vault_args("sign", rest, ["backend", "signing-key-spec"])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
-            let key = buse::keys::KeySpec::parse(&args[2])?.resolve()?;
+            let key = buse::keys::KeySpec::parse(signing_key)?.resolve()?;
             dev.sign_header(&key)?;
-            println!("vault: signed header with ML-DSA-65");
+            if json {
+                println!("{{\"ok\":true,\"action\":\"sign\"}}");
+            } else {
+                println!("vault: signed header with ML-DSA-65");
+            }
             Ok(())
         }
-        Some("verify") => {
-            if args.len() != 3 {
-                return Err(buse::Error::invalid(
-                    "vault verify requires <backend> <verify-key-spec>",
-                ));
-            }
-            let spec = BackendSpec::parse(&args[1])?;
+        "verify" => {
+            let [backend, verify_key] = vault_args("verify", rest, ["backend", "verify-key-spec"])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
-            let key = buse::keys::KeySpec::parse(&args[2])?.resolve()?;
+            let key = buse::keys::KeySpec::parse(verify_key)?.resolve()?;
             dev.verify_signature(&key)?;
-            println!("vault: ML-DSA-65 signature valid");
+            if json {
+                println!("{{\"ok\":true,\"action\":\"verify\"}}");
+            } else {
+                println!("vault: ML-DSA-65 signature valid");
+            }
             Ok(())
         }
-        Some("backup-header") => {
-            if args.len() != 3 {
-                return Err(buse::Error::invalid(
-                    "vault backup-header requires <vault-backend> <out-file>",
-                ));
-            }
-            let spec = BackendSpec::parse(&args[1])?;
+        "backup-header" => {
+            let [backend, out_file] =
+                vault_args("backup-header", rest, ["vault-backend", "out-file"])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
             let header = dev.vault_header()?;
-            std::fs::write(&args[2], header).map_err(|e| {
-                buse::Error::invalid(format!("vault: cannot write {}: {e}", args[2]))
+            std::fs::write(out_file, header).map_err(|e| {
+                buse::Error::invalid(format!("vault: cannot write {out_file}: {e}"))
             })?;
-            println!("vault: wrote header backup to {}", args[2]);
+            if json {
+                println!("{{\"ok\":true,\"action\":\"backup-header\"}}");
+            } else {
+                println!("vault: wrote header backup to {out_file}");
+            }
             Ok(())
         }
-        Some("restore-header") => {
-            if args.len() != 3 {
-                return Err(buse::Error::invalid(
-                    "vault restore-header requires <backing-backend> <header-file>",
-                ));
-            }
-            let header = std::fs::read(&args[2]).map_err(|e| {
-                buse::Error::invalid(format!("vault: cannot read {}: {e}", args[2]))
+        "restore-header" => {
+            let [backend, header_file] =
+                vault_args("restore-header", rest, ["backing-backend", "header-file"])?;
+            let header = std::fs::read(header_file).map_err(|e| {
+                buse::Error::invalid(format!("vault: cannot read {header_file}: {e}"))
             })?;
             buse::drivers::validate_vault_header(&header)?;
-            let spec = BackendSpec::parse(&args[1])?;
+            let spec = BackendSpec::parse(backend)?;
             let dev = spec.open(false)?;
             if dev.size() < header.len() as u64 {
                 return Err(buse::Error::invalid(
@@ -900,12 +938,16 @@ fn cmd_vault(args: &[String]) -> buse::Result<()> {
             }
             dev.write_at(0, &header)?;
             dev.flush()?;
-            println!("vault: restored header from {}", args[2]);
+            if json {
+                println!("{{\"ok\":true,\"action\":\"restore-header\"}}");
+            } else {
+                println!("vault: restored header from {header_file}");
+            }
             Ok(())
         }
-        _ => Err(buse::Error::invalid(
-            "vault requires add-slot, remove-slot, sign, verify, backup-header or restore-header",
-        )),
+        other => Err(buse::Error::invalid(format!(
+            "vault: unknown subcommand '{other}' (expected add-slot, remove-slot, sign, verify, backup-header or restore-header)"
+        ))),
     }
 }
 

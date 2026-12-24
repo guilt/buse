@@ -1125,3 +1125,221 @@ fn cli_list_json_when_available() {
     assert!(json.starts_with("{\"output\":\""), "{json}");
     assert!(json.trim_end().ends_with("\"}"), "{json}");
 }
+
+#[test]
+fn cli_json_documents_and_shared_parser_errors() {
+    let bin = env!("CARGO_BIN_EXE_buse");
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).output().unwrap();
+    let assert_json_success = |out: &std::process::Output| {
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = std::str::from_utf8(&out.stdout).expect("stdout is UTF-8");
+        assert_valid_json(text.trim());
+    };
+
+    assert_json_success(&run(&["info", "--json", "mem:4K"]));
+    assert_json_success(&run(&["features", "--json"]));
+    assert_json_success(&run(&["ciphers", "--json"]));
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/partitions/disklabel-le.img");
+    let parts_spec = format!("file:{}", fixture.display());
+    assert_json_success(&run(&["parts", "--json", &parts_spec]));
+    if run(&["list"]).status.success() {
+        assert_json_success(&run(&["list", "--json"]));
+    }
+
+    let out = run(&["info", "--bogus", "mem:4K"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown option: --bogus"), "{stderr}");
+
+    let out = run(&["create", "--size"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing value for --size"), "{stderr}");
+
+    // `--` ends option parsing, even when the positional starts with a dash.
+    assert_json_success(&run(&["info", "--json", "--", "mem:4K"]));
+    let out = run(&["info", "--", "--json"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("unknown option"), "{stderr}");
+}
+
+fn assert_valid_json(text: &str) {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    parser.parse_value();
+    parser.skip_ws();
+    assert_eq!(
+        parser.pos,
+        parser.bytes.len(),
+        "trailing data after JSON value: {text}"
+    );
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self) {
+        self.skip_ws();
+        match self.peek().expect("unexpected end of JSON") {
+            b'{' => {
+                self.pos += 1;
+                self.parse_object();
+            }
+            b'[' => {
+                self.pos += 1;
+                self.parse_array();
+            }
+            b'"' => {
+                self.pos += 1;
+                self.parse_string();
+            }
+            b't' => self.parse_literal("true"),
+            b'f' => self.parse_literal("false"),
+            b'n' => self.parse_literal("null"),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => panic!("unexpected byte {other:?} at JSON offset {}", self.pos),
+        }
+    }
+
+    fn parse_object(&mut self) {
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return;
+        }
+        loop {
+            self.skip_ws();
+            assert_eq!(self.peek(), Some(b'"'), "object key must be a string");
+            self.pos += 1;
+            self.parse_string();
+            self.skip_ws();
+            assert_eq!(self.bump(), Some(b':'), "missing ':' after object key");
+            self.parse_value();
+            self.skip_ws();
+            match self.bump() {
+                Some(b',') => continue,
+                Some(b'}') => break,
+                other => panic!("invalid object separator {other:?} at offset {}", self.pos),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) {
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return;
+        }
+        loop {
+            self.parse_value();
+            self.skip_ws();
+            match self.bump() {
+                Some(b',') => continue,
+                Some(b']') => break,
+                other => panic!("invalid array separator {other:?} at offset {}", self.pos),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) {
+        loop {
+            match self.bump().expect("unterminated JSON string") {
+                b'"' => break,
+                b'\\' => match self.bump().expect("unterminated JSON escape") {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        for _ in 0..4 {
+                            let digit = self.bump().expect("unterminated unicode escape");
+                            assert!(
+                                digit.is_ascii_hexdigit(),
+                                "invalid unicode escape digit {:?}",
+                                digit as char
+                            );
+                        }
+                    }
+                    other => panic!("invalid JSON escape {:?} at offset {}", other, self.pos),
+                },
+                byte if byte < 0x20 => {
+                    panic!("unescaped control byte at JSON offset {}", self.pos - 1)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_number(&mut self) {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.bump() {
+            Some(b'0') => {}
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            other => panic!("invalid JSON number {other:?} at offset {}", self.pos),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            assert!(
+                matches!(self.peek(), Some(b'0'..=b'9')),
+                "missing fraction digits"
+            );
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            assert!(
+                matches!(self.peek(), Some(b'0'..=b'9')),
+                "missing exponent digits"
+            );
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_literal(&mut self, literal: &str) {
+        for expected in literal.bytes() {
+            assert_eq!(
+                self.bump(),
+                Some(expected),
+                "invalid literal starting at JSON offset {}",
+                self.pos
+            );
+        }
+    }
+}
