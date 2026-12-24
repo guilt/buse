@@ -7,6 +7,14 @@ All notable changes to `buse` are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- LVM2 thin/snapshot LV writes: unmapped chunk writes allocate free pool data
+  blocks (data space-map bitmap/refcount updates, mapping B-tree insertion and
+  balanced rebuilds, device mapped-block details, metadata space-map
+  bitmap/index updates), and snapshot writes COW shared blocks before updating
+  the mapping. Read-only opens only parse metadata and never modify PV bytes.
+  Covered by native `lvm-thin-a/b.pv` allocation, COW, persistence and
+  read-only invariance tests; validated with `thin_check` and real LVM
+  activation.
 - md linear-array expansion topology: contiguous added member roles
   (`raid_disks` bumped by `mdadm --grow --add`, no reshape flag) concatenate
   with unequal member sizes; covered by a generated regression test. Linear

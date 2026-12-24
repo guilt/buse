@@ -130,7 +130,7 @@ command and option.
 | `qcow2@key:"<key-spec>":<image>` | AES- or LUKS-encrypted qcow2 (`crypto` feature) |
 | `gpt@N:(disk)` / `mbr@N:(disk)` / `apm@N:(disk)` | Partition `N` from a partition table |
 | `disklabel@N:(disk)` / `disklabel64@N:(disk)` / `vtoc@N:(disk)` | BSD disklabel / DragonFly disklabel64 / Sun VTOC partition `N` |
-| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs read-only) |
+| `lvm@VG/LV:(pv1),(pv2)` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume across physical volumes (thin/snapshot LVs allocate/COW on write) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice |
 | `raid0`, `raid1`, `raid4`, `raid5`, `raidz`, `escrow` | Software RAID, mirroring, and escrow transforms |
 | `multipath:<path>,<path>,...` | Failover across multiple paths to the same block device |

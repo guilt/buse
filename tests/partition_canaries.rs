@@ -359,7 +359,7 @@ fn canary_lvm_thin_pool_and_snapshot() {
     let b = mem(fixture_bytes("lvm-thin-b.pv"));
     let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/thinlv").unwrap();
     assert_eq!(lv.size(), 2 * 1024 * 1024);
-    assert!(lv.read_only());
+    assert!(!lv.read_only());
     let mut got = vec![0u8; lv.size() as usize];
     lv.read_at(0, &mut got).unwrap();
     assert_eq!(&got[..65536], pat(3).as_slice());
@@ -371,12 +371,11 @@ fn canary_lvm_thin_pool_and_snapshot() {
     lv.read_at(65536 - 16, &mut cross).unwrap();
     assert_eq!(&cross[..16], &pat(3)[65520..]);
     assert!(cross[16..].iter().all(|&b| b == 0));
-    assert!(lv.write_at(0, b"x").is_err());
 
     // Snapshot shares the unchanged blocks and has its own COW blocks.
     let snap = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/snap").unwrap();
     assert_eq!(snap.size(), 2 * 1024 * 1024);
-    assert!(snap.read_only());
+    assert!(!snap.read_only());
     let mut got = vec![0u8; snap.size() as usize];
     snap.read_at(0, &mut got).unwrap();
     assert_eq!(&got[..65536], pat(1).as_slice());
@@ -384,7 +383,7 @@ fn canary_lvm_thin_pool_and_snapshot() {
     assert_eq!(&got[2 * 65536..3 * 65536], pat(2).as_slice());
     assert!(got[3 * 65536..].iter().all(|&b| b == 0));
 
-    // Backend spec selects among VGs/LVs and propagates read-only.
+    // Backend spec selects among VGs/LVs and propagates writability.
     let pa = fixture("lvm-thin-a.pv");
     let pb = fixture("lvm-thin-b.pv");
     let spec = format!(
@@ -393,10 +392,96 @@ fn canary_lvm_thin_pool_and_snapshot() {
         pb.display()
     );
     let via_spec = BackendSpec::parse(&spec).unwrap().open(false).unwrap();
-    assert!(via_spec.read_only());
+    assert!(!via_spec.read_only());
     let mut tag = vec![0u8; 65536];
     via_spec.read_at(65536, &mut tag).unwrap();
     assert_eq!(tag, pat(4));
+}
+
+#[test]
+fn canary_lvm_thin_write_allocation_and_snapshot_cow() {
+    // Writes allocate unmapped chunks, COW shared snapshot blocks, update the
+    // dm-thin mappings/details/bitmap space maps, and survive a fresh open.
+    let pat = |seed: u64| -> Vec<u8> {
+        (0..65536usize)
+            .map(|i| ((i * 31 + seed as usize * 17 + (i >> 8) * 7) & 0xff) as u8)
+            .collect()
+    };
+    let a = mem(fixture_bytes("lvm-thin-a.pv"));
+    let b = mem(fixture_bytes("lvm-thin-b.pv"));
+    let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/thinlv").unwrap();
+    let snap = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/snap").unwrap();
+    assert!(!lv.read_only());
+
+    // Allocate a previously unmapped chunk (chunk 1) through the thin pool.
+    let new_chunk = pat(7);
+    lv.write_at(65536, &new_chunk).unwrap();
+    let mut got = vec![0u8; 65536];
+    lv.read_at(65536, &mut got).unwrap();
+    assert_eq!(got, new_chunk);
+
+    // Chunk 2 shares data block 1 with the snapshot; writing it COWs the
+    // origin, leaving the snapshot's chunk 2 unchanged.
+    let origin_patch = pat(11);
+    lv.write_at(2 * 65536, &origin_patch).unwrap();
+    let mut got = vec![0u8; 65536];
+    lv.read_at(2 * 65536, &mut got).unwrap();
+    assert_eq!(got, origin_patch);
+    let mut snap_got = vec![0u8; 65536];
+    snap.read_at(2 * 65536, &mut snap_got).unwrap();
+    assert_eq!(snap_got, pat(2));
+
+    // Writing the snapshot COWs only snapshot-owned/shared data and leaves the
+    // origin's mappings and contents intact.
+    let snap_patch = pat(13);
+    snap.write_at(0, &snap_patch[..4096]).unwrap();
+    let mut snap_got = vec![0u8; 4096];
+    snap.read_at(0, &mut snap_got).unwrap();
+    assert_eq!(snap_got, &snap_patch[..4096]);
+    let mut origin_got = vec![0u8; 65536];
+    lv.read_at(0, &mut origin_got).unwrap();
+    assert_eq!(origin_got, pat(3));
+
+    // Every change is committed in the dm-thin metadata/data areas and is
+    // visible to a fresh open after dropping the old handles.
+    drop(lv);
+    drop(snap);
+    let lv = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/thinlv").unwrap();
+    let mut got = vec![0u8; 3 * 65536];
+    lv.read_at(0, &mut got).unwrap();
+    assert_eq!(&got[..65536], pat(3).as_slice());
+    assert_eq!(&got[65536..2 * 65536], new_chunk.as_slice());
+    assert_eq!(&got[2 * 65536..], origin_patch.as_slice());
+    let snap = LvmDevice::open(vec![a.clone(), b.clone()], "vgthin2/snap").unwrap();
+    let mut snap_got = vec![0u8; 3 * 65536];
+    snap.read_at(0, &mut snap_got).unwrap();
+    assert_eq!(&snap_got[..4096], &snap_patch[..4096]);
+    assert_eq!(&snap_got[65536..2 * 65536], pat(4).as_slice());
+    assert_eq!(&snap_got[2 * 65536..3 * 65536], pat(2).as_slice());
+
+    // Read-only opens never mutate metadata or data.
+    let before_a = fixture_bytes("lvm-thin-a.pv");
+    let before_b = fixture_bytes("lvm-thin-b.pv");
+    let ro_a = Arc::new(MemoryBackend::from_bytes(before_a.clone(), true));
+    let ro_b = Arc::new(MemoryBackend::from_bytes(before_b.clone(), true));
+    let ro = LvmDevice::open(
+        vec![
+            ro_a.clone() as Arc<dyn BlockDevice>,
+            ro_b.clone() as Arc<dyn BlockDevice>,
+        ],
+        "vgthin2/thinlv",
+    )
+    .unwrap();
+    assert!(ro.read_only());
+    let mut ro_read = vec![0u8; 65536];
+    ro.read_at(65536, &mut ro_read).unwrap();
+    assert!(ro.write_at(65536, b"x").is_err());
+    let mut after_a = vec![0u8; before_a.len()];
+    ro_a.read_at(0, &mut after_a).unwrap();
+    assert_eq!(after_a, before_a);
+    let mut after_b = vec![0u8; before_b.len()];
+    ro_b.read_at(0, &mut after_b).unwrap();
+    assert_eq!(after_b, before_b);
 }
 
 #[test]

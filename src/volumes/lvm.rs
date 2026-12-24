@@ -7,7 +7,10 @@
 //! (`type = "raid5"` / `"raid6"`, using LVM's default left-symmetric and
 //! rotating-zero-restart layouts) logical volumes across one or more physical
 //! volumes. Thin and snapshot LVs are mapped through the pool's dm-thin
-//! metadata (read-only; metadata updates are not performed).
+//! metadata and data LVs: writes allocate data blocks, update the dm-thin
+//! mapping/device-details trees and data/metadata space maps, and copy shared
+//! blocks on write for snapshots. Read-only opens only parse metadata and
+//! never mutate the PVs.
 
 use super::{le_u32, le_u64};
 use crate::block::{check_bounds, BlockDevice, SECTOR_SIZE};
@@ -101,9 +104,7 @@ enum SegmentKind {
     },
     Thin {
         chunk_bytes: u64,
-        /// Virtual block number to pool data block number.
-        mappings: BTreeMap<u64, u64>,
-        data: Arc<dyn BlockDevice>,
+        state: Arc<Mutex<ThinState>>,
     },
 }
 
@@ -127,11 +128,8 @@ impl Segment {
                 Err(last_err.unwrap_or_else(|| Error::invalid("lvm: mirror has no readable image")))
             }
             SegmentKind::Raid56 { .. } => self.read_raid56(within, out),
-            SegmentKind::Thin {
-                chunk_bytes,
-                mappings,
-                data,
-            } => {
+            SegmentKind::Thin { chunk_bytes, state } => {
+                let state = state.lock().expect("lvm thin state poisoned");
                 let mut pos = 0usize;
                 while pos < out.len() {
                     let relative = within
@@ -140,7 +138,8 @@ impl Segment {
                     let chunk = relative / *chunk_bytes;
                     let in_chunk = relative % *chunk_bytes;
                     let n = ((*chunk_bytes - in_chunk).min((out.len() - pos) as u64)) as usize;
-                    if let Some(&block) = mappings.get(&chunk) {
+                    if let Some(&packed) = state.mappings.get(&chunk) {
+                        let block = packed >> 24;
                         let phys = block
                             .checked_mul(*chunk_bytes)
                             .and_then(|base| base.checked_add(in_chunk))
@@ -148,12 +147,12 @@ impl Segment {
                         let end = phys
                             .checked_add(n as u64)
                             .ok_or_else(|| Error::invalid("lvm: thin data range overflows"))?;
-                        if end > data.size() {
+                        if end > state.pool.data.size() {
                             return Err(Error::invalid(format!(
                                 "lvm: thin mapping data block {block} is outside the pool data LV"
                             )));
                         }
-                        data.read_at(phys, &mut out[pos..pos + n])?;
+                        state.pool.data.read_at(phys, &mut out[pos..pos + n])?;
                     } else {
                         out[pos..pos + n].fill(0);
                     }
@@ -185,12 +184,34 @@ impl Segment {
                 }
             }
             SegmentKind::Raid56 { .. } => self.write_raid56(within, buf),
-            SegmentKind::Thin { .. } => Err(Error::ReadOnly),
+            SegmentKind::Thin { chunk_bytes, state } => {
+                let mut state = state.lock().expect("lvm thin state poisoned");
+                if !state.pool.writable {
+                    return Err(Error::ReadOnly);
+                }
+                let mut pos = 0usize;
+                while pos < buf.len() {
+                    let relative = within
+                        .checked_add(pos as u64)
+                        .ok_or_else(|| Error::invalid("lvm: thin logical offset overflows"))?;
+                    let chunk = relative / *chunk_bytes;
+                    let in_chunk = relative % *chunk_bytes;
+                    let n = ((*chunk_bytes - in_chunk).min((buf.len() - pos) as u64)) as usize;
+                    state.write_chunk_slice(chunk, in_chunk, &buf[pos..pos + n])?;
+                    pos += n;
+                }
+                Ok(())
+            }
         }
     }
 
     fn requires_read_only(&self) -> bool {
-        matches!(self.kind, SegmentKind::Thin { .. })
+        match &self.kind {
+            SegmentKind::Thin { state, .. } => {
+                !state.lock().expect("lvm thin state poisoned").pool.writable
+            }
+            _ => false,
+        }
     }
 
     fn raid56_map(&self, sector: u64) -> Result<(usize, usize, usize, u64)> {
@@ -356,7 +377,12 @@ impl Segment {
 const THIN_META_BLOCK: u64 = 4096;
 const THIN_SUPERBLOCK_XOR: u32 = 160_774;
 const THIN_NODE_XOR: u32 = 121_107;
+const THIN_BITMAP_XOR: u32 = 240_779;
+const THIN_INDEX_XOR: u32 = 160_478;
 const THIN_MAGIC: u64 = 27_022_010;
+const THIN_BITMAP_HEADER: usize = 16;
+const THIN_ENTRIES_PER_BLOCK: u64 = ((THIN_META_BLOCK as usize - THIN_BITMAP_HEADER) * 4) as u64;
+const THIN_MAX_METADATA_BITMAPS: usize = 255;
 
 fn crc32c_raw(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -520,6 +546,195 @@ fn walk_thin_node(
     Ok(())
 }
 
+fn thin_crc_set(block: &mut [u8], salt: u32) {
+    let crc = crc32c_raw(&block[4..]) ^ salt;
+    block[0..4].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn thin_crc_check(block: &[u8], salt: u32) -> bool {
+    block.len() >= 4 && (crc32c_raw(&block[4..]) ^ le_u32(&block[0..4])) == salt
+}
+
+fn bitmap_get(block: &[u8], bit: usize) -> u32 {
+    let byte = THIN_BITMAP_HEADER + bit / 4;
+    let shift = (bit % 4) * 2;
+    let raw = u32::from((block[byte] >> shift) & 0x3);
+    ((raw & 1) << 1) | ((raw >> 1) & 1)
+}
+
+fn bitmap_set(block: &mut [u8], bit: usize, value: u32) {
+    let byte = THIN_BITMAP_HEADER + bit / 4;
+    let shift = (bit % 4) * 2;
+    let raw = (((value & 1) << 1) | ((value >> 1) & 1)) as u8;
+    block[byte] = (block[byte] & !(0x3 << shift)) | (raw << shift);
+}
+
+#[derive(Clone)]
+struct ThinNode {
+    loc: u64,
+    flags: u32,
+    max_entries: u32,
+    value_size: u32,
+    keys: Vec<u64>,
+    values: Vec<Vec<u8>>,
+}
+
+fn thin_node_read(
+    metadata: &dyn BlockDevice,
+    loc: u64,
+    nr_metadata_blocks: u64,
+) -> Result<ThinNode> {
+    if loc == 0 || loc >= nr_metadata_blocks {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata block {loc} is outside nr_metadata_blocks {nr_metadata_blocks}"
+        )));
+    }
+    let mut block = vec![0u8; THIN_META_BLOCK as usize];
+    metadata.read_at(
+        loc.checked_mul(THIN_META_BLOCK)
+            .ok_or_else(|| Error::invalid("lvm: thin metadata offset overflows"))?,
+        &mut block,
+    )?;
+    if !thin_crc_check(&block, THIN_NODE_XOR) {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree block {loc} has a bad checksum"
+        )));
+    }
+    let flags = le_u32(&block[4..8]);
+    let flags = if flags == 1 {
+        1
+    } else if flags == 2 {
+        2
+    } else {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree block {loc} has invalid flags {flags}"
+        )));
+    };
+    let blocknr = le_u64(&block[8..16]);
+    if blocknr != loc {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata B-tree block {loc} claims block number {blocknr}"
+        )));
+    }
+    let nr_entries = le_u32(&block[16..20]) as usize;
+    let max_entries = le_u32(&block[20..24]);
+    let value_size = le_u32(&block[24..28]);
+    if max_entries == 0 || nr_entries > max_entries as usize || value_size == 0 {
+        return Err(Error::invalid(
+            "lvm: thin metadata B-tree node has an invalid entry count",
+        ));
+    }
+    if flags == 1 && value_size != 8 {
+        return Err(Error::invalid(format!(
+            "lvm: thin metadata internal node has value size {value_size}"
+        )));
+    }
+    let keys_end = 32usize
+        .checked_add(
+            (max_entries as usize)
+                .checked_mul(8)
+                .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?,
+        )
+        .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?;
+    let values_end = keys_end
+        .checked_add(
+            nr_entries
+                .checked_mul(value_size as usize)
+                .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?,
+        )
+        .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node size overflows"))?;
+    if values_end > block.len() {
+        return Err(Error::invalid(
+            "lvm: thin metadata B-tree node does not fit in a block",
+        ));
+    }
+    let mut keys = Vec::with_capacity(nr_entries);
+    for i in 0..nr_entries {
+        let key = le_u64(&block[32 + i * 8..40 + i * 8]);
+        if keys.last().is_some_and(|prev| key <= *prev) {
+            return Err(Error::invalid(
+                "lvm: thin metadata B-tree node keys are not strictly increasing",
+            ));
+        }
+        keys.push(key);
+    }
+    let mut values = Vec::with_capacity(nr_entries);
+    for i in 0..nr_entries {
+        let at = keys_end + i * value_size as usize;
+        values.push(block[at..at + value_size as usize].to_vec());
+    }
+    Ok(ThinNode {
+        loc,
+        flags,
+        max_entries,
+        value_size,
+        keys,
+        values,
+    })
+}
+
+fn thin_node_write(metadata: &dyn BlockDevice, node: &ThinNode) -> Result<()> {
+    let mut block = vec![0u8; THIN_META_BLOCK as usize];
+    block[4..8].copy_from_slice(&node.flags.to_le_bytes());
+    block[8..16].copy_from_slice(&node.loc.to_le_bytes());
+    block[16..20].copy_from_slice(&(node.keys.len() as u32).to_le_bytes());
+    block[20..24].copy_from_slice(&node.max_entries.to_le_bytes());
+    block[24..28].copy_from_slice(&node.value_size.to_le_bytes());
+    let keys_end = 32usize
+        .checked_add(node.max_entries as usize * 8)
+        .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree node overflows"))?;
+    if node.keys.len() > node.max_entries as usize {
+        return Err(Error::invalid(
+            "lvm: thin metadata B-tree node has too many entries",
+        ));
+    }
+    for (i, key) in node.keys.iter().enumerate() {
+        block[32 + i * 8..40 + i * 8].copy_from_slice(&key.to_le_bytes());
+    }
+    for (i, value) in node.values.iter().enumerate() {
+        if value.len() != node.value_size as usize {
+            return Err(Error::invalid(
+                "lvm: thin metadata B-tree value has wrong size",
+            ));
+        }
+        let at = keys_end + i * node.value_size as usize;
+        block[at..at + value.len()].copy_from_slice(value);
+    }
+    thin_crc_set(&mut block, THIN_NODE_XOR);
+    metadata.write_at(
+        node.loc
+            .checked_mul(THIN_META_BLOCK)
+            .ok_or_else(|| Error::invalid("lvm: thin metadata offset overflows"))?,
+        &block,
+    )
+}
+
+fn balanced_chunks<T>(items: &[T], max_entries: usize) -> Vec<&[T]> {
+    if items.is_empty() || max_entries == 0 {
+        return Vec::new();
+    }
+    let groups = items.len().div_ceil(max_entries);
+    let base = items.len() / groups;
+    let extra = items.len() % groups;
+    let mut out = Vec::with_capacity(groups);
+    let mut start = 0usize;
+    for group in 0..groups {
+        let len = base + usize::from(group < extra);
+        out.push(&items[start..start + len]);
+        start += len;
+    }
+    out
+}
+
+struct ThinState {
+    pool: Arc<ThinPool>,
+    device_id: u64,
+    root: u64,
+    /// Virtual chunk -> packed (data block << 24 | mapping time).
+    mappings: BTreeMap<u64, u64>,
+    mapped_blocks: u64,
+}
+
 struct ThinPool {
     metadata: Arc<dyn BlockDevice>,
     data: Arc<dyn BlockDevice>,
@@ -527,6 +742,8 @@ struct ThinPool {
     data_chunks: u64,
     nr_metadata_blocks: u64,
     mapping_roots: BTreeMap<u64, u64>,
+    writable: bool,
+    time: u32,
 }
 
 impl ThinPool {
@@ -606,6 +823,8 @@ impl ThinPool {
                 "lvm: thin pool metadata has no thin devices",
             ));
         }
+        let writable = !metadata.read_only() && !data.read_only();
+        let time = le_u32(&sb[44..48]);
         let mut mapping_roots = BTreeMap::new();
         for (dev_id, root) in roots_entries {
             if root == 0 || root >= nr_metadata_blocks {
@@ -626,6 +845,8 @@ impl ThinPool {
             data_chunks,
             nr_metadata_blocks,
             mapping_roots,
+            writable,
+            time,
         })
     }
 
@@ -646,7 +867,7 @@ impl ThinPool {
                     self.data_chunks
                 )));
             }
-            if mappings.insert(virtual_block, data_block).is_some() {
+            if mappings.insert(virtual_block, packed).is_some() {
                 return Err(Error::invalid(format!(
                     "lvm: duplicate thin mapping for virtual block {virtual_block}"
                 )));
@@ -656,9 +877,646 @@ impl ThinPool {
     }
 }
 
+impl ThinPool {
+    fn read_superblock(&self) -> Result<Vec<u8>> {
+        let mut sb = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata.read_at(0, &mut sb)?;
+        if le_u64(&sb[32..40]) != THIN_MAGIC || !thin_crc_check(&sb, THIN_SUPERBLOCK_XOR) {
+            return Err(Error::invalid(
+                "lvm: thin pool metadata superblock has a bad checksum",
+            ));
+        }
+        Ok(sb)
+    }
+
+    fn write_superblock(&self, sb: &mut [u8]) -> Result<()> {
+        thin_crc_set(sb, THIN_SUPERBLOCK_XOR);
+        self.metadata.write_at(0, sb)
+    }
+
+    fn descend_leaf(&self, root: u64, key: u64, missing_low: bool) -> Result<Option<ThinNode>> {
+        let mut loc = root;
+        for _ in 0..64 {
+            let node = thin_node_read(&*self.metadata, loc, self.nr_metadata_blocks)?;
+            if node.flags == 2 {
+                return Ok(Some(node));
+            }
+            if node.keys.is_empty() || node.values.is_empty() {
+                return Err(Error::invalid(
+                    "lvm: thin metadata internal B-tree node has no entries",
+                ));
+            }
+            if key < node.keys[0] {
+                if missing_low {
+                    return Ok(None);
+                }
+                return Err(Error::invalid("lvm: thin metadata B-tree key out of range"));
+            }
+            let index = node
+                .keys
+                .iter()
+                .rposition(|k| *k <= key)
+                .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree lookup failed"))?;
+            loc =
+                u64::from_le_bytes(node.values[index].as_slice().try_into().map_err(|_| {
+                    Error::invalid("lvm: thin metadata child pointer is malformed")
+                })?);
+        }
+        Err(Error::invalid("lvm: thin metadata B-tree is too deep"))
+    }
+
+    fn btree_lookup(&self, root: u64, key: u64) -> Result<Option<Vec<u8>>> {
+        let leaf = self
+            .descend_leaf(root, key, false)?
+            .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree leaf missing"))?;
+        Ok(leaf
+            .keys
+            .iter()
+            .position(|k| *k == key)
+            .map(|i| leaf.values[i].clone()))
+    }
+
+    fn btree_update_existing(&self, root: u64, key: u64, value: &[u8]) -> Result<()> {
+        let mut leaf = self
+            .descend_leaf(root, key, false)?
+            .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree leaf missing"))?;
+        let index = leaf
+            .keys
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| Error::invalid("lvm: thin metadata B-tree key not found"))?;
+        if leaf.values[index].len() != value.len() {
+            return Err(Error::invalid(
+                "lvm: thin metadata B-tree value size mismatch",
+            ));
+        }
+        leaf.values[index].copy_from_slice(value);
+        thin_node_write(&*self.metadata, &leaf)
+    }
+
+    fn btree_insert_leaf(&self, root: u64, key: u64, value: &[u8]) -> Result<bool> {
+        let Some(mut leaf) = self.descend_leaf(root, key, true)? else {
+            return Ok(false);
+        };
+        if let Some(index) = leaf.keys.iter().position(|k| *k == key) {
+            if leaf.values[index].len() != value.len() {
+                return Err(Error::invalid(
+                    "lvm: thin metadata B-tree value size mismatch",
+                ));
+            }
+            leaf.values[index].copy_from_slice(value);
+            thin_node_write(&*self.metadata, &leaf)?;
+            return Ok(true);
+        }
+        if leaf.keys.len() >= leaf.max_entries as usize {
+            return Ok(false);
+        }
+        let index = leaf.keys.partition_point(|k| *k < key);
+        leaf.keys.insert(index, key);
+        leaf.values.insert(index, value.to_vec());
+        thin_node_write(&*self.metadata, &leaf)?;
+        Ok(true)
+    }
+
+    fn mapping_roots_root(&self) -> Result<u64> {
+        Ok(le_u64(&self.read_superblock()?[320..328]))
+    }
+
+    fn device_mapped_blocks(&self, dev_id: u64) -> Result<u64> {
+        let sb = self.read_superblock()?;
+        let details_root = le_u64(&sb[328..336]);
+        let value = self.btree_lookup(details_root, dev_id)?.ok_or_else(|| {
+            Error::invalid(format!(
+                "lvm: thin device id {dev_id} is not in the pool metadata"
+            ))
+        })?;
+        if value.len() < 24 {
+            return Err(Error::invalid(
+                "lvm: thin device details have the wrong size",
+            ));
+        }
+        Ok(le_u64(&value[0..8]))
+    }
+
+    fn set_device_mapped_blocks(&self, dev_id: u64, mapped_blocks: u64) -> Result<()> {
+        let sb = self.read_superblock()?;
+        let details_root = le_u64(&sb[328..336]);
+        let mut value = self.btree_lookup(details_root, dev_id)?.ok_or_else(|| {
+            Error::invalid(format!(
+                "lvm: thin device id {dev_id} is not in the pool metadata"
+            ))
+        })?;
+        if value.len() < 24 {
+            return Err(Error::invalid(
+                "lvm: thin device details have the wrong size",
+            ));
+        }
+        value[0..8].copy_from_slice(&mapped_blocks.to_le_bytes());
+        self.btree_update_existing(details_root, dev_id, &value)
+    }
+
+    fn alloc_meta_block(&self) -> Result<u64> {
+        let mut sb = self.read_superblock()?;
+        let nr_blocks = le_u64(&sb[192..200]);
+        let nr_allocated = le_u64(&sb[200..208]);
+        let index_loc = le_u64(&sb[208..216]);
+        let mut index = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata
+            .read_at(index_loc * THIN_META_BLOCK, &mut index)?;
+        if !thin_crc_check(&index, THIN_INDEX_XOR) || le_u64(&index[8..16]) != index_loc {
+            return Err(Error::invalid(
+                "lvm: thin metadata space-map index has a bad checksum",
+            ));
+        }
+        let nr_indexes = usize::try_from(nr_blocks.div_ceil(THIN_ENTRIES_PER_BLOCK))
+            .map_err(|_| Error::invalid("lvm: thin metadata space-map size overflows"))?;
+        for idx in 0..nr_indexes.min(THIN_MAX_METADATA_BITMAPS) {
+            let base = 16 + idx * 16;
+            let bm_loc = le_u64(&index[base..base + 8]);
+            let nr_free = le_u32(&index[base + 8..base + 12]);
+            let none_free_before = le_u32(&index[base + 12..base + 16]);
+            if nr_free == 0 || bm_loc == 0 {
+                continue;
+            }
+            let mut bitmap = vec![0u8; THIN_META_BLOCK as usize];
+            self.metadata
+                .read_at(bm_loc * THIN_META_BLOCK, &mut bitmap)?;
+            if !thin_crc_check(&bitmap, THIN_BITMAP_XOR) || le_u64(&bitmap[8..16]) != bm_loc {
+                return Err(Error::invalid(
+                    "lvm: thin metadata space-map bitmap has a bad checksum",
+                ));
+            }
+            for bit in 0..THIN_ENTRIES_PER_BLOCK as usize {
+                let block = idx as u64 * THIN_ENTRIES_PER_BLOCK + bit as u64;
+                if block >= nr_blocks {
+                    break;
+                }
+                if bitmap_get(&bitmap, bit) == 0 {
+                    bitmap_set(&mut bitmap, bit, 1);
+                    thin_crc_set(&mut bitmap, THIN_BITMAP_XOR);
+                    self.metadata.write_at(bm_loc * THIN_META_BLOCK, &bitmap)?;
+                    index[base + 8..base + 12].copy_from_slice(&(nr_free - 1).to_le_bytes());
+                    if none_free_before as usize == bit {
+                        index[base + 12..base + 16]
+                            .copy_from_slice(&((bit + 1) as u32).to_le_bytes());
+                    }
+                    thin_crc_set(&mut index, THIN_INDEX_XOR);
+                    self.metadata
+                        .write_at(index_loc * THIN_META_BLOCK, &index)?;
+                    sb[200..208].copy_from_slice(&(nr_allocated + 1).to_le_bytes());
+                    self.write_superblock(&mut sb)?;
+                    return Ok(block);
+                }
+            }
+        }
+        Err(Error::invalid("lvm: thin pool metadata space is full"))
+    }
+
+    fn free_meta_block(&self, block: u64) -> Result<()> {
+        let mut sb = self.read_superblock()?;
+        let nr_allocated = le_u64(&sb[200..208]);
+        let index_loc = le_u64(&sb[208..216]);
+        let index_num = block / THIN_ENTRIES_PER_BLOCK;
+        let bit_in_block = (block % THIN_ENTRIES_PER_BLOCK) as usize;
+        let idx = usize::try_from(index_num)
+            .map_err(|_| Error::invalid("lvm: thin metadata index overflows"))?;
+        if idx >= THIN_MAX_METADATA_BITMAPS {
+            return Err(Error::invalid("lvm: thin metadata block out of range"));
+        }
+        let mut index = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata
+            .read_at(index_loc * THIN_META_BLOCK, &mut index)?;
+        let base = 16 + idx * 16;
+        if base + 16 > index.len() {
+            return Err(Error::invalid("lvm: thin metadata index out of range"));
+        }
+        let bm_loc = le_u64(&index[base..base + 8]);
+        let nr_free = le_u32(&index[base + 8..base + 12]);
+        let none_free_before = le_u32(&index[base + 12..base + 16]);
+        let mut bitmap = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata
+            .read_at(bm_loc * THIN_META_BLOCK, &mut bitmap)?;
+        let old = bitmap_get(&bitmap, bit_in_block);
+        if old == 0 {
+            return Err(Error::invalid(
+                "lvm: freeing an unallocated thin metadata block",
+            ));
+        }
+        if old == 3 {
+            return Err(Error::unsupported(
+                "lvm: freeing a multiply-referenced thin metadata block",
+            ));
+        }
+        bitmap_set(&mut bitmap, bit_in_block, old - 1);
+        thin_crc_set(&mut bitmap, THIN_BITMAP_XOR);
+        self.metadata.write_at(bm_loc * THIN_META_BLOCK, &bitmap)?;
+        index[base + 8..base + 12].copy_from_slice(&(nr_free + 1).to_le_bytes());
+        index[base + 12..base + 16]
+            .copy_from_slice(&none_free_before.min(bit_in_block as u32).to_le_bytes());
+        thin_crc_set(&mut index, THIN_INDEX_XOR);
+        self.metadata
+            .write_at(index_loc * THIN_META_BLOCK, &index)?;
+        sb[200..208].copy_from_slice(&nr_allocated.wrapping_sub(1).to_le_bytes());
+        self.write_superblock(&mut sb)
+    }
+
+    fn data_root(&self, sb: &[u8]) -> (u64, u64, u64, u64) {
+        (
+            le_u64(&sb[64..72]),
+            le_u64(&sb[72..80]),
+            le_u64(&sb[80..88]),
+            le_u64(&sb[88..96]),
+        )
+    }
+
+    fn set_data_root_allocated(&self, sb: &mut [u8], nr_allocated: u64) {
+        sb[72..80].copy_from_slice(&nr_allocated.to_le_bytes());
+    }
+
+    fn refcount_get(&self, root: u64, block: u64) -> Result<u32> {
+        if root == 0 {
+            return Ok(0);
+        }
+        let leaf = self
+            .descend_leaf(root, block, true)?
+            .ok_or_else(|| Error::invalid("lvm: thin refcount tree leaf missing"))?;
+        if leaf.flags != 2 || leaf.value_size != 4 {
+            return Err(Error::unsupported(
+                "lvm: unsupported thin data refcount tree layout",
+            ));
+        }
+        Ok(leaf
+            .keys
+            .iter()
+            .position(|k| *k == block)
+            .map(|i| le_u32(&leaf.values[i]))
+            .unwrap_or(0))
+    }
+
+    fn refcount_set(&self, root: u64, block: u64, count: u32) -> Result<()> {
+        if root == 0 {
+            return Err(Error::unsupported(
+                "lvm: thin data refcount tree is not initialized",
+            ));
+        }
+        let leaf = self
+            .descend_leaf(root, block, true)?
+            .ok_or_else(|| Error::invalid("lvm: thin refcount tree leaf missing"))?;
+        if leaf.flags != 2 || leaf.value_size != 4 {
+            return Err(Error::unsupported(
+                "lvm: unsupported thin data refcount tree layout",
+            ));
+        }
+        let mut leaf = leaf;
+        if let Some(index) = leaf.keys.iter().position(|k| *k == block) {
+            leaf.values[index].copy_from_slice(&count.to_le_bytes());
+            thin_node_write(&*self.metadata, &leaf)?;
+            return Ok(());
+        }
+        if leaf.keys.len() >= leaf.max_entries as usize {
+            return Err(Error::unsupported(
+                "lvm: thin data refcount tree node is full",
+            ));
+        }
+        let index = leaf.keys.partition_point(|k| *k < block);
+        leaf.keys.insert(index, block);
+        leaf.values.insert(index, count.to_le_bytes().to_vec());
+        thin_node_write(&*self.metadata, &leaf)
+    }
+
+    fn refcount_remove(&self, root: u64, block: u64) -> Result<()> {
+        if root == 0 {
+            return Ok(());
+        }
+        let leaf = self
+            .descend_leaf(root, block, true)?
+            .ok_or_else(|| Error::invalid("lvm: thin refcount tree leaf missing"))?;
+        if leaf.flags != 2 || leaf.value_size != 4 {
+            return Err(Error::unsupported(
+                "lvm: unsupported thin data refcount tree layout",
+            ));
+        }
+        let mut leaf = leaf;
+        let Some(index) = leaf.keys.iter().position(|k| *k == block) else {
+            return Ok(());
+        };
+        leaf.keys.remove(index);
+        leaf.values.remove(index);
+        thin_node_write(&*self.metadata, &leaf)
+    }
+
+    fn data_sm_count(&self, block: u64) -> Result<u32> {
+        if block >= self.data_chunks {
+            return Err(Error::invalid(format!(
+                "lvm: thin data block {block} is outside the pool"
+            )));
+        }
+        let sb = self.read_superblock()?;
+        let (_, _, bitmap_root, ref_root) = self.data_root(&sb);
+        let index = block / THIN_ENTRIES_PER_BLOCK;
+        let bit = (block % THIN_ENTRIES_PER_BLOCK) as usize;
+        let leaf = self
+            .descend_leaf(bitmap_root, index, false)?
+            .ok_or_else(|| Error::invalid("lvm: thin data bitmap index missing"))?;
+        let pos = leaf
+            .keys
+            .iter()
+            .position(|k| *k == index)
+            .ok_or_else(|| Error::invalid("lvm: thin data bitmap index missing"))?;
+        let value = &leaf.values[pos];
+        if value.len() != 16 {
+            return Err(Error::invalid(
+                "lvm: thin data bitmap index entry has wrong size",
+            ));
+        }
+        let bm_loc = le_u64(&value[0..8]);
+        let mut bitmap = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata
+            .read_at(bm_loc * THIN_META_BLOCK, &mut bitmap)?;
+        let raw = bitmap_get(&bitmap, bit);
+        if raw == 3 {
+            self.refcount_get(ref_root, block)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    fn set_data_sm_count(&self, block: u64, new_count: u32) -> Result<()> {
+        if block >= self.data_chunks {
+            return Err(Error::invalid(format!(
+                "lvm: thin data block {block} is outside the pool"
+            )));
+        }
+        let mut sb = self.read_superblock()?;
+        let (_, nr_allocated, bitmap_root, ref_root) = self.data_root(&sb);
+        let index = block / THIN_ENTRIES_PER_BLOCK;
+        let bit = (block % THIN_ENTRIES_PER_BLOCK) as usize;
+        let leaf = self
+            .descend_leaf(bitmap_root, index, false)?
+            .ok_or_else(|| Error::invalid("lvm: thin data bitmap index missing"))?;
+        let mut leaf = leaf;
+        let pos = leaf
+            .keys
+            .iter()
+            .position(|k| *k == index)
+            .ok_or_else(|| Error::invalid("lvm: thin data bitmap index missing"))?;
+        if leaf.values[pos].len() != 16 {
+            return Err(Error::invalid(
+                "lvm: thin data bitmap index entry has wrong size",
+            ));
+        }
+        let entry = leaf.values[pos].clone();
+        let bm_loc = le_u64(&entry[0..8]);
+        let mut nr_free = le_u32(&entry[8..12]);
+        let mut none_free_before = le_u32(&entry[12..16]);
+        let mut bitmap = vec![0u8; THIN_META_BLOCK as usize];
+        self.metadata
+            .read_at(bm_loc * THIN_META_BLOCK, &mut bitmap)?;
+        if !thin_crc_check(&bitmap, THIN_BITMAP_XOR) || le_u64(&bitmap[8..16]) != bm_loc {
+            return Err(Error::invalid(
+                "lvm: thin data space-map bitmap has a bad checksum",
+            ));
+        }
+        let raw = bitmap_get(&bitmap, bit);
+        let old_count = if raw == 3 {
+            self.refcount_get(ref_root, block)?
+        } else {
+            raw
+        };
+        let mut nr_allocated = nr_allocated;
+        if old_count == 0 && new_count > 0 {
+            nr_allocated = nr_allocated
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("lvm: thin data allocation count overflows"))?;
+            nr_free = nr_free
+                .checked_sub(1)
+                .ok_or_else(|| Error::invalid("lvm: thin data space map is inconsistent"))?;
+            if none_free_before as usize == bit {
+                none_free_before = (bit + 1) as u32;
+            }
+        } else if old_count > 0 && new_count == 0 {
+            nr_allocated = nr_allocated
+                .checked_sub(1)
+                .ok_or_else(|| Error::invalid("lvm: thin data allocation count is inconsistent"))?;
+            nr_free = nr_free
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("lvm: thin data space map overflows"))?;
+            none_free_before = none_free_before.min(bit as u32);
+        }
+        if new_count <= 2 {
+            if raw == 3 {
+                self.refcount_remove(ref_root, block)?;
+            }
+            bitmap_set(&mut bitmap, bit, new_count);
+        } else {
+            bitmap_set(&mut bitmap, bit, 3);
+            self.refcount_set(ref_root, block, new_count)?;
+        }
+        thin_crc_set(&mut bitmap, THIN_BITMAP_XOR);
+        self.metadata.write_at(bm_loc * THIN_META_BLOCK, &bitmap)?;
+        leaf.values[pos][8..12].copy_from_slice(&nr_free.to_le_bytes());
+        leaf.values[pos][12..16].copy_from_slice(&none_free_before.to_le_bytes());
+        thin_node_write(&*self.metadata, &leaf)?;
+        self.set_data_root_allocated(&mut sb, nr_allocated);
+        self.write_superblock(&mut sb)
+    }
+
+    fn alloc_data_block(&self) -> Result<u64> {
+        let sb = self.read_superblock()?;
+        let (nr_blocks, nr_allocated, bitmap_root, _) = self.data_root(&sb);
+        if nr_allocated >= nr_blocks {
+            return Err(Error::invalid("lvm: thin pool data space is full"));
+        }
+        let leaf = self
+            .descend_leaf(bitmap_root, 0, false)?
+            .ok_or_else(|| Error::invalid("lvm: thin data bitmap root missing"))?;
+        if leaf.flags != 2 || leaf.value_size != 16 {
+            return Err(Error::unsupported(
+                "lvm: unsupported thin data space-map layout",
+            ));
+        }
+        for (pos, value) in leaf.values.iter().enumerate() {
+            if value.len() != 16 {
+                return Err(Error::invalid(
+                    "lvm: thin data bitmap index entry has wrong size",
+                ));
+            }
+            let index = leaf.keys[pos];
+            let bm_loc = le_u64(&value[0..8]);
+            let nr_free = le_u32(&value[8..12]);
+            if nr_free == 0 {
+                continue;
+            }
+            let mut bitmap = vec![0u8; THIN_META_BLOCK as usize];
+            self.metadata
+                .read_at(bm_loc * THIN_META_BLOCK, &mut bitmap)?;
+            if !thin_crc_check(&bitmap, THIN_BITMAP_XOR) || le_u64(&bitmap[8..16]) != bm_loc {
+                return Err(Error::invalid(
+                    "lvm: thin data space-map bitmap has a bad checksum",
+                ));
+            }
+            let start = index
+                .checked_mul(THIN_ENTRIES_PER_BLOCK)
+                .ok_or_else(|| Error::invalid("lvm: thin data bitmap index overflows"))?;
+            for bit in 0..THIN_ENTRIES_PER_BLOCK as usize {
+                let block = start
+                    .checked_add(bit as u64)
+                    .ok_or_else(|| Error::invalid("lvm: thin data block index overflows"))?;
+                if block >= self.data_chunks {
+                    break;
+                }
+                if bitmap_get(&bitmap, bit) == 0 {
+                    self.set_data_sm_count(block, 1)?;
+                    return Ok(block);
+                }
+            }
+        }
+        Err(Error::invalid("lvm: thin pool data space is full"))
+    }
+
+    fn build_btree(&self, entries: &BTreeMap<u64, u64>) -> Result<u64> {
+        const VALUE_SIZE: u32 = 8;
+        let max_entries = 252u32;
+        let make_node = |loc: u64, flags: u32, items: &[(u64, u64)]| -> Result<ThinNode> {
+            Ok(ThinNode {
+                loc,
+                flags,
+                max_entries,
+                value_size: VALUE_SIZE,
+                keys: items.iter().map(|(k, _)| *k).collect(),
+                values: items
+                    .iter()
+                    .map(|(_, v)| v.to_le_bytes().to_vec())
+                    .collect(),
+            })
+        };
+        if entries.is_empty() {
+            let loc = self.alloc_meta_block()?;
+            let node = make_node(loc, 2, &[])?;
+            thin_node_write(&*self.metadata, &node)?;
+            return Ok(loc);
+        }
+        let items: Vec<(u64, u64)> = entries.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut level: Vec<(u64, u64)> = Vec::new();
+        for chunk in balanced_chunks(&items, max_entries as usize) {
+            let loc = self.alloc_meta_block()?;
+            let node = make_node(loc, 2, chunk)?;
+            thin_node_write(&*self.metadata, &node)?;
+            level.push((chunk[0].0, loc));
+        }
+        while level.len() > 1 {
+            let mut next = Vec::new();
+            for chunk in balanced_chunks(&level, max_entries as usize) {
+                let loc = self.alloc_meta_block()?;
+                let node = make_node(loc, 1, chunk)?;
+                thin_node_write(&*self.metadata, &node)?;
+                next.push((chunk[0].0, loc));
+            }
+            level = next;
+        }
+        Ok(level[0].1)
+    }
+
+    fn collect_btree_blocks(&self, root: u64, out: &mut Vec<u64>) -> Result<()> {
+        let node = thin_node_read(&*self.metadata, root, self.nr_metadata_blocks)?;
+        if node.flags == 1 {
+            for value in &node.values {
+                let child = u64::from_le_bytes(value.as_slice().try_into().map_err(|_| {
+                    Error::invalid("lvm: thin metadata child pointer is malformed")
+                })?);
+                self.collect_btree_blocks(child, out)?;
+            }
+        }
+        out.push(root);
+        Ok(())
+    }
+
+    fn free_btree(&self, root: u64) -> Result<()> {
+        let mut blocks = Vec::new();
+        self.collect_btree_blocks(root, &mut blocks)?;
+        for block in blocks {
+            self.free_meta_block(block)?;
+        }
+        Ok(())
+    }
+}
+
+impl ThinState {
+    fn update_mapping_value(&self, chunk: u64, packed: u64) -> Result<()> {
+        self.pool
+            .btree_update_existing(self.root, chunk, &packed.to_le_bytes())
+    }
+
+    fn insert_mapping_value(&mut self, chunk: u64, packed: u64) -> Result<()> {
+        if self
+            .pool
+            .btree_insert_leaf(self.root, chunk, &packed.to_le_bytes())?
+        {
+            return Ok(());
+        }
+        let mut new_mappings = self.mappings.clone();
+        new_mappings.insert(chunk, packed);
+        let new_root = self.pool.build_btree(&new_mappings)?;
+        let top_root = self.pool.mapping_roots_root()?;
+        self.pool
+            .btree_update_existing(top_root, self.device_id, &new_root.to_le_bytes())?;
+        let old_root = self.root;
+        self.root = new_root;
+        self.mappings = new_mappings;
+        self.pool.free_btree(old_root)
+    }
+
+    fn write_chunk_slice(&mut self, chunk: u64, in_chunk: u64, data: &[u8]) -> Result<()> {
+        let chunk_bytes = self.pool.chunk_bytes;
+        let block = if let Some(&packed) = self.mappings.get(&chunk) {
+            let old_block = packed >> 24;
+            let count = self.pool.data_sm_count(old_block)?;
+            if count > 1 {
+                let new_block = self.pool.alloc_data_block()?;
+                let len = usize::try_from(chunk_bytes)
+                    .map_err(|_| Error::invalid("lvm: thin chunk size overflows"))?;
+                let mut buffer = vec![0u8; len];
+                self.pool
+                    .data
+                    .read_at(old_block * chunk_bytes, &mut buffer)?;
+                self.pool.data.write_at(new_block * chunk_bytes, &buffer)?;
+                self.pool.set_data_sm_count(old_block, count - 1)?;
+                let new_packed = (new_block << 24) | u64::from(self.pool.time);
+                self.update_mapping_value(chunk, new_packed)?;
+                self.mappings.insert(chunk, new_packed);
+                new_block
+            } else {
+                old_block
+            }
+        } else {
+            let new_block = self.pool.alloc_data_block()?;
+            let len = usize::try_from(chunk_bytes)
+                .map_err(|_| Error::invalid("lvm: thin chunk size overflows"))?;
+            let zeros = vec![0u8; len];
+            self.pool.data.write_at(new_block * chunk_bytes, &zeros)?;
+            let new_packed = (new_block << 24) | u64::from(self.pool.time);
+            self.insert_mapping_value(chunk, new_packed)?;
+            self.mappings.insert(chunk, new_packed);
+            self.mapped_blocks = self
+                .mapped_blocks
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("lvm: thin mapped block count overflows"))?;
+            self.pool
+                .set_device_mapped_blocks(self.device_id, self.mapped_blocks)?;
+            new_block
+        };
+        let physical = block
+            .checked_mul(chunk_bytes)
+            .and_then(|base| base.checked_add(in_chunk))
+            .ok_or_else(|| Error::invalid("lvm: thin data offset overflows"))?;
+        self.pool.data.write_at(physical, data)
+    }
+}
+
 struct SegmentDevice {
     segments: Vec<Segment>,
     size: u64,
+    read_only: bool,
 }
 
 impl SegmentDevice {
@@ -668,6 +1526,7 @@ impl SegmentDevice {
         }
         segments.sort_by_key(|segment| segment.start);
         let mut size = 0u64;
+        let mut read_only = false;
         for segment in &segments {
             if segment.start != size {
                 return Err(Error::invalid(
@@ -677,11 +1536,16 @@ impl SegmentDevice {
             size = size
                 .checked_add(segment.len)
                 .ok_or_else(|| Error::invalid("lvm: hidden logical volume size overflows"))?;
+            read_only |= segment.requires_read_only();
         }
         if size == 0 {
             return Err(Error::invalid("lvm: hidden logical volume has zero size"));
         }
-        Ok(Self { segments, size })
+        Ok(Self {
+            segments,
+            size,
+            read_only,
+        })
     }
 
     fn segment_at(&self, offset: u64) -> Result<(&Segment, u64)> {
@@ -704,7 +1568,7 @@ impl BlockDevice for SegmentDevice {
     }
 
     fn read_only(&self) -> bool {
-        true
+        self.read_only
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -719,11 +1583,31 @@ impl BlockDevice for SegmentDevice {
         Ok(())
     }
 
-    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<()> {
-        Err(Error::ReadOnly)
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        check_bounds(self.size, offset, buf.len() as u64)?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let (segment, within) = self.segment_at(offset + done as u64)?;
+            let n = ((segment.len - within).min((buf.len() - done) as u64)) as usize;
+            segment.write_within(within, &buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
     }
 
     fn flush(&self) -> Result<()> {
+        for segment in &self.segments {
+            if let SegmentKind::Mirrors(sets) = &segment.kind {
+                for set in sets {
+                    for stripe in &set.stripes {
+                        stripe.dev.flush()?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1611,13 +2495,25 @@ fn parse_lv_segments(
                     depth,
                 )?;
                 let mappings = pool.mappings_for(device_id)?;
+                let root = *pool.mapping_roots.get(&device_id).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "lvm: thin device id {device_id} is not in the pool metadata"
+                    ))
+                })?;
+                let mapped_blocks = pool.device_mapped_blocks(device_id)?;
+                let state = Arc::new(Mutex::new(ThinState {
+                    pool: Arc::clone(&pool),
+                    device_id,
+                    root,
+                    mappings,
+                    mapped_blocks,
+                }));
                 segments.push(Segment {
                     start,
                     len,
                     kind: SegmentKind::Thin {
                         chunk_bytes: pool.chunk_bytes,
-                        mappings,
-                        data: Arc::clone(&pool.data),
+                        state,
                     },
                 });
             }
@@ -1868,5 +2764,26 @@ impl BlockDevice for LvmDevice {
             member.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balanced_chunks;
+
+    #[test]
+    fn thin_btree_chunks_balance_without_underfull_tail() {
+        for len in [0usize, 1, 251, 252, 253, 304, 504, 505, 1000] {
+            let items: Vec<usize> = (0..len).collect();
+            let chunks = balanced_chunks(&items, 252);
+            assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), len);
+            for chunk in &chunks {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= 252);
+                if len > 252 {
+                    assert!(chunk.len() >= 84, "len {len} chunk {}", chunk.len());
+                }
+            }
+        }
     }
 }

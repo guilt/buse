@@ -106,7 +106,7 @@ topology in parentheses, e.g. raid0:(raid1:mem:64K,mem:64K),(raid1:mem:64K,mem:6
     disklabel64@N:(<disk>)               slice DragonFly BSD disklabel64 partition N
     vtoc@N:(<disk>)                      slice Sun VTOC partition N (SPARC/x86)
     lvm@VG/LV:(<pv>),(<pv>)              Linux LVM2 linear/striped/mirror/RAID1/5/6/
-                                        thin/snapshot LV (thin/snapshot read-only)
+                                        thin/snapshot LV (thin allocation/COW writable)
     slice@<offset>+<length>:(<disk>)     arbitrary byte-range slice
     vhd:<image> / vhdx:<image>           VHD / VHDX disk image wrappers
     qcow2[@snapshot]:<image>             qcow2 image wrapper (snapshot = read-only)

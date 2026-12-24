@@ -37,7 +37,9 @@ reads, CLI `buse parts` output, and corruption handling.
 - `lvm-thin-a.pv`, `lvm-thin-b.pv` — native LVM2 thin pool physical volumes
   (8 MiB each) with a 2 MiB thin LV and snapshot, sparse holes and COW blocks
   written through `/dev/vgthin2/thinlv` and `/dev/vgthin2/snap` in a Linux
-  guest; covers dm-thin metadata B-tree parsing and shared snapshot mappings.
+  guest; covers dm-thin metadata B-tree parsing, shared snapshot mappings,
+  writable allocation/COW (validated with `thin_check` and LVM activation),
+  and read-only raw-byte invariance.
 
 `scripts/vm-canary-freebsd.sh` boots an official FreeBSD cloud image under
 QEMU, creates a native BSD disklabel image inside the guest with `mdconfig` and

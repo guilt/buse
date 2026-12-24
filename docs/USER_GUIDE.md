@@ -308,7 +308,7 @@ Rules:
 | `disklabel@N:(disk)` | BSD disklabel partition `N` | 1-based slot (`a`=1, `b`=2, ...); LE/BE classic labels |
 | `disklabel64@N:(disk)` | DragonFly BSD disklabel64 partition `N` | 1-based slot (`a`=1, ...); CRC32-verified 64-bit byte offsets |
 | `vtoc@N:(disk)` | Sun VTOC partition `N` | 1-based slot (`s0`=1, ...); SPARC VTOC_8 and x86/illumos VTOC_16 layouts; magic, checksum and sanity checked |
-| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs are read-only |
+| `lvm@VG/LV:(pv1),(pv2),...` | Linux LVM2 linear, striped, mirrored, RAID1, RAID5/6 or thin/snapshot logical volume | PV label/PV header/MDA parsing; linear/striped segments, mirror/RAID1 images, RAID5/6 with parity and dm-thin mappings across one or more PVs; thin/snapshot LVs allocate data blocks and COW shared blocks on write (read-only opens never mutate) |
 | `slice@OFFSET+LEN:(disk)` | Arbitrary byte-range slice | Bounds checked |
 | `md:m,m,...` | Linux md RAID array | Superblock 0.90/1.0/1.1/1.2; linear, RAID-0/1/4/5/6/10 (near/far/offset/far-sets); degraded assembly for RAID-1/4/5/6/10; active reshape old/new geometry, level/chunk/layout changes |
 | `luks:"KEY-SPEC"[+"KEY-SPEC"]:(image)` | LUKS1/LUKS2 encrypted volume | `crypto` feature; passphrase(s) in key spec (multiple quoted specs joined by `+` for active re-encryption segments with different keyslots); AES-XTS/CBC and XTS Serpent/Twofish/Camellia/ARIA/SM4/Kuznyechik/Cast6, dm-integrity HMAC/AEAD/CMAC/ChaCha20-Poly1305, re-encryption metadata |
@@ -422,13 +422,17 @@ format drivers (creating other container formats is out of scope; use
   striped, mirrored, RAID1/5/6 and thin/snapshot logical volumes
   (`stripe_count >= 1`, `stripe_size` chunk rotation across PVs, mirror images
   across PVs, or dm-thin metadata B-trees with shared snapshot blocks).
-  Thin/snapshot LVs are exposed read-only because allocating or COW-updating
-  dm-thin metadata is not implemented; select a thin LV, not the thin pool
-  itself.
+  Thin/snapshot LVs are writable: unmapped chunk writes allocate free pool
+  data blocks, insert mappings, update the device's mapped-block count and
+  data/metadata space maps, and rebuild the mapping B-tree when a leaf fills;
+  writes to blocks shared by snapshots COW-copy the old chunk before updating
+  the mapping. Read-only opens only parse metadata and never modify the PV
+  bytes. Select a thin/snapshot LV, not the thin pool itself.
 
-Not implemented: LVM thin metadata writes/allocation and opening a thin-pool
-LV directly. LVM RAID5/RAID6 use the default LVM layouts (left-symmetric /
-rotating-zero-restart).
+Not implemented / rejected by design: opening a thin-pool LV directly (the
+pool LV is a control device with no data-address space; select one of its thin
+or snapshot LVs). LVM RAID5/RAID6 use the default LVM layouts
+(left-symmetric / rotating-zero-restart).
 
 Out of scope: filesystem parsing (ext4/APFS/NTFS/etc.), mounting, and
 filesystem-level encryption (including APFS-native encryption and FileVault on
@@ -776,7 +780,7 @@ command (with `--quiet`) as its detached helper.
 |---|---|
 | `buse info` reports `read_only: true` | Expected: `info` opens backends read-only. |
 | `no supported partition table found` | Disk has no GPT/MBR/APM/disklabel/disklabel64/VTOC signature, or the table/CRC/checksum is invalid. |
-| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1, RAID5/6, thin or snapshot LV (thin/snapshot LVs are read-only; select the thin LV, not its pool). |
+| `lvm: ...` selector or PV error | Pass every PV of the VG as a member (`lvm@VG/LV:(pv1),(pv2)`), and use a linear, striped, mirror, RAID1, RAID5/6, thin or snapshot LV (writes allocate/COW through dm-thin metadata; select a thin/snapshot LV, not the thin pool). |
 | `compiled without the 'crypto' feature` | Rebuild with `cargo build --release --features crypto`, or use a standard release package. |
 | Unsupported VHD/VHDX/qcow2/VMDK feature error | Check the [format table](#container-formats); convert with `qemu-img` if needed. |
 | `md: missing member role(s)` | Provide every active member for linear/RAID-0, or enough members for RAID-1/4/5/6/10 (RAID-4/5 allow one missing, RAID-6 two). |
