@@ -115,10 +115,12 @@ fn shares_cli_split_resolve_and_extra_share_verification() {
     }
     assert!(KeySpec::parse(&format!("shares@4:{},{},{}", paths[0], paths[1], paths[2])).is_err());
 
-    // Compose threshold key reconstruction with a driver spec.
+    // Compose threshold key reconstruction with a driver spec. Inside a
+    // quoted key spec, backslashes (Windows paths) are escaped.
+    let quoted: Vec<String> = paths.iter().map(|p| p.replace('\\', "\\\\")).collect();
     let enc = format!(
         "enc@chacha20:\"shares@3:{},{},{}\":(mem:2048)",
-        paths[0], paths[1], paths[2]
+        quoted[0], quoted[1], quoted[2]
     );
     let dev = BackendSpec::parse(&enc).unwrap().open(false).unwrap();
     dev.write_at(0, b"threshold-key").unwrap();
