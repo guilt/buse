@@ -96,7 +96,7 @@ flowchart TB
 | Linux | `ublk` via `buse`'s in-process NBD server | Any backend works live, including `mem:` and RAID. Runs in the foreground; Ctrl-C or `buse detach` detaches. |
 | macOS | DiskImages (`diskutil image attach`, `hdiutil` fallback); `buse iscsi`/`buse nbd` targets for other topologies | Host `attach` supports a single raw/sparse image file and prints a `/dev/diskN` device. For other topologies use `buse iscsi` with an installed iSCSI initiator or `buse nbd` with an NBD client; VMs can use Apple Virtualization.framework's `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+). |
 | Windows | Virtual Disk API (`virtdisk.dll`) for VHD/VHDX; local iSCSI target + built-in Initiator for any other backend | Run from an Administrator prompt. VHD needs Windows 7+; VHDX needs Windows 8+. Any backend works with the `iscsi` feature (included in standard release packages) and the `MSiSCSI` service. |
-| FreeBSD / DragonFly / NetBSD / OpenBSD | Native vnode disks via `mdconfig` (FreeBSD), `vnconfig` (DragonFly, OpenBSD) or `vndconfig` (NetBSD) | Host `attach` takes a single raw/sparse image file and prints the `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc` device. FreeBSD (`mdconfig -o readonly`) and NetBSD (`vndconfig -r`) support `--read-only`; DragonFly and OpenBSD point at `buse nbd --read-only`. Composed topologies use `buse nbd` (or `buse iscsi` with a host initiator). Release packages include FreeBSD amd64/arm64 and NetBSD amd64; DragonFly and OpenBSD build from source. |
+| FreeBSD / DragonFly / NetBSD / OpenBSD | Native vnode disks via `mdconfig` (FreeBSD), `vnconfig` (DragonFly, OpenBSD) or `vndconfig` (NetBSD) | Host `attach` takes a single raw/sparse image file and prints the `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc` device. FreeBSD (`mdconfig -o readonly`) and NetBSD (`vndconfig -r`) support `--read-only`; DragonFly and OpenBSD point at `buse nbd --read-only`. Composed topologies use `buse nbd` (or `buse iscsi` with a host initiator). Release packages include FreeBSD amd64/arm64, NetBSD amd64 and OpenBSD amd64; DragonFly builds from source. |
 | illumos / Solaris | Native lofi loopback devices via `lofiadm` | Host `attach` takes a single raw/sparse image file and prints `/dev/lofi/N`; `--read-only` uses `lofiadm -r -a` on illumos or `lofiadm -r FILE` on Solaris 11.4, and `detach` accepts `/dev/lofi/N`, `lofiN`, `lofi/N` or a unit number. Requires root; lofi mappings are not persistent across reboots. Composed topologies use `buse nbd` or `buse iscsi`. Release packages include illumos amd64 and Solaris 11.4 amd64. |
 | Any | NBD server | Serve any backend over TCP or a Unix socket for VMs (including Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment`) and other NBD clients. |
 
@@ -325,9 +325,10 @@ Prebuilt packages are on the
 | Windows 10+ x64 | `buse-windows-amd64.zip` |
 | FreeBSD amd64 / arm64 | `buse-freebsd-amd64.tar.gz`, `buse-freebsd-arm64.tar.gz` |
 | NetBSD amd64 | `buse-netbsd-amd64.tar.gz` |
+| OpenBSD amd64 | `buse-openbsd-amd64.tar.gz` |
 | illumos amd64 | `buse-illumos-amd64.tar.gz` |
 | Solaris 11.4 amd64 | `buse-solaris-amd64.tar.gz` |
-| Other / legacy | Experimental 386/armv7/Windows Arm64 builds, Windows Vista+ packages, and source builds for DragonFly BSD/OpenBSD |
+| Other / legacy | Experimental 386/armv7/Windows Arm64 builds, Windows Vista+ packages, and source builds for DragonFly BSD |
 | Checksums | `checksums.txt` |
 
 Each archive contains the `buse` binary (or `buse.exe`), `README.md`, and
@@ -349,8 +350,9 @@ cargo build --release --features crypto,iscsi      # without TLS NBD
 ```
 
 Release packages are provided for Linux, macOS, Windows, FreeBSD (amd64/arm64),
-NetBSD (amd64), illumos and Solaris 11.4 (amd64). DragonFly BSD and OpenBSD
-build from source with the same Cargo commands (standard features fit too:
+NetBSD (amd64), OpenBSD (amd64), illumos and Solaris 11.4 (amd64). The OpenBSD
+package is built natively in an OpenBSD 8.0 QEMU VM; DragonFly BSD builds from
+source with the same Cargo commands (standard features fit too:
 `cargo build --release --locked --features crypto,iscsi,tls`).
 
 Convenience targets: `make build`, `make test`, `make check`, `make docs`, and

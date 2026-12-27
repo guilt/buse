@@ -27,8 +27,8 @@ encrypted layers, and find quick fixes when something does not work.
 Download a package from [Releases](https://github.com/guilt/buse/releases), or
 build locally. Prebuilt packages cover Linux (amd64/arm64), macOS
 (Intel/Apple Silicon), Windows 10+ (amd64), FreeBSD (amd64/arm64), NetBSD
-(amd64), illumos (amd64) and Solaris 11.4 (amd64); DragonFly BSD and OpenBSD
-build from source:
+(amd64), OpenBSD (amd64), illumos (amd64) and Solaris 11.4 (amd64); DragonFly
+BSD builds from source:
 
 ```sh
 make build                 # release binary with crypto + iscsi + tls features
@@ -948,9 +948,9 @@ client.
 
 FreeBSD, DragonFly BSD, NetBSD and OpenBSD have a native vnode-disk driver, so
 a raw/sparse image file can be attached directly without any extra package.
-Release packages include FreeBSD (amd64/arm64) and NetBSD (amd64) builds with
-the standard `crypto`, `iscsi` and `tls` features; DragonFly BSD and OpenBSD
-build buse from source (`cargo build --release --locked` or
+Release packages include FreeBSD (amd64/arm64), NetBSD (amd64) and OpenBSD
+(amd64) builds with the standard `crypto`, `iscsi` and `tls` features;
+DragonFly BSD builds buse from source (`cargo build --release --locked` or
 `--features crypto,iscsi,tls`). `attach`/`detach`/`list` need root
 (`sudo`/`doas`).
 
@@ -1149,7 +1149,7 @@ iqn.2026-12.buse:disk`).
 | Windows `attach` of a non-VHD backend fails | Use a build with `--features iscsi` (standard packages include it), run from an Administrator prompt, and ensure the `MSiSCSI` service is installed and startable. Set `BUSE_ISCSI_LOG=1` for logs under `%ProgramData%\buse\iscsi`. |
 | Linux `attach` cannot find `ublk` | Install the `ublk` tool from [ublksrv](https://github.com/ublk-org/ublksrv) and load `ublk_drv`. |
 | BSD `attach` rejects a driver or `mem:` backend | Host attach supports a single raw/sparse image file through `mdconfig`/`vnconfig`/`vndconfig`; serve the topology with `buse nbd <backend>` (and connect with a host NBD client or QEMU) or `buse iscsi`. |
-| BSD `attach`/`detach` fails with permission or missing tool | Run with root (`sudo`/`doas`); use a FreeBSD (amd64/arm64) or NetBSD (amd64) release package, or build from source on DragonFly BSD/OpenBSD. |
+| BSD `attach`/`detach` fails with permission or missing tool | Run with root (`sudo`/`doas`); use a FreeBSD (amd64/arm64), NetBSD (amd64) or OpenBSD (amd64) release package, or build from source on DragonFly BSD. |
 | `attach --read-only` fails on DragonFly or OpenBSD | Those vnode tools have no read-only mode; serve the image with `buse nbd <backend> --read-only` instead. |
 | illumos/Solaris `attach`/`detach` fails with permission or `lofiadm` missing | Run with root (write access to `/dev/lofictl`); use an illumos/Solaris release package or build from source, and use `buse nbd` for composed/non-file topologies. |
 | illumos/Solaris `attach` rejects a driver or `mem:` backend | Host attach supports a single raw/sparse image file through `lofiadm`; serve the topology with `buse nbd <backend>` (or `buse iscsi`). |

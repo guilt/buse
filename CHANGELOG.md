@@ -6,6 +6,13 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- OpenBSD amd64 build and test support: CI runs the full release-feature test
+  suite natively in an OpenBSD 8.0 x86_64 QEMU VM (`vmactions/openbsd-vm`),
+  and releases now publish `buse-openbsd-amd64.tar.gz`. OpenBSD is a Rust
+  tier-3 target with no rustup prebuilt `std` or cross-rs image, so the build
+  runs natively inside the VM.
+
 ### Fixed
 - `fuzz/` harness now depends on the `buse-rs` package path (the library target
   is still imported as `buse`), fixing the scheduled Fuzz workflow after the

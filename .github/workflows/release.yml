@@ -245,9 +245,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # OpenBSD is a Rust tier-3 target (no rustup std / cross-rs image), so build
+  # and test natively inside an OpenBSD VM under QEMU on the Ubuntu runner.
+  openbsd:
+    name: Build openbsd-amd64
+    needs: [test]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: "8.0"
+          arch: x86_64
+          sync: rsync
+          copyback: true
+          cache-after-prepare: true
+          prepare: |
+            pkg_add rust
+          run: |
+            set -eu
+            PATH=/usr/local/bin:$PATH
+            export PATH CARGO_TARGET_DIR=/tmp/buse-target
+            rustc --version
+            cargo --version
+            cargo test --release --locked --features crypto,iscsi,tls
+            mkdir -p dist pkg
+            cp /tmp/buse-target/release/buse pkg/buse
+            cp README.md LICENSE.md pkg/
+            tar -czf dist/buse-openbsd-amd64.tar.gz -C pkg buse README.md LICENSE.md
+            ls -lh dist/buse-openbsd-amd64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: buse-openbsd-amd64
+          path: dist/buse-openbsd-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub release
-    needs: build
+    needs: [build, openbsd]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10

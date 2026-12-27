@@ -174,7 +174,7 @@ is not implemented yet.
 | Linux | **ublk** (`ublk_drv`, mainline since 6.0) via `ublk add -t nbd` backed by buse's in-process NBD server | Tested in QEMU (Ubuntu 26.04 arm64, kernel 7.0, ublksrv 1.10) and on GitHub `ubuntu-24.04` / `ubuntu-26.04` CI (x64 + arm64): `/dev/ublkbN` I/O, ext4 mount, read-only, detach. Requires the external `ublk` CLI (`ublk_drv` plus the `ublk` tool). |
 | macOS host | **DiskImages**: `diskutil image attach --mountPolicy noMount` on a raw/sparse image (fallback `hdiutil`) | Tested on `macos-15`/`macos-15-intel`, `macos-26`/`macos-26-intel`, and `xcode-27` CI images (`tests/platform_macos.rs`). Produces a local `/dev/diskN` device. `buse attach` takes a single raw/sparse file; other topologies use `buse iscsi` with an installed iSCSI initiator (e.g. a signed DriverKit dext) or `buse nbd` with an NBD client. Apple Virtualization.framework guests can consume NBD directly. macOS has no built-in host NBD/iSCSI client or modern `vnconfig`. |
 | macOS VM guest | **Apple Virtualization.framework NBD storage**: `VZNetworkBlockDeviceStorageDeviceAttachment` (macOS 14+) connects a `VZVirtioBlockDeviceConfiguration` to `nbd://HOST:PORT/EXPORT` | Uses Apple's built-in NBD client inside a VM; no buse-side code or kernel extension, and the app needs the `com.apple.security.network.client` entitlement. The NBD export appears as a virtio-blk disk in the guest, not as a host `/dev/diskN`; works with Linux/macOS guests under Virtualization.framework. |
-| FreeBSD / DragonFly / NetBSD / OpenBSD | **Native vnode disks**: `mdconfig -a -t vnode` (FreeBSD), `vnconfig` (DragonFly/OpenBSD), `vndconfig` (NetBSD) for a single raw/sparse image; **NBD/iSCSI targets** for composed topologies | FreeBSD/NetBSD support read-only attach; DragonFly/OpenBSD have no read-only vnode option (use `buse nbd --read-only`). Host `attach` prints `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc`; requires root. Native `mdconfig` attach/detach/read-only round-trips plus default-feature CLI and library tests pass on FreeBSD 15.2 (arm64 QEMU guest); FreeBSD (x86_64/aarch64) and NetBSD (x86_64) are compile-checked in CI, release packages are built with `cross` (`Cross.toml`), and `tests/platform_bsd.rs` holds root-only tests for all four BSDs. |
+| FreeBSD / DragonFly / NetBSD / OpenBSD | **Native vnode disks**: `mdconfig -a -t vnode` (FreeBSD), `vnconfig` (DragonFly/OpenBSD), `vndconfig` (NetBSD) for a single raw/sparse image; **NBD/iSCSI targets** for composed topologies | FreeBSD/NetBSD support read-only attach; DragonFly/OpenBSD have no read-only vnode option (use `buse nbd --read-only`). Host `attach` prints `/dev/mdN`, `/dev/vnN`, `/dev/vndNd` or `/dev/vndNc`; requires root. Native `mdconfig` attach/detach/read-only round-trips plus default-feature CLI and library tests pass on FreeBSD 15.2 (arm64 QEMU guest); FreeBSD (x86_64/aarch64) and NetBSD (x86_64) are compile-checked in CI and released with `cross` (`Cross.toml`); OpenBSD x86_64 (Rust tier 3, no rustup std or cross-rs image) is built and tested natively in an OpenBSD 8.0 QEMU VM in CI and for releases via `vmactions/openbsd-vm`; `tests/platform_bsd.rs` holds root-only tests for all four BSDs. |
 | illumos / Solaris | **Native lofi loopback devices**: `lofiadm -a` for a single raw/sparse image (`lofiadm -r -a` on illumos, `lofiadm -r FILE` on Solaris 11.4 for read-only), whole-disk `/dev/lofi/N`, `lofiadm -d` detach, `lofiadm` list; **NBD/iSCSI targets** for composed topologies | Requires root (`/dev/lofictl` write access); mappings are not persistent across reboots. `scripts/cross-solaris-ld.sh` drops unnecessary `-lssp`/`-lgcc_s` and links libgcc statically so release binaries only depend on base OS libraries. Validated in an OpenIndiana Hipster QEMU guest (attach/write/read/read-only/detach) and a Solaris 11.4 CBE VM; `x86_64-unknown-illumos` and `x86_64-pc-solaris` compile-check in CI, release packages are built with `cross` (`Cross.toml` pins `:main` images), and `tests/platform_solaris.rs` holds root-only tests. |
 | Windows | **Virtual Disk API**: `virtdisk.dll` (`OpenVirtualDisk` / `AttachVirtualDisk`), loaded dynamically at runtime for VHD/VHDX. **iSCSI** (`iscsi` feature): detached `buse iscsi --quiet` helper + built-in `MSiSCSI` Initiator for any other backend | CLI/NBD/VHD creation work on Vista+; `attach`/`detach` need Windows 7+ (VHD) or 8+ (VHDX). iSCSI attach needs an Administrator prompt and the `MSiSCSI` service; state lives in `%ProgramData%\buse\iscsi`. The helper is the public `buse iscsi --quiet` command; `MSiSCSI` is the only service dependency. VHD platform tests pass on `windows-2022`, `windows-2025`, and `windows-11-arm`; iSCSI tests pass on `windows-2022`/`windows-2025` and skip when `MSiSCSI` is unavailable (the `windows-11-arm` image). |
 | Any | **NBD** server (TCP + Unix socket) | Works for remote/VM/other clients, including QEMU guests (`-drive file=nbd://HOST:PORT/EXPORT`), Apple Virtualization.framework guests via `VZNetworkBlockDeviceStorageDeviceAttachment` (matching export name in the NBD URL), and BSD hosts with an NBD client installed. |
@@ -471,6 +471,12 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
     `x86_64-unknown-illumos`, and `x86_64-pc-solaris`, both default core and
     `crypto,iscsi` features (covering `src/platform/bsd.rs` on FreeBSD and
     NetBSD).
+  * OpenBSD: `x86_64-unknown-openbsd` is a Rust tier-3 target (no rustup `std`
+    and no cross-rs image), so an `openbsd` job boots an OpenBSD 8.0 x86_64 VM
+    under QEMU on `ubuntu-26.04` with `vmactions/openbsd-vm@v1`, installs the
+    OpenBSD `rust` package, and runs `cargo test --release --locked --features
+    crypto,iscsi,tls` natively. The action caches the VM image and prepared
+    package.
   * Features: `tests/keys.rs` runs everywhere; a `crypto` job runs
     `cargo test --release --locked --features crypto,iscsi` on Ubuntu, macOS,
     and Windows. The lint job runs clippy with all features plus separate test
@@ -483,18 +489,22 @@ attach/write/read/detach, `list`, and read-only attach using only PowerShell.
   release packages with `--features crypto,iscsi,tls` for Linux
   (amd64/arm64, plus experimental 386/armv7), macOS (Intel/Apple Silicon),
   Windows (amd64, plus experimental 386/arm64 and the rust9x-built Vista+
-  x64/x86 packages), FreeBSD (amd64/arm64), NetBSD (amd64), illumos (amd64)
-  and Solaris 11.4 (amd64), writes `checksums.txt`, and publishes them to a
-  GitHub Release when a `v*.*.*` tag is pushed. BSD/illumos/Solaris packages
-  are built on `ubuntu-latest` with `cross` using `Cross.toml`, which pins all
-  targets to the maintained `:main` images (avoiding cross 0.2.5's 2023 Ubuntu
-  20.04/glibc defaults), maps the aarch64 FreeBSD and illumos/Solaris images,
-  and supplies NetBSD `libexecinfo`. `scripts/cross-solaris-ld.sh` links
-  libgcc statically and drops explicit `-lssp`/`-lgcc_s` arguments for
-  illumos/Solaris so the resulting binaries only require base OS libraries.
-  Release assets are `buse-freebsd-amd64.tar.gz`,
+  x64/x86 packages), FreeBSD (amd64/arm64), NetBSD (amd64), OpenBSD (amd64),
+  illumos (amd64) and Solaris 11.4 (amd64), writes `checksums.txt`, and
+  publishes them to a GitHub Release when a `v*.*.*` tag is pushed.
+  FreeBSD/NetBSD/illumos/Solaris packages are built on `ubuntu-latest` with
+  `cross` using `Cross.toml`, which pins all targets to the maintained `:main`
+  images (avoiding cross 0.2.5's 2023 Ubuntu 20.04/glibc defaults), maps the
+  aarch64 FreeBSD and illumos/Solaris images, and supplies NetBSD
+  `libexecinfo`. `scripts/cross-solaris-ld.sh` links libgcc statically and
+  drops explicit `-lssp`/`-lgcc_s` arguments for illumos/Solaris so the
+  resulting binaries only require base OS libraries. The OpenBSD package is
+  built and tested natively in an OpenBSD 8.0 x86_64 QEMU VM via
+  `vmactions/openbsd-vm@v1` (Rust tier 3 has no cross-compatible prebuilt
+  standard library). Release assets are `buse-freebsd-amd64.tar.gz`,
   `buse-freebsd-arm64.tar.gz`, `buse-netbsd-amd64.tar.gz`,
-  `buse-illumos-amd64.tar.gz` and `buse-solaris-amd64.tar.gz`.
+  `buse-openbsd-amd64.tar.gz`, `buse-illumos-amd64.tar.gz` and
+  `buse-solaris-amd64.tar.gz`.
 - [`appveyor.yml`](../appveyor.yml) targets **Windows Server 2012 R2 (NT 6.3)**,
   the oldest free hosted Windows image available, via AppVeyor's open-source
   plan (`image: Visual Studio 2015`). It downloads the latest
@@ -562,7 +572,7 @@ the x86_64 Windows binary and tests also link
 7. Commit with a clean message, tag `vX.Y.Z`, and push `main` + tag.
 8. Watch CI and the Release workflow; fix failures with follow-up commits
    squash/amend if needed, then ensure the tag points at the green commit.
-9. Verify the GitHub Release assets (including the FreeBSD, NetBSD, illumos and Solaris tarballs) and `checksums.txt`, and the crates.io page/version.
+9. Verify the GitHub Release assets (including the FreeBSD, NetBSD, OpenBSD, illumos and Solaris tarballs) and `checksums.txt`, and the crates.io page/version.
 
 Note: rust9x Windows packages intentionally omit the `crypto` and `iscsi`
 features; keep the default core build free of external crate dependencies.
