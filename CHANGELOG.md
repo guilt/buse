@@ -6,6 +6,11 @@ All notable changes to `buse` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `fuzz/` harness now depends on the `buse-rs` package path (the library target
+  is still imported as `buse`), fixing the scheduled Fuzz workflow after the
+  crate rename. CI lint now runs `make fuzz-build` to catch harness breakage.
+
 ## [0.15.0] - 2026-12-24
 
 ### Added

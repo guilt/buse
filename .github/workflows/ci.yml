@@ -43,6 +43,9 @@ jobs:
       - name: Docs up to date
         run: make docs-check
 
+      - name: Fuzz harness build
+        run: make fuzz-build
+
       - name: Test (default features)
         run: cargo test --release --locked
 
