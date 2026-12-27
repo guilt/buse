@@ -10,6 +10,10 @@ All notable changes to `buse` are documented here. The format follows
 - `fuzz/` harness now depends on the `buse-rs` package path (the library target
   is still imported as `buse`), fixing the scheduled Fuzz workflow after the
   crate rename. CI lint now runs `make fuzz-build` to catch harness breakage.
+- Flaky CLI iSCSI/TLS integration tests: loopback test servers now reserve
+  ports below the OS ephemeral range under a shared lock, so parallel NBD test
+  connections cannot steal the port before the child binds it (which caused
+  `EADDRINUSE` in the server and `ConnectionReset` in the test client).
 
 ## [0.15.0] - 2026-12-24
 

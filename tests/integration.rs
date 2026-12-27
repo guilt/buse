@@ -17,6 +17,43 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+// Serialize loopback test-server port selection across the tests in this
+// binary. Tests that launch a child must release the chosen port before the
+// child binds it; without this lock parallel CLI tests can pick the same port.
+static PORT_BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn bind_ephemeral_listener() -> NbdListener {
+    let _guard = PORT_BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    NbdListener::tcp("127.0.0.1:0").unwrap()
+}
+
+#[cfg(any(feature = "iscsi", feature = "tls"))]
+fn reserve_loopback_addr() -> (String, std::sync::MutexGuard<'static, ()>) {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    // Pick from below the usual ephemeral port range (32768+ on Linux,
+    // 49152+ on macOS/Windows). Otherwise a parallel test's outgoing client
+    // connection can be assigned the port between dropping the probe listener
+    // and the child binding it, making the child exit with EADDRINUSE.
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+
+    let guard = PORT_BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut start = (std::process::id() as u16)
+        .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(37))
+        % 9000;
+    for _ in 0..9000 {
+        let port = 20000 + (start % 9000) as u16;
+        start = (start + 1) % 9000;
+        let addr = format!("127.0.0.1:{port}");
+        if let Ok(listener) = TcpListener::bind(&addr) {
+            drop(listener);
+            return (addr, guard);
+        }
+    }
+    panic!("no free loopback port in 20000..29000");
+}
+
 struct TestClient {
     stream: TcpStream,
 }
@@ -153,7 +190,7 @@ impl TestClient {
 }
 
 fn spawn_server(device: Arc<dyn BlockDevice>, read_only: bool) -> String {
-    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let listener = bind_ephemeral_listener();
     let addr = listener.local_addr().unwrap();
     let server = NbdServer::new(device, "buse", read_only);
     thread::spawn(move || {
@@ -508,16 +545,14 @@ impl Drop for ChildGuard {
 #[test]
 fn cli_iscsi_serves_backend_read_write() {
     use std::io::Read;
-    use std::net::TcpListener;
     use std::process::Stdio;
     use std::time::Instant;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let (addr, port_guard) = reserve_loopback_addr();
     let target = "iqn.2026-12.buse:disk";
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_buse"))
         .args(["iscsi", "mem:1M", "--listen", &addr])
+        .env("BUSE_ISCSI_LOG", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -541,9 +576,32 @@ fn cli_iscsi_serves_backend_read_write() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    // The child owns the port now; other tests may allocate ephemeral ports.
+    drop(port_guard);
 
-    let mut client = iscsi_target::IscsiClient::connect(&addr).unwrap();
-    client.login("iqn.2026-12.buse:cli-test", target).unwrap();
+    let mut client = match iscsi_target::IscsiClient::connect(&addr) {
+        Ok(client) => client,
+        Err(e) => {
+            let status = guard.0.try_wait().ok().flatten();
+            let _ = guard.0.kill();
+            let _ = guard.0.wait();
+            let mut stderr = String::new();
+            if let Some(mut pipe) = guard.0.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("iscsi connect failed ({e}); child status={status:?}; stderr:\n{stderr}");
+        }
+    };
+    if let Err(e) = client.login("iqn.2026-12.buse:cli-test", target) {
+        let status = guard.0.try_wait().ok().flatten();
+        let _ = guard.0.kill();
+        let _ = guard.0.wait();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = guard.0.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        panic!("iscsi login failed ({e}); child status={status:?}; stderr:\n{stderr}");
+    }
     let data: Vec<u8> = (0..1024).map(|i| (i * 37 + 0x5a) as u8).collect();
     let response = client.send_write(2, &data).unwrap();
     assert_eq!(response.version_or_reserved & 0xff, 0, "WRITE(10) failed");
@@ -722,7 +780,7 @@ fn tls_fixture(name: &str) -> PathBuf {
 
 #[cfg(feature = "tls")]
 fn spawn_tls_server(device: Arc<dyn BlockDevice>, read_only: bool) -> String {
-    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let listener = bind_ephemeral_listener();
     let addr = listener.local_addr().unwrap();
     let server = NbdServer::new(device, "buse", read_only)
         .with_tls(tls_fixture("server.pem"), tls_fixture("server.key"))
@@ -817,7 +875,7 @@ fn nbd_tls_starttls_roundtrip_and_policy() {
 #[test]
 fn nbd_tls_mutual_auth() {
     let dev: Arc<dyn BlockDevice> = Arc::new(MemoryBackend::new(64 * 1024, false).unwrap());
-    let listener = NbdListener::tcp("127.0.0.1:0").unwrap();
+    let listener = bind_ephemeral_listener();
     let addr = listener.local_addr().unwrap();
     let server = NbdServer::new(dev, "buse", false)
         .with_mtls(
@@ -888,13 +946,10 @@ fn nbd_tls_mutual_auth() {
 #[cfg(feature = "tls")]
 #[test]
 fn cli_nbd_tls_serves_backend() {
-    use std::net::TcpListener;
     use std::process::Stdio;
     use std::time::Instant;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let (addr, port_guard) = reserve_loopback_addr();
     let cert = tls_fixture("server.pem");
     let key = tls_fixture("server.key");
     let ca = tls_fixture("ca.pem");
@@ -929,6 +984,8 @@ fn cli_nbd_tls_serves_backend() {
         assert!(Instant::now() < deadline, "buse nbd tls did not listen");
         thread::sleep(Duration::from_millis(20));
     }
+    // The child owns the port now; other tests may allocate ephemeral ports.
+    drop(port_guard);
     let (host, port) = addr.rsplit_once(':').unwrap();
     let client_cert = tls_fixture("client.pem");
     let client_key = tls_fixture("client.key");
