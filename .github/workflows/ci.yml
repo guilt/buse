@@ -364,6 +364,35 @@ jobs:
           sudo env BUSE_BIN="$PWD/target/release/buse" \
             "$(cat /tmp/platform_linux_bin)" --ignored --test-threads=1 --nocapture
 
+  # OpenBSD is a Rust tier-3 target: rustup ships no prebuilt std and cross-rs
+  # has no OpenBSD image. Build and test natively inside a real OpenBSD VM
+  # under QEMU on the Ubuntu runner (the action caches the VM image and the
+  # prepared Rust package).
+  openbsd:
+    name: OpenBSD 8.0 (x86_64)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: "8.0"
+          arch: x86_64
+          sync: rsync
+          copyback: false
+          cache-after-prepare: true
+          prepare: |
+            pkg_add rust
+          run: |
+            set -eu
+            PATH=/usr/local/bin:$PATH
+            export PATH CARGO_TARGET_DIR=/tmp/buse-target
+            rustc --version
+            cargo --version
+            cargo test --release --locked --features crypto,iscsi,tls
+
   # Real iSCSI initiator tests on Linux: open-iscsi (iscsiadm + iscsi_tcp)
   # connects to `buse iscsi` and exercises /dev/sdX I/O. Windows uses the
   # built-in MSiSCSI Initiator; other hosts use the portable Rust test client
